@@ -1,0 +1,147 @@
+# Scenewright (working name)
+
+A programmatic 3D engine for agents: a scene is a text document, changed by operations, drawn on the GPU.
+
+No interface, no hidden state. The scene is a file (`room.scene.json`); an operation names everything it
+touches and either applies whole or not at all; every change answers with what is now true — sizes,
+positions, what rests on what, what is wrong — in milliseconds, without rendering. Pictures come from
+the same document: a real-time rasterizer (hundreds of frames a second) and a path tracer (real light
+transport), four labelled views in about a second.
+
+- [GUIDE.md](GUIDE.md) — how to build scenes and films (the document to give a model)
+- [PLAN.md](PLAN.md) — thesis, architecture, milestones, every measured result, and why the core was
+  turned over from "a video with a 3D layer" to "a scene that videos are views of"
+
+## A scene in six commands
+
+```bash
+sw new room.scene.json
+```
+
+```bash
+sw do room.scene.json '{"op":"add","path":"table/top","shape":{"kind":"box","size":[1.6,0.05,0.8]},"position":[0,0.725,0],"color":"#8a5a2b"}'
+```
+
+```bash
+sw do room.scene.json '{"op":"add","path":"mug","shape":{"kind":"cylinder","radius":0.04,"height":0.1},"place":{"on":"table","at":[0.3,0.1]}}'
+```
+
+```bash
+sw describe room.scene.json
+```
+
+```bash
+sw view room.scene.json --looks front,right,top,persp -o out/room.png
+```
+
+```bash
+sw export room.scene.json -o out/room.glb
+```
+
+`sw ops` lists the nine operations with an example of each. `sw measure`, `sw undo`, `sw log`,
+`--dry-run` and `--json` are there for the rest. `examples/scenes/desk.ops.json` builds a furnished
+desk in one batch.
+
+## Status
+
+- **Scenes**: objects by path with hierarchy, shapes as descriptions (box, sphere, cylinder, cone, torus,
+  plane, lathe, solids combined with rounded joins, .glb models), named materials, cameras, light,
+  keyframes on any transform; placement by relation (`on`, `beside`); checks on the document alone
+  (mid-air, pass-through, wrong units, blocked or badly framed cameras); undo; GLB export.
+- **Drawing**: the same scene by a real-time renderer and a path tracer (glass, lamps, depth of field,
+  motion blur, fog; checked against Mitsuba 3), with depth and object-id buffers behind `inspect` and `probe`.
+- **Films**: a TypeScript script composites scenes (`world("room.scene.json", { camera })`), 2D text and
+  shapes, footage and sound over time; simulation, Gaussian splats, neural nodes and user-written GPU
+  kernels live at this layer.
+- **Live**: `sw serve` keeps a scene or film open with a viewport in the browser and a JSON API; a scene
+  redraws when `sw do` changes it.
+- **In the browser**: the engine compiles to WebAssembly (`crates/web`); `sw web` exports a film a browser plays.
+
+What is not done is listed at the end of each section of [PLAN.md](PLAN.md).
+
+## Try it
+
+```bash
+cargo build --release -p sw
+```
+
+```bash
+./target/release/sw view examples/scenes/desk.scene.json --pathtrace -o out/desk.png
+```
+
+```bash
+./target/release/sw check examples/promo.ts
+```
+
+```bash
+./target/release/sw render examples/promo.ts -o out/promo.mp4
+```
+
+```bash
+./target/release/sw sheet examples/promo.ts --count 12 -o out/promo-sheet.png
+```
+
+```bash
+./target/release/sw serve examples/live.ts
+```
+
+Other commands: `inspect`, `frame`, `stats`, `probe`, `table`, `audio`, `graph`, `profile`, `fonts`, `doc`,
+`test`, `override`, `web` (`sw --help`).
+
+The browser build (optional) needs two more tools; the script says which:
+
+```bash
+./tools/build-web.sh
+```
+
+Then serve the project folder over HTTP and open
+`/crates/web/www/index.html?script=examples/flag.ts&font=/path/to/a/font.ttf` (text needs a font file: a page
+cannot see the system's).
+
+Requires Rust ≥ 1.93 and `ffmpeg`/`ffprobe` on the PATH. `npm install` adds the TypeScript checker that
+`sw check` uses; without it the type-check step is skipped.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/scenewright/src/scene` | The core: `mod` (the document and its validation), `ops` (operations, history), `eval` (hierarchy, relations, boxes, cameras), `report` (describe, measure, issues), `lower` (the scene as a draw list with sampled motion), `export` (GLB) |
+| `lib/scenewright/world.ts` | Scenes as pictures: meshes from shape descriptions, `world()` for films, the looks sheet, the export |
+| `crates/scenewright` | The GPU executor and everything under the scene: `graph` (data model), `wgsl` (kernel front-end), `exec` (GPU executor), `script` (TypeScript runtime), `vector` (text and shapes), `media` (clips, pictures, audio mix), `sink` (encode), `perceive` (frames as numbers), `lint` (layout checks), `stage3d` (where 3D objects are on screen, 3D checks), `model` (glTF import), `bvh` (ray hierarchies for kernels), `clock` and `files` (the two things a browser lacks), `assets` (data files and splat captures), `generate` (files from outside programs, kept by hash), `package` (packages and their documentation) |
+| `crates/sw` | The command line; `scene_cmd.rs` (new, do, describe, measure, undo, log, view, export); `serve.rs` (the live session), `viewport.html` (its page), `web_player.html` (the WebGPU player `sw web` exports) |
+| `crates/web` | The engine for the browser: a WebAssembly build with a canvas, and the page that runs scripts in the browser's own JavaScript engine (`www/index.html`) |
+| `lib/scenewright/index.ts` | The core authoring API: seven node kinds, time scopes, vector items |
+| `lib/scenewright/std.ts` | Standard library written on the core: compositing, layout, scenes and transitions, blur, bloom, presets |
+| `lib/scenewright/stage.ts` | The 3D stage, also library code: meshes, camera, materials, lighting, shadows, glow, hooks, placement |
+| `lib/scenewright/trace.ts` | The path tracer and its denoiser, also library code, on multi-sample kernels, keyframed tables and ray hierarchies |
+| `lib/scenewright/splat.ts` | Gaussian splats, also library code: sorting, drawing, panoramas, objects inside a capture |
+| `lib/scenewright/neural.ts` | Networks as WGSL functions, learned pictures and filters, generated files |
+| `packages/` | `banner` (a waving flag), and the solvers sub-agents wrote: `drape` (cloth with collisions), `fluid` (particle fluid), `smoke` (grid fluid) — each with golden tests |
+| `tools/splats/courtyard.py` | Writes the splat scene `examples/courtyard.ts` uses, in a trainer's file format |
+| `tools/neural/` | Trains small networks with numpy alone (`fit_image.py`) |
+| `tools/reference/cornell.py` | The comparison against Mitsuba 3 (needs `.venv-ref/` with `mitsuba` and `numpy`) |
+| `lib/std.wgsl` | Helper functions available in every kernel |
+| `examples/scenes` | `desk.ops.json` (a desk, chair, monitor and lamp as one batch of operations) and the scene it makes |
+| `examples/` | Films: `promo.ts` (three scenes, footage, music), `shapes.ts` (layout and diagram), `particles.ts` (a million simulated particles), `orbs.ts` (a ray-marched scene in one kernel), `product.ts`, `trophy.ts`, `bars3d.ts`, `mug.ts` (3D stage), `glass.ts`, `shafts.ts` (path traced), `landscape.ts` + `terrain/` (a terrain generator as a module), `flag.ts` (a cloth solver with commentary), `courtyard.ts` (objects inside a splat capture), `neural.ts` (a picture held in a network), `live.ts` (for the viewport), `agents/` (films written by sub-agents from the guide alone) |
+| `examples/media` | Sample clip, music and logo used by the examples and tests |
+| `crates/m0-spikes` | Milestone 0 benchmarks, kept for reference |
+| `reference/js-prototype` | Tables from the dropped browser prototype |
+
+## Tests
+
+```bash
+cargo test --release
+```
+
+`tests/scene.rs` covers the document (placement, operations, undo, checks, the file's stability) and, on
+the GPU, that an object is drawn where the document's arithmetic says it is. The other end-to-end tests run on the real GPU: clean frames, provenance, bit-identical seeking of a simulation,
+frame-accurate clips in any order, scene-local clocks, script data reaching kernels, layout checks, projected 3D
+boxes against rendered pixels, shadows, 3D checks, model import, tracked labels and grouped objects, the path
+tracer against closed-form answers (furnace, light in a closed sphere, a sunlit plane, glass, fog, lens and
+shutter blur), solver stages in their declared order, saved states, splat projection and ordering, panoramas and
+panorama lighting, objects inside a capture, a network against the same network on the CPU, the generation
+cache, the override layer, package imports, and the live session over HTTP. Each package also has its own:
+
+```bash
+./target/release/sw test packages/banner
+```

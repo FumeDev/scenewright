@@ -1,0 +1,32 @@
+[package]
+name = "scenewright"
+edition.workspace = true
+version.workspace = true
+publish = false
+rust-version = "1.93"
+description = "Programmatic 3D engine for agents: scene documents, operations, GPU executor, perception."
+
+[dependencies]
+wgpu = { version = "30", features = ["naga-ir"] }
+naga = { version = "30", features = ["wgsl-in", "wgsl-out"] }
+vello = "0.11"
+parley = "0.12"
+bytemuck = { version = "1", features = ["derive"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+oxc = { version = "=0.126.0", features = ["transformer", "codegen", "semantic", "ast_visit"] }
+half = "2"
+base64 = "0.22"
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength"] }
+png = "0.17"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+# The script runtime (QuickJS, in C) and blocking on the GPU exist only outside the browser:
+# there the page's own JavaScript engine runs the script and everything GPU-side is asynchronous.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rquickjs = { version = "0.14", features = ["loader"] }
+pollster = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"

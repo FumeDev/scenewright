@@ -1,0 +1,11 @@
+target/
+.DS_Store
+out/
+node_modules/
+.venv-ref/
+target-next/
+examples/splats/*.ply
+.tools/
+crates/web/www/pkg/
+# Undo history kept beside scene files by `sw do`
+*.scene.history.json

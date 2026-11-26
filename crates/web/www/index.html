@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scenewright in the browser</title>
+<style>
+  :root { --bg: #111315; --panel: #191c20; --line: #2a2e34; --text: #d9dce1; --dim: #8b929c; --bad: #e07a7a; --ok: #7fc79a; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, "Segoe UI", system-ui, sans-serif; }
+  body { display: grid; grid-template-rows: auto 1fr auto; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
+  header, footer { grid-column: 1 / 3; display: flex; align-items: center; gap: 12px; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  footer { border-bottom: 0; border-top: 1px solid var(--line); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
+  .dot.bad { background: var(--bad); }
+  .name { font-weight: 600; }
+  .dim { color: var(--dim); }
+  .grow { flex: 1; }
+  main { position: relative; display: flex; align-items: center; justify-content: center; padding: 14px; min-height: 0; min-width: 0; }
+  canvas { max-width: 100%; max-height: 100%; box-shadow: 0 0 0 1px var(--line); background: #000; }
+  aside { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-left: 1px solid var(--line); }
+  textarea { flex: 1; min-height: 0; resize: none; border: 0; outline: 0; padding: 12px; background: #15181b; color: var(--text); font: 12px/1.5 ui-monospace, "SF Mono", Menlo, monospace; white-space: pre; tab-size: 2; }
+  #error { margin: 0; padding: 10px 12px; max-height: 40%; overflow: auto; background: #2a1414; border-top: 1px solid #6b3434; white-space: pre-wrap; font: 12px/1.45 ui-monospace, "SF Mono", Menlo, monospace; display: none; }
+  button, input[type=range] { font: inherit; color: inherit; }
+  button { background: #22262b; border: 1px solid var(--line); border-radius: 5px; padding: 3px 9px; cursor: pointer; }
+  #scrub { flex: 1; accent-color: #c9ced6; }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
+  @media (max-width: 760px) { body { grid-template-columns: 1fr; grid-template-rows: auto 1fr 1fr auto; } header, footer { grid-column: 1; flex-wrap: wrap; } aside { border-left: 0; border-top: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="dot"></span>
+  <span class="name" id="name">…</span>
+  <span class="dim" id="status">starting the engine</span>
+  <span class="grow"></span>
+  <span class="dim">the engine itself, compiled to WebAssembly — edit the script on the right</span>
+</header>
+<main><canvas id="canvas"></canvas></main>
+<aside>
+  <textarea id="source" spellcheck="false" aria-label="The film's script"></textarea>
+  <pre id="error"></pre>
+</aside>
+<footer>
+  <button id="play">Play</button>
+  <input type="range" id="scrub" min="0" max="0" value="0">
+  <span id="time" class="mono">0.00 s</span>
+  <span id="cost" class="mono dim"></span>
+</footer>
+<script type="module">
+// The page's side of the browser build. The engine (Rust → WebAssembly) strips the TypeScript,
+// measures text, compiles the graph and draws it. This page does what only a page can: fetch
+// files, and run the script's modules in the browser's own JavaScript engine.
+//
+//   index.html?script=examples/flag.ts&root=/&scale=0.5&font=/out/web-engine/font.ttc
+//   (&realtime draws path-traced stages with the real-time renderer, like `--realtime`)
+//
+// `root` is where the project is served from; module names and file paths are relative to it.
+import init, { open, library } from "./pkg/scenewright_web.js";
+
+const $ = (id) => document.getElementById(id);
+const query = new URLSearchParams(location.search);
+const root = query.get("root") ?? "/";
+const scriptName = query.get("script") ?? "examples/flag.ts";
+const scale = Number(query.get("scale") ?? 0.5);
+const url = (path) => root + path.replace(/^\/+/, "");
+
+await init();
+const session = await open($("canvas"));
+const libs = new Map(JSON.parse(library()));
+
+// Text needs a font file: a browser gives a page no access to the system's.
+const fontUrl = query.get("font");
+if (fontUrl) {
+  const r = await fetch(fontUrl);
+  if (r.ok) session.font(new Uint8Array(await r.arrayBuffer()));
+}
+
+// ---- files: scripts ask for them synchronously, so they are fetched synchronously ----
+const provided = new Set();
+function bytesOf(path) {
+  const x = new XMLHttpRequest();
+  x.open("GET", url(path), false);
+  x.overrideMimeType("text/plain; charset=x-user-defined");
+  x.send();
+  if (x.status !== 200) throw new Error(`file not found: ${path}`);
+  const text = x.responseText, out = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) out[i] = text.charCodeAt(i) & 0xff;
+  return out;
+}
+function textOf(path) {
+  const x = new XMLHttpRequest();
+  x.open("GET", url(path), false);
+  x.send();
+  if (x.status !== 200) throw new Error(`file not found: ${path}`);
+  return x.responseText;
+}
+function provide(path) {
+  if (!provided.has(path)) { session.provide(path, bytesOf(path)); provided.add(path); }
+  return path;
+}
+function join(from, file) {
+  const parts = (file.startsWith("/") ? file : from.replace(/[^/]*$/, "") + file).split("/"), out = [];
+  for (const p of parts) { if (p === "..") out.pop(); else if (p && p !== ".") out.push(p); }
+  return out.join("/");
+}
+
+// ---- what the library asks its host for ----
+let overrides = "{}";
+globalThis.__sw = {
+  measure: (text, style) => Array.from(session.measure(text, style)),
+  words: (text, style) => session.words(text, style),
+  pathBounds: (d) => Array.from(session.pathBounds(d)),
+  bvh: (meshes) => session.bvh(meshes),
+  log: (message) => console.log("[script]", message),
+  option: (name) => (name === "tier" && query.has("realtime") ? "realtime" : ""),
+  overrides: () => overrides,
+  read: (file, from) => { const path = join(from || scriptName, file); return `${path}\n${textOf(path)}`; },
+  font: (file, from) => session.font(bytesOf(join(from || scriptName, file))),
+  media(file, from, what) {
+    const path = join(from || scriptName, file);
+    if (what === "picture") return session.picture(provide(path));
+    if (what.startsWith("data:")) return session.data(provide(path), what.slice(5));
+    if (what === "model") throw new Error(`model("${file}"): 3D model files are not read in the browser build yet`);
+    throw new Error(`${what}("${file}"): footage and sound need ffmpeg, which a browser does not have`);
+  },
+  generate: (provider) => { throw new Error(`generate("${provider}"): outside programs cannot be run from a browser`); },
+};
+
+// ---- modules: TypeScript → JavaScript (in the engine) → a module the browser imports ----
+let made = [];
+async function packageFile(from, spec) {
+  const [name, ...rest] = spec.split("/");
+  const dirs = from.split("/").slice(0, -1);
+  for (let depth = dirs.length; depth >= 0; depth--) {
+    const base = [...dirs.slice(0, depth), "packages", name].join("/");
+    const r = await fetch(url(`${base}/sw-package.json`));
+    if (!r.ok) continue;
+    const manifest = await r.json();
+    return rest.length ? `${base}/${rest.join("/")}${/\.\w+$/.test(rest.at(-1)) ? "" : ".ts"}` : `${base}/${manifest.main ?? "index.ts"}`;
+  }
+  throw new Error(`Error resolving module '${spec}' from '${from}': no such package (packages/${name}/sw-package.json)`);
+}
+function moduleUrl(name, sources, done) {
+  // (Remembered before any work starts, so a module asked for twice is built once.)
+  if (!done.has(name)) done.set(name, makeModule(name, sources, done));
+  return done.get(name);
+}
+async function makeModule(name, sources, done) {
+  await null;
+  let source = sources.get(name) ?? libs.get(name);
+  if (source === undefined) {
+    const r = await fetch(url(name), { cache: "no-store" });
+    if (!r.ok) throw new Error(`cannot read ${name}`);
+    source = await r.text();
+  }
+  const stripped = JSON.parse(session.strip(name, source));
+  let js = stripped.js;
+  // Point each import at the module it names.
+  for (const spec of new Set(stripped.imports)) {
+    const target = libs.has(spec) ? spec : spec.startsWith(".") ? join(name, spec) + (/\.\w+$/.test(spec) ? "" : ".ts") : await packageFile(name, spec);
+    const at = await moduleUrl(target, sources, done);
+    js = js.replaceAll(new RegExp(`(\\b(?:from|import)\\s*)(["'])${spec.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}\\2`, "g"), `$1"${at}"`);
+  }
+  // Call stacks then name the module the way the engine knows it, so lines map back to the TypeScript.
+  const blob = URL.createObjectURL(new Blob([js, `\n//# sourceURL=${name}`], { type: "text/javascript" }));
+  made.push(blob);
+  return blob;
+}
+
+// ---- the film ----
+let info = null, frame = 0, playing = false, from = null, building = false, again = false;
+
+async function build(source) {
+  if (building) { again = true; return; }
+  building = true;
+  const started = performance.now();
+  // The library seeds Math.random and freezes the clock for scripts; the page gets its own back.
+  const [random, now] = [Math.random, Date.now];
+  try {
+    made.forEach((u) => URL.revokeObjectURL(u));
+    made = [];
+    const r = await fetch(url(scriptName.replace(/\.ts$/, ".overrides.json")), { cache: "no-store" });
+    overrides = r.ok ? JSON.stringify((await r.json()).overrides ?? {}) : "{}";
+    const entry = await moduleUrl(scriptName, new Map([[scriptName, source]]), new Map());
+    const module = await import(entry);
+    if (module.default === undefined) throw new Error("the script has no default export. End it with `export default video({ … }, () => …)`");
+    const ran = performance.now();
+    [Math.random, Date.now] = [random, now];
+    info = JSON.parse(session.load(JSON.stringify(module.default), scale));
+    $("scrub").max = info.frames - 1;
+    frame = Math.min(frame, info.frames - 1);
+    $("error").style.display = "none";
+    $("dot").className = "dot";
+    $("status").textContent = `${info.nodes} nodes · ${info.picture[0]}×${info.picture[1]} · script ${Math.round(ran - started)} ms · compiled in ${Math.round(performance.now() - ran)} ms`;
+    show(frame);
+  } catch (e) {
+    [Math.random, Date.now] = [random, now];
+    console.error(e);
+    window.lastError = e;
+    // The engine's own errors arrive as finished reports; anything the script threw is traced back to its line.
+    let text = typeof e === "string" ? e : String(e?.message ?? e);
+    if (e instanceof Error && e.stack) { try { text = session.explain(e.message, e.stack); } catch {} }
+    $("error").textContent = text + (info ? "\n\n(Showing the last version that built.)" : "");
+    $("error").style.display = "block";
+    $("dot").className = "dot bad";
+  }
+  building = false;
+  if (again) { again = false; build($("source").value); }
+}
+
+function show(f) {
+  if (!info) return;
+  frame = Math.max(0, Math.min(info.frames - 1, Math.round(f)));
+  const started = performance.now();
+  try { session.render(frame); } catch (e) { $("error").textContent = String(e); $("error").style.display = "block"; }
+  $("scrub").value = frame;
+  $("time").textContent = `${(frame / info.fps).toFixed(2)} s · frame ${frame} / ${info.frames - 1}`;
+  $("cost").textContent = `${(performance.now() - started).toFixed(1)} ms`;
+}
+function tick(now) {
+  if (!playing || !info) return;
+  if (!from) from = { t: now, frame };
+  show(Math.floor(from.frame + ((now - from.t) / 1000) * info.fps) % info.frames);
+  requestAnimationFrame(tick);
+}
+function play(on) { playing = on; from = null; $("play").textContent = on ? "Pause" : "Play"; if (on) requestAnimationFrame(tick); }
+$("play").onclick = () => play(!playing);
+$("scrub").oninput = () => { play(false); show(Number($("scrub").value)); };
+
+let timer = null;
+$("source").addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => build($("source").value), 250); });
+$("source").addEventListener("keydown", (e) => {
+  if (e.key !== "Tab") return;
+  e.preventDefault();
+  const t = e.target, at = t.selectionStart;
+  t.setRangeText("  ", at, t.selectionEnd, "end");
+});
+
+$("name").textContent = scriptName;
+document.title = `${scriptName.split("/").pop()} — Scenewright in the browser`;
+$("source").value = await (await fetch(url(scriptName), { cache: "no-store" })).text();
+window.sw = { session, build, show, state: () => ({ frame, info, error: $("error").style.display === "block" ? $("error").textContent : null }) };
+await build($("source").value);
+</script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+{
+  "name": "smoke",
+  "version": "0.1.0",
+  "description": "2D incompressible ink/smoke on a GPU grid (stable fluids: semi-Lagrangian advection, vorticity confinement, Jacobi pressure projection)",
+  "main": "index.ts",
+  "tests": [
+    { "name": "plumes", "script": "tests/plumes.ts", "at": [1.5, 3.2] }
+  ]
+}

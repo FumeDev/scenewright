@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scenewright viewport</title>
+<style>
+  :root { --bg: #111315; --panel: #191c20; --line: #2a2e34; --text: #d9dce1; --dim: #8b929c; --pick: #9ec1e6; --bad: #e07a7a; --ok: #7fc79a; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, "Segoe UI", system-ui, sans-serif; }
+  body { display: grid; grid-template-rows: auto 1fr auto; grid-template-columns: 1fr 300px; }
+  header, footer { grid-column: 1 / 3; display: flex; align-items: center; gap: 12px; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  footer { border-bottom: 0; border-top: 1px solid var(--line); }
+  header .name { font-weight: 600; }
+  .dim { color: var(--dim); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
+  .dot.bad { background: var(--bad); }
+  .grow { flex: 1; }
+  select, input, button { font: inherit; color: var(--text); background: #22262b; border: 1px solid var(--line); border-radius: 5px; padding: 3px 7px; }
+  button { cursor: pointer; }
+  button:hover { border-color: #4a515b; }
+  label { display: inline-flex; align-items: center; gap: 5px; }
+  main { position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center; padding: 14px; min-height: 0; }
+  #stage { position: relative; max-width: 100%; max-height: 100%; line-height: 0; box-shadow: 0 0 0 1px var(--line); background: #000; }
+  #picture { display: block; max-width: 100%; max-height: calc(100vh - 150px); user-select: none; -webkit-user-drag: none; }
+  #overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #overlay rect { fill: transparent; stroke: rgba(255, 255, 255, 0.28); stroke-width: 1; vector-effect: non-scaling-stroke; }
+  #overlay rect.named { stroke: rgba(255, 255, 255, 0.6); }
+  #overlay rect.sel { stroke: var(--pick); stroke-width: 2; fill: rgba(158, 193, 230, 0.10); cursor: move; }
+  #overlay rect.obj { stroke-dasharray: 5 4; }
+  aside { background: var(--panel); border-left: 1px solid var(--line); padding: 12px; overflow: auto; min-height: 0; }
+  aside h3 { margin: 0 0 6px; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--dim); font-weight: 600; }
+  aside section { margin-bottom: 18px; }
+  .kv { display: grid; grid-template-columns: 78px 1fr; gap: 3px 8px; }
+  .kv span:nth-child(odd) { color: var(--dim); }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; word-break: break-all; }
+  .field { display: grid; grid-template-columns: 78px 1fr; gap: 8px; align-items: center; margin: 4px 0; }
+  .field input { width: 100%; }
+  .row { display: flex; gap: 6px; }
+  .row input { min-width: 0; }
+  #scrub { flex: 1; accent-color: #c9ced6; }
+  #error { position: absolute; left: 14px; right: 14px; bottom: 14px; max-height: 55%; overflow: auto; margin: 0; padding: 10px 12px; background: rgba(40, 18, 18, 0.95); border: 1px solid #6b3434; border-radius: 6px; white-space: pre-wrap; display: none; }
+  .tag { font-size: 11px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 10px; color: var(--dim); }
+  ul.plain { list-style: none; margin: 0; padding: 0; }
+  ul.plain li { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; }
+  ul.plain button { padding: 0 6px; }
+  @media (max-width: 760px) { body { grid-template-columns: 1fr; } aside { grid-column: 1; border-left: 0; border-top: 1px solid var(--line); max-height: 38vh; } header, footer { grid-column: 1; flex-wrap: wrap; } }
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="dot"></span>
+  <span class="name" id="name">…</span>
+  <span class="dim" id="status"></span>
+  <span class="grow"></span>
+  <label class="dim">show <select id="node"></select></label>
+  <label class="dim"><input type="checkbox" id="boxes" checked> boxes</label>
+</header>
+<main>
+  <div id="stage">
+    <img id="picture" alt="the frame">
+    <svg id="overlay" preserveAspectRatio="none"></svg>
+  </div>
+  <pre id="error" class="mono"></pre>
+</main>
+<aside>
+  <section>
+    <h3>Selected</h3>
+    <div id="selected" class="dim">Click something in the picture.</div>
+  </section>
+  <section id="editSection" style="display:none">
+    <h3>Change without editing the script</h3>
+    <div id="edit"></div>
+  </section>
+  <section>
+    <h3>Override layer</h3>
+    <div id="layer" class="dim">Nothing is overridden.</div>
+  </section>
+  <section>
+    <h3>At this pixel</h3>
+    <div id="pixel" class="dim mono">—</div>
+  </section>
+</aside>
+<footer>
+  <button id="play" title="Space">Play</button>
+  <input type="range" id="scrub" min="0" max="0" value="0" step="1">
+  <span id="time" class="mono">0.00 s</span>
+  <span id="cost" class="dim mono"></span>
+</footer>
+<script>
+const $ = (id) => document.getElementById(id);
+let state = null, frame = 0, playing = false, playFrom = null;
+let busy = false, wanted = null, selected = null, items = [], stages = [], layer = {};
+const get = (url) => fetch(url).then((r) => r.json());
+
+async function refreshState() {
+  state = await get("/api/state");
+  $("name").textContent = (state.script || "").split("/").pop();
+  $("dot").className = "dot" + (state.ok ? "" : " bad");
+  $("status").textContent = `revision ${state.revision} · rebuilt in ${Math.round(state.reloadMs)} ms` + (state.warnings?.length ? ` · ${state.warnings.length} warning(s)` : "");
+  $("error").style.display = state.ok ? "none" : "block";
+  $("error").textContent = state.ok ? "" : "The script does not build. Showing the last version that did.\n\n" + state.error;
+  if (!state.frames) return;
+  $("scrub").max = state.frames - 1;
+  frame = Math.min(frame, state.frames - 1);
+  $("overlay").setAttribute("viewBox", `0 0 ${state.size[0]} ${state.size[1]}`);
+  const pick = $("node"), had = pick.value;
+  pick.innerHTML = "";
+  for (const n of state.nodes.filter((n) => n.texture)) {
+    const o = document.createElement("option");
+    o.value = n.id === state.output ? "" : n.id;
+    o.textContent = n.id === state.output ? `${n.id} (the film)` : `${n.id} · ${n.kind}`;
+    pick.appendChild(o);
+  }
+  pick.value = [...pick.options].some((o) => o.value === had) ? had : "";
+  layer = (await get("/api/overrides")).overrides || {};
+  drawLayer();
+}
+
+// One request at a time; while one is in flight only the newest wish is kept.
+async function show(f) {
+  if (!state?.frames) return;
+  frame = Math.max(0, Math.min(state.frames - 1, Math.round(f)));
+  $("scrub").value = frame;
+  $("time").textContent = `${(frame / state.fps).toFixed(2)} s · frame ${frame} / ${state.frames - 1}`;
+  if (busy) { wanted = frame; return; }
+  busy = true;
+  const started = performance.now(), asked = frame;
+  try {
+    const node = $("node").value;
+    const r = await fetch(`/api/frame?frame=${asked}${node ? "&node=" + encodeURIComponent(node) : ""}`);
+    if (r.ok) {
+      const url = URL.createObjectURL(await r.blob()), old = $("picture").src;
+      $("picture").src = url;
+      if (old.startsWith("blob:")) URL.revokeObjectURL(old);
+      $("cost").textContent = `${Math.round(performance.now() - started)} ms`;
+    }
+  } finally {
+    busy = false;
+    if (wanted !== null && wanted !== asked) { const next = wanted; wanted = null; show(next); } else { wanted = null; if (!playing) refreshBoxes(); }
+  }
+}
+
+let boxTimer = null;
+function refreshBoxes() {
+  clearTimeout(boxTimer);
+  boxTimer = setTimeout(async () => {
+    if (!$("boxes").checked || !state?.frames) { $("overlay").innerHTML = ""; return; }
+    const at = frame, data = await get(`/api/inspect?frame=${at}`);
+    if (at !== frame) return;
+    items = (data.items || []).filter((i) => i.kind !== "group" && i.opacity > 0);
+    stages = data.stages || [];
+    drawBoxes();
+  }, playing ? 400 : 60);
+}
+
+function drawBoxes(shift) {
+  const svg = $("overlay");
+  svg.innerHTML = "";
+  if (!$("boxes").checked) return;
+  const add = (b, cls, title) => {
+    const r = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    r.setAttribute("x", b[0]); r.setAttribute("y", b[1]); r.setAttribute("width", Math.max(1, b[2] - b[0])); r.setAttribute("height", Math.max(1, b[3] - b[1]));
+    r.setAttribute("class", cls);
+    const t = document.createElementNS("http://www.w3.org/2000/svg", "title");
+    t.textContent = title;
+    r.appendChild(t);
+    svg.appendChild(r);
+  };
+  for (const it of items) {
+    const sel = selected?.type === "item" && (it.id ? it.id === selected.id : it.path === selected.path);
+    const b = sel && shift ? [it.bounds[0] + shift[0], it.bounds[1] + shift[1], it.bounds[2] + shift[0], it.bounds[3] + shift[1]] : it.bounds;
+    add(b, (it.id ? "named" : "") + (sel ? " sel" : ""), it.id ? `${it.id} — ${it.label}` : it.label);
+  }
+  for (const st of stages) for (const o of st.objects || []) {
+    if (!o.screen || !o.visible) continue;
+    const sel = selected?.type === "object" && selected.id === o.id;
+    add(o.screen, "obj named" + (sel ? " sel" : ""), `${o.id} (3D object in ${st.id})`);
+  }
+}
+
+const esc = (s) => String(s ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+const site = (s) => (s ? `${s.file}:${s.line}` : "?");
+
+function videoPoint(e) {
+  const r = $("picture").getBoundingClientRect();
+  return [((e.clientX - r.left) / r.width) * state.size[0], ((e.clientY - r.top) / r.height) * state.size[1]];
+}
+
+async function pickAt(x, y) {
+  const p = await get(`/api/pick?frame=${frame}&x=${x.toFixed(1)}&y=${y.toFixed(1)}`);
+  const out = (p.values || []).find((v) => v.node === state.output) || (p.values || [])[0];
+  $("pixel").innerHTML = out ? `(${Math.round(x)}, ${Math.round(y)}) ${esc(out.node)}<br>linear ${out.linear.map((v) => v.toFixed(3)).join(", ")}` : "—";
+  if (p.object) selected = { type: "object", id: p.object.object, stage: p.object.stage };
+  else if (p.item) selected = { type: "item", id: p.item.id, path: p.item.path, item: p.item };
+  else selected = null;
+  drawSelected();
+  drawBoxes();
+}
+
+function editableOf(id) { return (state.editable || []).find((e) => e.id === id); }
+
+function drawSelected() {
+  const el = $("selected"), edit = $("edit"), section = $("editSection");
+  section.style.display = "none";
+  if (!selected) { el.className = "dim"; el.textContent = "Nothing there. Click a text, a shape or a 3D object."; return; }
+  el.className = "";
+  const e = selected.id ? editableOf(selected.id) : null;
+  if (selected.type === "item") {
+    const it = selected.item, b = it.bounds.map(Math.round);
+    el.innerHTML = `<div class="kv"><span>id</span><span>${it.id ? esc(it.id) : '<span class="dim">none</span>'}</span><span>what</span><span>${esc(it.label)}</span>
+      <span>box</span><span class="mono">${b[0]}, ${b[1]} → ${b[2]}, ${b[3]}</span><span>opacity</span><span>${it.opacity.toFixed(2)}</span>
+      <span>made at</span><span class="mono">${esc(site(it.site))}</span></div>`;
+    if (!it.id) { el.innerHTML += `<p class="dim">Give it an <span class="mono">id</span> in the script to move or restyle it from here.</p>`; return; }
+  } else {
+    const o = stages.flatMap((s) => s.objects || []).find((o) => o.id === selected.id);
+    el.innerHTML = `<div class="kv"><span>id</span><span>${esc(selected.id)}</span><span>what</span><span>3D object in ${esc(selected.stage)}</span>
+      ${o ? `<span>center</span><span class="mono">${o.center.map((v) => v.toFixed(2)).join(", ")} m</span><span>size</span><span class="mono">${o.size.map((v) => v.toFixed(2)).join(" × ")} m</span><span>made at</span><span class="mono">${esc(site(o.site))}</span>` : ""}</div>`;
+  }
+  if (!e) return;
+  section.style.display = "";
+  const now = { ...(e.values || {}), ...(layer[e.id] || {}) };
+  const fields = selected.type === "item"
+    ? [["at", "position", 2], ["opacity", "opacity", 1], ["scale", "scale", 1], ["rotate", "rotate °", 1], ["color", "color", 0], ...(e.kind === "text" ? [["text", "text", 0], ["size", "font size", 1]] : [])]
+    : [["offset", "move (m)", 3], ["rotate", "rotate °", 3], ["scale", "scale", 1], ["color", "color", 0]];
+  edit.innerHTML = "";
+  for (const [key, label, n] of fields) {
+    let v = now[key];
+    // Colors arrive as sRGB [r, g, b, a] numbers: show them as hex.
+    if (key === "color" && Array.isArray(v) && v.every((x) => typeof x === "number")) v = "#" + v.slice(0, 3).map((x) => Math.round(Math.max(0, Math.min(1, x)) * 255).toString(16).padStart(2, "0")).join("");
+    const wrap = document.createElement("div");
+    wrap.className = "field";
+    wrap.innerHTML = `<span class="dim">${label}</span><div class="row"></div>`;
+    const row = wrap.lastChild;
+    const simple = n === 0 ? typeof v === "string" || v === undefined : n === 1 ? typeof v === "number" || v === undefined : Array.isArray(v) && v.every((x) => typeof x === "number") || v === undefined;
+    if (!simple) { row.innerHTML = `<span class="dim">animated in the script</span>`; edit.appendChild(wrap); continue; }
+    const inputs = [];
+    for (let k = 0; k < Math.max(1, n); k++) {
+      const i = document.createElement("input");
+      i.type = n === 0 ? "text" : "number";
+      if (n > 0) i.step = key === "opacity" ? 0.05 : key === "offset" || key === "scale" ? 0.05 : 1;
+      i.value = n === 0 ? (v ?? "") : n === 1 ? (v ?? (key === "opacity" || key === "scale" ? 1 : 0)) : (v ?? Array(n).fill(0))[k];
+      i.onchange = () => {
+        const val = n === 0 ? i.value : n === 1 ? Number(i.value) : inputs.map((x) => Number(x.value));
+        setOverride(e.id, { [key]: val === "" ? null : val });
+      };
+      inputs.push(i);
+      row.appendChild(i);
+    }
+    edit.appendChild(wrap);
+  }
+  if (layer[e.id]) {
+    const b = document.createElement("button");
+    b.textContent = "Back to what the script says";
+    b.onclick = () => setOverride(e.id, null, true);
+    edit.appendChild(b);
+  }
+}
+
+function drawLayer() {
+  const el = $("layer"), ids = Object.keys(layer);
+  if (!ids.length) { el.className = "dim"; el.textContent = "Nothing is overridden."; return; }
+  el.className = "";
+  el.innerHTML = `<ul class="plain">${ids.map((id) => `<li><span><b>${esc(id)}</b> <span class="dim mono">${esc(Object.keys(layer[id]).join(", "))}</span></span><button data-id="${esc(id)}" title="Remove">×</button></li>`).join("")}</ul>` +
+    ((state.overridesUnused || []).length ? `<p style="color:var(--bad)">No longer in the script: ${state.overridesUnused.map(esc).join(", ")}</p>` : "");
+  el.querySelectorAll("button").forEach((b) => (b.onclick = () => setOverride(b.dataset.id, null, true)));
+}
+
+async function setOverride(id, set, remove) {
+  await fetch("/api/override", { method: "POST", body: JSON.stringify(remove ? { id, remove: true } : { id, set }) });
+  // The rebuild announces itself over /api/events; refresh then.
+}
+
+// Dragging a selected text or shape moves it: the new position goes into the override layer.
+let drag = null;
+$("overlay").addEventListener("mousedown", (e) => {
+  if (!state?.frames) return;
+  const p = videoPoint(e);
+  const it = selected?.type === "item" && selected.id && items.find((i) => i.id === selected.id);
+  if (it && p[0] >= it.bounds[0] && p[0] <= it.bounds[2] && p[1] >= it.bounds[1] && p[1] <= it.bounds[3] && editableOf(selected.id)) {
+    drag = { from: p, id: selected.id, moved: false };
+    e.preventDefault();
+  } else {
+    drag = { from: p, click: true };
+  }
+});
+window.addEventListener("mousemove", (e) => {
+  if (!drag || drag.click) return;
+  const p = videoPoint(e);
+  drag.shift = [p[0] - drag.from[0], p[1] - drag.from[1]];
+  drag.moved = Math.hypot(...drag.shift) > 2;
+  if (drag.moved) drawBoxes(drag.shift);
+});
+window.addEventListener("mouseup", (e) => {
+  if (!drag) return;
+  const d = drag;
+  drag = null;
+  if (d.click || !d.moved) { pickAt(...d.from); return; }
+  const ed = editableOf(d.id), at = (layer[d.id] || {}).at || ed.values?.at;
+  if (!Array.isArray(at) || typeof at[0] !== "number") return;
+  setOverride(d.id, { at: [Math.round(at[0] + d.shift[0]), Math.round(at[1] + d.shift[1])] });
+});
+
+function tick(now) {
+  if (!playing) return;
+  if (playFrom === null) playFrom = { t: now, frame };
+  const f = (playFrom.frame + ((now - playFrom.t) / 1000) * state.fps) % state.frames;
+  show(f);
+  requestAnimationFrame(tick);
+}
+function setPlaying(on) {
+  playing = on && !!state?.frames;
+  playFrom = null;
+  $("play").textContent = playing ? "Pause" : "Play";
+  if (playing) requestAnimationFrame(tick); else refreshBoxes();
+}
+$("play").onclick = () => setPlaying(!playing);
+$("scrub").oninput = () => { setPlaying(false); show(Number($("scrub").value)); };
+$("node").onchange = () => show(frame);
+$("boxes").onchange = () => refreshBoxes();
+window.addEventListener("keydown", (e) => {
+  if (["INPUT", "SELECT"].includes(e.target.tagName) && e.target.type !== "range") return;
+  if (e.code === "Space") { e.preventDefault(); setPlaying(!playing); }
+  if (e.code === "ArrowRight") { setPlaying(false); show(frame + (e.shiftKey ? 10 : 1)); }
+  if (e.code === "ArrowLeft") { setPlaying(false); show(frame - (e.shiftKey ? 10 : 1)); }
+});
+
+async function rebuilt() {
+  await refreshState();
+  await show(frame);
+  if (selected) {
+    // Keep the selection on the same thing after it moved.
+    if (selected.type === "item" && selected.id) {
+      const data = await get(`/api/inspect?frame=${frame}`);
+      const it = (data.items || []).find((i) => i.id === selected.id);
+      if (it) selected.item = it;
+    }
+    drawSelected();
+  }
+}
+new EventSource("/api/events").onmessage = rebuilt;
+rebuilt();
+</script>
+</body>
+</html>

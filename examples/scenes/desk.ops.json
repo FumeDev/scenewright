@@ -1,0 +1,35 @@
+[
+  { "op": "material", "name": "oak", "base": "matte", "color": "#a9773f", "roughness": 0.55 },
+  { "op": "material", "name": "steel", "base": "metal", "color": "#9aa0a6" },
+  { "op": "material", "name": "fabric", "base": "matte", "color": "#2f4b66" },
+
+  { "op": "add", "path": "desk/top", "shape": { "kind": "box", "size": [1.5, 0.04, 0.7], "radius": 0.01 }, "position": [0, 0.73, 0], "material": "oak", "note": "work surface, 75 cm high" },
+  { "op": "add", "path": "desk/leg.1", "shape": { "kind": "box", "size": [0.04, 0.71, 0.04] }, "position": [0.7, 0.355, 0.3], "material": "steel" },
+  { "op": "copy", "path": "desk/leg.1", "to": "desk/leg.2", "position": [-0.7, 0.355, 0.3] },
+  { "op": "copy", "path": "desk/leg.1", "to": "desk/leg.3", "position": [0.7, 0.355, -0.3] },
+  { "op": "copy", "path": "desk/leg.1", "to": "desk/leg.4", "position": [-0.7, 0.355, -0.3] },
+
+  { "op": "add", "path": "monitor/foot", "shape": { "kind": "cylinder", "radius": 0.11, "height": 0.012 }, "position": [0, 0.006, 0], "material": "steel" },
+  { "op": "add", "path": "monitor/neck", "shape": { "kind": "box", "size": [0.04, 0.2, 0.02] }, "position": [0, 0.112, -0.02], "material": "steel" },
+  { "op": "add", "path": "monitor/panel", "shape": { "kind": "box", "size": [0.62, 0.36, 0.02], "radius": 0.008 }, "position": [0, 0.33, 0], "material": "glossy", "color": "#0c0d10" },
+  { "op": "add", "path": "monitor/screen", "shape": { "kind": "box", "size": [0.59, 0.33, 0.002] }, "position": [0, 0.33, 0.011], "material": { "color": "#101820", "emissive": [0.25, 0.55, 0.9], "roughness": 0.2 }, "note": "lit: path-traced, it lights the desk" },
+  { "op": "set", "path": "monitor", "place": { "on": "desk", "at": [0, -0.15] }, "tags": ["tech"] },
+
+  { "op": "add", "path": "mug", "shape": { "kind": "lathe", "profile": [[0, 0], [0.04, 0], [0.042, 0.095], [0.037, 0.095], [0.035, 0.008], [0, 0.008]] }, "place": { "on": "desk", "at": [0.5, 0.12] }, "material": "glossy", "color": "#e9e4dc" },
+  { "op": "add", "path": "lamp/base", "shape": { "kind": "cylinder", "radius": 0.08, "height": 0.02 }, "position": [0, 0.01, 0], "material": "steel" },
+  { "op": "add", "path": "lamp/stem", "shape": { "kind": "cylinder", "radius": 0.008, "height": 0.4 }, "position": [0, 0.22, 0], "material": "steel" },
+  { "op": "add", "path": "lamp/shade", "shape": { "kind": "cone", "radius": 0.09, "height": 0.1 }, "position": [0, 0.45, 0], "material": "matte", "color": "#d8b24a" },
+  { "op": "add", "path": "lamp/bulb", "shape": { "kind": "sphere", "radius": 0.025 }, "position": [0, 0.41, 0], "material": { "color": "#fff3d6", "emissive": [9, 7.5, 5] } },
+  { "op": "set", "path": "lamp", "place": { "on": "desk", "at": [-0.55, -0.1] } },
+
+  { "op": "add", "path": "chair/seat", "shape": { "kind": "box", "size": [0.45, 0.07, 0.45], "radius": 0.03, "soft": 0.4 }, "position": [0, 0.46, 0], "material": "fabric" },
+  { "op": "add", "path": "chair/back", "shape": { "kind": "box", "size": [0.43, 0.5, 0.05], "radius": 0.02, "soft": 0.3 }, "position": [0, 0.735, 0.2], "rotation": [8, 0, 0], "material": "fabric" },
+  { "op": "add", "path": "chair/post", "shape": { "kind": "cylinder", "radius": 0.025, "height": 0.4 }, "position": [0, 0.225, 0], "material": "steel" },
+  { "op": "add", "path": "chair/foot", "shape": { "kind": "cylinder", "radius": 0.26, "height": 0.025 }, "position": [0, 0.0125, 0], "material": "steel" },
+  { "op": "set", "path": "chair", "place": { "beside": "desk", "side": "front", "gap": -0.1 }, "rotation": [0, 20, 0], "tags": ["seat"] },
+
+  { "op": "world", "lighting": "soft", "ground": { "color": "#c9c4ba", "roughness": 0.8 }, "background": "#20242b" },
+  { "op": "camera", "name": "main", "target": ["desk", "chair"], "azimuth": 32, "elevation": 18, "fill": 0.8 },
+  { "op": "camera", "name": "close", "target": "mug", "azimuth": 60, "elevation": 25, "distance": 0.8, "fov": 30 },
+  { "op": "render", "size": [1280, 720], "camera": "main" }
+]

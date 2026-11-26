@@ -1,0 +1,9 @@
+{
+  "name": "drape",
+  "version": "0.1.0",
+  "description": "A square cloth that falls under gravity and drapes over a sphere and the floor.",
+  "main": "index.ts",
+  "tests": [
+    { "name": "settle", "script": "tests/settle.ts", "at": [0.6, 2.0, 3.5] }
+  ]
+}

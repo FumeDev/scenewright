@@ -1,0 +1,9 @@
+{
+  "name": "fluid",
+  "version": "0.1.0",
+  "description": "2D particle liquid (position-based fluids) on the GPU with a uniform-grid neighbour search, plus a liquid-surface renderer.",
+  "main": "index.ts",
+  "tests": [
+    { "name": "dam-small", "script": "tests/dam-small.ts", "at": [0.4, 1.2, 2.0] }
+  ]
+}

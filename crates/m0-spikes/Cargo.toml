@@ -1,0 +1,19 @@
+[package]
+name = "m0-spikes"
+edition.workspace = true
+version.workspace = true
+publish = false
+rust-version = "1.93"
+
+[dependencies]
+wgpu = "30"
+vello = "0.11"
+parley = "0.12"
+naga = { version = "30", features = ["wgsl-in"] }
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+anyhow = "1"
+rquickjs = { version = "0.14", features = ["loader"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+oxc = { version = "=0.126.0", features = ["transformer", "codegen", "semantic"] }

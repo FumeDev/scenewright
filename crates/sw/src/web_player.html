@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scenewright web player</title>
+<style>
+  html, body { height: 100%; margin: 0; background: #111315; color: #d9dce1; font: 13px/1.45 -apple-system, "Segoe UI", system-ui, sans-serif; }
+  body { display: grid; grid-template-rows: 1fr auto; }
+  main { display: flex; align-items: center; justify-content: center; min-height: 0; padding: 14px; }
+  canvas { max-width: 100%; max-height: calc(100vh - 80px); box-shadow: 0 0 0 1px #2a2e34; background: #000; }
+  footer { display: flex; align-items: center; gap: 12px; padding: 8px 12px; background: #191c20; border-top: 1px solid #2a2e34; }
+  button, input { font: inherit; color: inherit; background: #22262b; border: 1px solid #2a2e34; border-radius: 5px; padding: 3px 9px; }
+  #scrub { flex: 1; accent-color: #c9ced6; }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
+  .dim { color: #8b929c; }
+  #message { max-width: 720px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<main><canvas id="canvas"></canvas><div id="message" class="mono"></div></main>
+<footer>
+  <button id="play">Play</button>
+  <input type="range" id="scrub" min="0" max="0" value="0">
+  <span id="time" class="mono">0.00 s</span>
+  <span id="cost" class="mono dim"></span>
+</footer>
+<script type="module">
+// A second executor for Scenewright graphs, written against WebGPU. It runs what `sw web` wrote:
+// film.json (every node, kernels as WGSL text with their bindings) and data.bin (buffer contents,
+// and each kernel's parameter values for every frame, worked out by the native engine).
+// Kernels, buffers and simulations run here. Text, shapes and footage arrive as pictures.
+const $ = (id) => document.getElementById(id);
+const say = (text) => { $("message").textContent = text; $("canvas").style.display = "none"; };
+
+const film = await (await fetch("film.json")).json();
+const bin = await (await fetch("data.bin")).arrayBuffer();
+const adapter = navigator.gpu && (await navigator.gpu.requestAdapter());
+if (!adapter) { say("This browser has no WebGPU. Open the page in a browser that does."); throw new Error("no WebGPU"); }
+const want = ["maxStorageBuffersPerShaderStage", "maxBufferSize", "maxStorageBufferBindingSize", "maxSampledTexturesPerShaderStage", "maxComputeWorkgroupsPerDimension"];
+const device = await adapter.requestDevice({ requiredLimits: Object.fromEntries(want.map((k) => [k, adapter.limits[k]])) });
+device.addEventListener("uncapturederror", (e) => { console.error(e.error.message); say("The GPU reported an error:\n\n" + e.error.message); });
+
+const N = film.nodes, R = [];
+const fps = film.fps, frames = film.frames;
+const U = GPUBufferUsage, T = GPUTextureUsage, S = GPUShaderStage;
+const samplers = [
+  device.createSampler({ magFilter: "linear", minFilter: "linear" }),
+  device.createSampler({}),
+  device.createSampler({ magFilter: "linear", minFilter: "linear", compare: "less-equal" }),
+  device.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "repeat", addressModeV: "repeat" }),
+];
+const align = device.limits.minUniformBufferOffsetAlignment;
+const up = (n, a) => Math.ceil(n / a) * a;
+
+function texture(size, format, usage, sampleCount = 1) {
+  const t = device.createTexture({ size, format, sampleCount, usage });
+  return { texture: t, view: t.createView(), size, format };
+}
+const TARGET = T.RENDER_ATTACHMENT | T.TEXTURE_BINDING | T.COPY_SRC | T.COPY_DST;
+
+function layouts(n, compute) {
+  const vis = compute ? S.COMPUTE : S.VERTEX | S.FRAGMENT;
+  const e0 = [{ binding: 0, visibility: vis, buffer: { type: "uniform", hasDynamicOffset: compute, minBindingSize: 48 } }];
+  if (n.hasParams) e0.push({ binding: 1, visibility: vis, buffer: { type: "uniform", hasDynamicOffset: compute, minBindingSize: n.paramsSize } });
+  ["filtering", "non-filtering", "comparison", "filtering"].forEach((type, k) => e0.push({ binding: 2 + k, visibility: vis, sampler: { type } }));
+  const e1 = n.binds.map((b) => ({
+    binding: b.binding, visibility: vis,
+    ...(b.kind === "texture" ? { texture: { sampleType: "float" } } : b.kind === "depth" ? { texture: { sampleType: "depth" } }
+      : { buffer: { type: b.kind === "storage" ? "storage" : "read-only-storage" } }),
+  }));
+  const bgl0 = device.createBindGroupLayout({ entries: e0 }), bgl1 = device.createBindGroupLayout({ entries: e1 });
+  return { bgl0, bgl1, layout: device.createPipelineLayout({ bindGroupLayouts: [bgl0, bgl1] }) };
+}
+
+function groups(n, r, l, compute) {
+  r.frameBuf = device.createBuffer({ size: compute ? r.slot * r.runs : 48, usage: U.UNIFORM | U.COPY_DST });
+  const g0 = [{ binding: 0, resource: { buffer: r.frameBuf, size: 48 } }];
+  if (n.hasParams) {
+    r.paramsBuf = device.createBuffer({ size: compute ? r.paramsSlot * n.substeps : n.paramsSize, usage: U.UNIFORM | U.COPY_DST });
+    g0.push({ binding: 1, resource: { buffer: r.paramsBuf, size: n.paramsSize } });
+  }
+  samplers.forEach((s, k) => g0.push({ binding: 2 + k, resource: s }));
+  r.bg0 = device.createBindGroup({ layout: l.bgl0, entries: g0 });
+  r.bg1 = device.createBindGroup({
+    layout: l.bgl1,
+    entries: n.binds.map((b) => {
+      const t = R[b.node];
+      const resource = b.previous ? r.prev.view : b.kind === "depth" ? t.depthView : b.kind === "texture" ? t.tex.view : { buffer: t.buffer };
+      return { binding: b.binding, resource };
+    }),
+  });
+}
+
+const blends = {
+  alpha: { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } },
+  add: { color: { srcFactor: "one", dstFactor: "one" }, alpha: { srcFactor: "one", dstFactor: "one" } },
+};
+
+for (const i of film.order) {
+  const n = N[i], r = (R[i] = { n });
+  if (n.kind === "buffer") {
+    r.buffer = device.createBuffer({ size: up(Math.max(n.bytes, 4), 4), usage: U.STORAGE | U.COPY_DST | U.COPY_SRC });
+    if (n.start) device.queue.writeBuffer(r.buffer, 0, bin, n.start.offset, n.start.length);
+  } else if (n.kind === "picture" || n.kind === "baked") {
+    if (n.kind === "picture") {
+      const bmp = await createImageBitmap(await (await fetch(n.file)).blob(), { colorSpaceConversion: "none" });
+      r.tex = texture([bmp.width, bmp.height], "rgba8unorm-srgb", TARGET);
+      device.queue.copyExternalImageToTexture({ source: bmp }, { texture: r.tex.texture, premultipliedAlpha: true }, [bmp.width, bmp.height]);
+    } else {
+      r.tex = texture(n.size, "rgba8unorm-srgb", TARGET);
+      r.shown = -1;
+      r.cache = new Map();
+    }
+  } else if (n.kind === "image") {
+    const l = layouts(n, false), module = device.createShaderModule({ code: n.wgsl });
+    r.tex = texture(n.size, n.format, TARGET);
+    if (n.feedback) r.prev = texture(n.size, n.format, TARGET);
+    r.pipeline = device.createRenderPipeline({ layout: l.layout, vertex: { module, entryPoint: "sw_vs" }, fragment: { module, entryPoint: "sw_fs", targets: [{ format: n.format }] } });
+    groups(n, r, l, false);
+  } else if (n.kind === "draw") {
+    const l = layouts(n, false), module = device.createShaderModule({ code: n.wgsl });
+    if (n.into === null) {
+      // This draw owns the target: color, the multisampled surface it resolves from, depth.
+      if (n.color) r.tex = texture(n.size, n.format, TARGET);
+      r.pass = { color: null, resolve: null, depth: null, clear: true };
+      if (n.color) {
+        if (n.msaa > 1) { r.pass.color = texture(n.size, n.format, T.RENDER_ATTACHMENT, n.msaa).view; r.pass.resolve = r.tex.view; } else r.pass.color = r.tex.view;
+      }
+      if (n.depth) {
+        const d = texture(n.size, "depth32float", n.msaa === 1 ? T.RENDER_ATTACHMENT | T.TEXTURE_BINDING : T.RENDER_ATTACHMENT, n.msaa);
+        r.pass.depth = d.view;
+        if (n.msaa === 1) r.depthView = d.view;
+      }
+    } else {
+      r.pass = { ...R[n.into].pass, clear: false };
+      r.tex = R[n.into].tex;
+    }
+    r.pipeline = device.createRenderPipeline({
+      layout: l.layout,
+      vertex: { module, entryPoint: "sw_vs" },
+      ...(n.color ? { fragment: { module, entryPoint: "sw_fs", targets: [{ format: n.format, ...(blends[n.blend] ? { blend: blends[n.blend] } : {}) }] } } : {}),
+      primitive: { topology: n.topology, cullMode: n.cull },
+      ...(n.depth ? { depthStencil: { format: "depth32float", depthWriteEnabled: n.depthWrite, depthCompare: "less" } } : {}),
+      multisample: { count: n.msaa },
+    });
+    groups(n, r, l, false);
+  } else if (n.kind === "compute") {
+    const l = layouts(n, true), module = device.createShaderModule({ code: n.wgsl });
+    r.slot = up(48, align);
+    r.paramsSlot = up(Math.max(n.paramsSize, 16), align);
+    r.runs = n.substeps * n.repeats.reduce((a, x) => a * x[1], 1) + 1;
+    r.frames = new ArrayBuffer(r.slot * r.runs);
+    r.step = device.createComputePipeline({ layout: l.layout, compute: { module, entryPoint: "sw_step" } });
+    if (n.hasInit) r.init = device.createComputePipeline({ layout: l.layout, compute: { module, entryPoint: "sw_init" } });
+    groups(n, r, l, true);
+  }
+}
+
+// Which nodes hold state from frame to frame, and everything they read: what a replay must run.
+const stateful = (n) => (n.kind === "compute" && !n.stateless) || (n.kind === "image" && n.feedback);
+const inStep = new Set();
+for (const i of film.order) {
+  if (!stateful(N[i])) continue;
+  const todo = [i];
+  while (todo.length) {
+    const j = todo.pop();
+    if (inStep.has(j)) continue;
+    inStep.add(j);
+    for (const b of N[j].binds || []) todo.push(b.node);
+    for (const m of film.order) if (N[m].kind === "draw" && N[m].into === j) todo.push(m);
+  }
+}
+const stepSet = film.order.filter((i) => inStep.has(i));
+let stateFrame = -1;
+
+function frameBytes(view, at, time, dt, frame, count, logical, physical, row, iteration) {
+  view.setFloat32(at, time, true); view.setFloat32(at + 4, dt, true); view.setUint32(at + 8, frame, true); view.setUint32(at + 12, count, true);
+  view.setFloat32(at + 16, logical[0], true); view.setFloat32(at + 20, logical[1], true); view.setUint32(at + 24, row, true); view.setUint32(at + 28, 0, true);
+  view.setFloat32(at + 32, physical[0], true); view.setFloat32(at + 36, physical[1], true); view.setUint32(at + 40, 1, true); view.setUint32(at + 44, iteration, true);
+}
+const scratch = new DataView(new ArrayBuffer(48));
+function uniforms(r, frame, time, count, logical, physical) {
+  const n = r.n, local = frame - Math.round(n.t0 * fps);
+  frameBytes(scratch, 0, time - n.t0, 1 / fps, Math.max(local, 0), count, logical, physical, 0, 0);
+  device.queue.writeBuffer(r.frameBuf, 0, scratch.buffer);
+  if (n.params) device.queue.writeBuffer(r.paramsBuf, 0, bin, n.params.offset + (n.params.perFrame ? frame * n.params.stride : 0), n.params.stride);
+  return local;
+}
+const clearTo = (enc, view, value = [0, 0, 0, 0]) => enc.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: value }] }).end();
+
+function expand(paths, lo, hi, depth, turn, out) {
+  let m = lo;
+  while (m < hi) {
+    const here = paths[m][depth];
+    if (!here) { out.push([m, turn]); m += 1; continue; }
+    let end = m + 1;
+    while (end < hi && paths[end][depth] && paths[end][depth][0] === here[0]) end += 1;
+    for (let k = 0; k < here[1]; k++) expand(paths, m, end, depth + 1, k, out);
+    m = end;
+  }
+}
+
+// One video frame of a group of compute kernels: see step_group in the native executor.
+function stepGroup(enc, members, frame) {
+  const first = N[members[0]], local = frame - Math.round(first.t0 * fps);
+  if (local < 0) return;
+  const stateless = first.stateless, starting = stateless || local === 0, stepping = stateless || local > 0;
+  const substeps = stepping ? first.substeps : 1;
+  const order = [];
+  expand(members.map((i) => N[i].repeats), 0, members.length, 0, 0, order);
+  const dt = stateless ? 1 / fps : stepping ? 1 / (fps * substeps) : 0;
+  const used = members.map(() => 0), runs = [];
+  const size = film.size;
+  for (let s = 0; s < substeps; s++) {
+    const t = stateless ? local / fps : stepping ? (local - 1) / fps + dt * (s + 1) : 0;
+    const plan = [];
+    if (starting && s === 0) members.forEach((_, m) => plan.push([m, 0, true]));
+    if (stepping) for (const [m, turn] of order) plan.push([m, turn, false]);
+    for (const [m, turn, isInit] of plan) {
+      const r = R[members[m]], n = r.n;
+      if (isInit && !r.init) continue;
+      const at = used[m] * r.slot;
+      frameBytes(new DataView(r.frames), at, t, dt, local, n.count, size, size, n.row, turn);
+      runs.push([m, at, r.paramsSlot * s, isInit]);
+      used[m] += 1;
+    }
+  }
+  members.forEach((i, m) => {
+    const r = R[i], n = r.n;
+    if (!used[m]) return;
+    device.queue.writeBuffer(r.frameBuf, 0, r.frames, 0, used[m] * r.slot);
+    if (n.params) for (let s = 0; s < substeps; s++) {
+      const from = n.params.offset + (n.params.perFrame ? (frame * n.params.perFrame + (stateless || !stepping ? 0 : s)) * n.params.stride : 0);
+      device.queue.writeBuffer(r.paramsBuf, r.paramsSlot * s, bin, from, n.params.stride);
+    }
+  });
+  const pass = enc.beginComputePass();
+  for (const [m, frameAt, paramsAt, isInit] of runs) {
+    const r = R[members[m]], n = r.n;
+    pass.setPipeline(isInit ? r.init : r.step);
+    pass.setBindGroup(0, r.bg0, n.hasParams ? [frameAt, paramsAt] : [frameAt]);
+    pass.setBindGroup(1, r.bg1);
+    pass.dispatchWorkgroups(n.dispatch[0], n.dispatch[1], 1);
+  }
+  pass.end();
+}
+
+async function picture(r, k) {
+  if (r.shown === k) return;
+  let bmp = r.cache.get(k);
+  if (!bmp) {
+    bmp = await createImageBitmap(await (await fetch(`${r.n.prefix}${k}.png`)).blob(), { premultiplyAlpha: "none", colorSpaceConversion: "none" });
+    r.cache.set(k, bmp);
+    if (r.cache.size > 48) r.cache.delete(r.cache.keys().next().value);
+  }
+  device.queue.copyExternalImageToTexture({ source: bmp }, { texture: r.tex.texture }, r.n.size);
+  r.shown = k;
+}
+
+async function run(set, frame) {
+  const time = frame / fps;
+  // Pictures first: loading them is the only thing here that waits.
+  for (const i of set) if (N[i].kind === "baked") await picture(R[i], N[i].pictures[frame]);
+  const enc = device.createCommandEncoder();
+  for (const i of set) {
+    const n = N[i], r = R[i];
+    if (n.when && n.kind !== "picture" && (time < n.when[0] - 1e-9 || time >= n.when[1] - 1e-9)) {
+      if (!r.cleared && r.tex && n.kind !== "baked") clearTo(enc, r.tex.view);
+      r.cleared = true;
+      continue;
+    }
+    r.cleared = false;
+    if (n.kind === "buffer") {
+      if (n.frames) device.queue.writeBuffer(r.buffer, 0, bin, n.frames.offset + frame * n.frames.stride, n.frames.stride);
+    } else if (n.kind === "image") {
+      const local = uniforms(r, frame, time, 0, n.logical, n.size);
+      if (r.prev && local <= 0) clearTo(enc, r.prev.view);
+      const pass = enc.beginRenderPass({ colorAttachments: [{ view: r.tex.view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] }] });
+      pass.setPipeline(r.pipeline); pass.setBindGroup(0, r.bg0); pass.setBindGroup(1, r.bg1); pass.draw(3); pass.end();
+      if (r.prev) enc.copyTextureToTexture({ texture: r.tex.texture }, { texture: r.prev.texture }, n.size);
+    } else if (n.kind === "draw") {
+      uniforms(r, frame, time, n.instances, n.logical, n.size);
+      const p = r.pass, load = p.clear ? "clear" : "load";
+      const pass = enc.beginRenderPass({
+        colorAttachments: p.color ? [{ view: p.color, ...(p.resolve ? { resolveTarget: p.resolve } : {}), loadOp: load, storeOp: "store", clearValue: n.clear }] : [],
+        ...(p.depth ? { depthStencilAttachment: { view: p.depth, depthLoadOp: load, depthStoreOp: "store", depthClearValue: 1 } } : {}),
+      });
+      pass.setPipeline(r.pipeline); pass.setBindGroup(0, r.bg0); pass.setBindGroup(1, r.bg1); pass.draw(n.vertices, n.instances); pass.end();
+    } else if (n.kind === "compute") {
+      const members = n.group === null ? [i] : film.order.filter((j) => N[j].kind === "compute" && N[j].group === n.group);
+      if (members[0] === i) stepGroup(enc, members, frame);
+    }
+  }
+  device.queue.submit([enc.finish()]);
+}
+
+function reset() {
+  const enc = device.createCommandEncoder();
+  for (const i of film.order) {
+    const n = N[i], r = R[i];
+    if (n.kind === "buffer") {
+      if (n.start) device.queue.writeBuffer(r.buffer, 0, bin, n.start.offset, n.start.length);
+      else enc.clearBuffer(r.buffer);
+    }
+    if (r.prev) clearTo(enc, r.prev.view);
+  }
+  device.queue.submit([enc.finish()]);
+  stateFrame = -1;
+}
+
+// Show the film's last node: scene-linear, premultiplied → the screen's encoding, over black.
+const canvas = $("canvas"), context = canvas.getContext("webgpu"), screenFormat = navigator.gpu.getPreferredCanvasFormat();
+[canvas.width, canvas.height] = film.picture;
+context.configure({ device, format: screenFormat, alphaMode: "opaque" });
+const showModule = device.createShaderModule({ code: `
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4f(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let c = max(textureSampleLevel(src, smp, pos.xy / vec2f(${film.picture[0]}.0, ${film.picture[1]}.0), 0.0).rgb, vec3f(0.0));
+  return vec4f(select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308)), 1.0);
+}` });
+const showPipeline = device.createRenderPipeline({ layout: "auto", vertex: { module: showModule, entryPoint: "vs" }, fragment: { module: showModule, entryPoint: "fs", targets: [{ format: screenFormat }] } });
+const showGroup = device.createBindGroup({ layout: showPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: R[film.output].tex.view }, { binding: 1, resource: samplers[0] }] });
+
+let busy = false, wanted = null, frame = 0;
+async function render(target) {
+  if (busy) { wanted = target; return; }
+  busy = true;
+  const started = performance.now();
+  if (stepSet.length === 0) stateFrame = target - 1;
+  else if (stateFrame >= target) reset();
+  while (stateFrame < target) {
+    const g = stateFrame + 1;
+    await run(g === target ? film.order : stepSet, g);
+    stateFrame = g;
+  }
+  const enc = device.createCommandEncoder();
+  const pass = enc.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }] });
+  pass.setPipeline(showPipeline); pass.setBindGroup(0, showGroup); pass.draw(3); pass.end();
+  device.queue.submit([enc.finish()]);
+  frame = target;
+  $("scrub").value = target;
+  $("time").textContent = `${(target / fps).toFixed(2)} s · frame ${target} / ${frames - 1}`;
+  $("cost").textContent = `${(performance.now() - started).toFixed(1)} ms`;
+  busy = false;
+  if (wanted !== null && wanted !== target) { const next = wanted; wanted = null; render(next); } else wanted = null;
+}
+
+let playing = false, from = null;
+function tick(now) {
+  if (!playing) return;
+  if (!from) from = { t: now, frame };
+  render(Math.floor(from.frame + ((now - from.t) / 1000) * fps) % frames);
+  requestAnimationFrame(tick);
+}
+function play(on) { playing = on; from = null; $("play").textContent = on ? "Pause" : "Play"; if (on) requestAnimationFrame(tick); }
+$("play").onclick = () => play(!playing);
+$("scrub").max = frames - 1;
+$("scrub").oninput = () => { play(false); render(Number($("scrub").value)); };
+window.addEventListener("keydown", (e) => { if (e.code === "Space") { e.preventDefault(); play(!playing); } });
+document.title = `${film.title} — Scenewright web player`;
+window.sw = { render, film, device, state: () => ({ frame, stateFrame }) };
+await render(0);
+</script>
+</body>
+</html>

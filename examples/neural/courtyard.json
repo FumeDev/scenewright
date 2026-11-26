@@ -1,0 +1,26 @@
+{
+  "inputs": 2,
+  "layers": [
+    {
+      "units": 96,
+      "activation": "relu"
+    },
+    {
+      "units": 96,
+      "activation": "relu"
+    },
+    {
+      "units": 96,
+      "activation": "relu"
+    },
+    {
+      "units": 3,
+      "activation": "sigmoid"
+    }
+  ],
+  "weights": "courtyard.f32",
+  "encoding": {
+    "frequencies": 8,
+    "identity": true
+  }
+}

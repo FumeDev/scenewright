@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Car Viewer</title>
+<style>
+  :root { --bg: #120204; --panel: rgba(18, 14, 16, 0.78); --line: rgba(255, 255, 255, 0.12); --text: #ecebea; --muted: #a29d9b; --active: #f3f2f0; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; overflow: hidden; }
+  canvas { display: block; }
+  #ui { position: fixed; left: 16px; bottom: 16px; display: flex; gap: 6px; flex-wrap: wrap; max-width: calc(100vw - 32px); }
+  #ui button { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; font: inherit; cursor: pointer; backdrop-filter: blur(8px); }
+  #ui button:hover { border-color: rgba(255, 255, 255, 0.3); }
+  #ui button.on { background: var(--active); color: #111; border-color: var(--active); }
+  #help { position: fixed; right: 16px; top: 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; color: var(--muted); backdrop-filter: blur(8px); }
+  #help b { color: var(--text); font-weight: 600; }
+  #loading { position: fixed; inset: 0; display: grid; place-items: center; color: var(--muted); }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="loading">Loading the car…</div>
+<div id="help"><b>Drag</b> to orbit · <b>Scroll</b> to zoom · <b>Right-drag</b> to pan</div>
+<div id="ui">
+  <button data-view="front34">Front ¾</button>
+  <button data-view="front">Front</button>
+  <button data-view="side">Side</button>
+  <button data-view="rear34">Rear ¾</button>
+  <button data-view="top">Top</button>
+  <button data-view="detail">Front wing</button>
+  <button id="spin">Turntable</button>
+</div>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { Reflector } from "three/addons/objects/Reflector.js";
+
+// ---------------------------------------------------------------- renderer, camera, controls
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(32, innerWidth / innerHeight, 0.05, 200);
+camera.position.set(3.4, 1.1, 4.4);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 0.4, 0.2);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.minDistance = 0.5;
+controls.maxDistance = 16;
+controls.maxPolarAngle = Math.PI / 2 - 0.015;
+controls.zoomSpeed = 0.9;
+
+// ---------------------------------------------------------------- the studio light
+// The same studio as the path-traced film (studio.ts): an overhead softbox edged by two hard
+// strips, red rim strips high at the sides, a soft front fill, a dark maroon room. Built as glowing
+// panels and baked into a prefiltered environment map, which lights and reflects in the car.
+function studioScene() {
+  const s = new THREE.Scene();
+  const glow = (w, h, color, k, pos, rot) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color(...color).multiplyScalar(k), side: THREE.DoubleSide }));
+    m.position.set(...pos); if (rot) m.rotation.set(...rot); s.add(m); return m;
+  };
+  const room = new THREE.Mesh(new THREE.BoxGeometry(12, 4.5, 16), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.03, 0.0025, 0.004), side: THREE.BackSide }));
+  room.position.y = 2.25; s.add(room);
+  const ceiling = glow(12, 16, [0.012, 0.011, 0.012], 1, [0, 4.49, 0], [Math.PI / 2, 0, 0]);
+  // Truss beams across the ceiling, faintly lit, and small spot fixtures between them.
+  for (let x = -6; x <= 6; x += 1.2) glow(0.06, 16, [0.07, 0.068, 0.066], 1, [x, 4.47, 0], [Math.PI / 2, 0, 0]);
+  for (let z = -8; z <= 8; z += 1.2) glow(12, 0.06, [0.07, 0.068, 0.066], 1, [0, 4.47, z], [Math.PI / 2, 0, 0]);
+  for (let x = -4.8; x <= 4.8; x += 2.4) for (let z = -7.2; z <= 7.2; z += 2.4) if ((x * 7 + z * 3) % 2 === 0 || Math.abs(x) > 2) glow(0.12, 0.12, [1, 0.9, 0.78], 30, [x, 4.46, z], [Math.PI / 2, 0, 0]);
+  glow(2.9, 7, [1, 0.98, 0.96], 3.4, [0, 4, 0], [Math.PI / 2, 0, 0]);
+  glow(1.6, 7, [1, 0.98, 0.96], 1.4, [0, 3.99, 0], [Math.PI / 2, 0, 0]);
+  for (const sd of [1, -1]) glow(0.12, 7, [1, 0.97, 0.94], 22, [sd * 1.72, 3.98, 0], [Math.PI / 2, 0, 0]);
+  for (const sd of [1, -1]) glow(5.2, 0.28, [1, 0.06, 0.05], 10, [sd * 5, 3.0, -0.5], [0, Math.PI / 2, 0]);
+  glow(4.8, 2.0, [0.9, 0.88, 0.9], 1.2, [0, 1.6, 7], [0, Math.PI, 0]);
+  glow(6, 1.6, [1, 0.2, 0.18], 0.12, [0, 1.4, -7], null);
+  void ceiling;
+  return s;
+}
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(studioScene(), 0.0, 0.1, 30).texture;
+
+// The visible room: a maroon cyclorama, brightest low behind the car, dark above.
+const sky = new THREE.Mesh(new THREE.SphereGeometry(60, 48, 24), new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false,
+  vertexShader: `varying vec3 vDir; void main() { vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `varying vec3 vDir; void main() {
+    float y = vDir.y;
+    vec3 c = vec3(0.05, 0.004, 0.006) * (0.25 + 0.75 * smoothstep(0.6, -0.1, y));
+    gl_FragColor = vec4(c, 1.0);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+  }`,
+}));
+scene.add(sky);
+
+// One light for shadows only (the environment does the rest): straight down from the softbox.
+const key = new THREE.DirectionalLight(0xffffff, 0.6);
+key.position.set(0.3, 8, 0.4);
+key.castShadow = true;
+key.shadow.mapSize.set(4096, 4096);
+Object.assign(key.shadow.camera, { left: -4, right: 4, top: 4, bottom: -4, near: 1, far: 12 });
+key.shadow.radius = 6;
+key.shadow.bias = -0.0004;
+scene.add(key);
+
+// ---------------------------------------------------------------- the floor
+// Lacquered red-black: a mirror under a dark, slightly rough coat (the reflection fades), and
+// soft contact shadows.
+const mirror = new Reflector(new THREE.CircleGeometry(40, 64), { textureWidth: 2048, textureHeight: 2048, color: 0x6a5a5c });
+mirror.rotation.x = -Math.PI / 2;
+mirror.position.y = -0.001;
+scene.add(mirror);
+const coat = new THREE.Mesh(new THREE.CircleGeometry(40, 64), new THREE.MeshPhysicalMaterial({ color: new THREE.Color(0.012, 0.0016, 0.0022), roughness: 0.3, envMapIntensity: 0.3, transparent: true, opacity: 0.82 }));
+coat.rotation.x = -Math.PI / 2;
+coat.receiveShadow = true;
+scene.add(coat);
+const shade = new THREE.Mesh(new THREE.CircleGeometry(40, 64), new THREE.ShadowMaterial({ opacity: 0.75 }));
+shade.rotation.x = -Math.PI / 2;
+shade.position.y = 0.001;
+shade.receiveShadow = true;
+scene.add(shade);
+
+// ---------------------------------------------------------------- the car's materials
+let center = [0, 0, 0];
+// Each look re-implements the film's surface() shader (elements/f1car.ts) in GLSL, on top of
+// three.js's physical material (a clear coat over the base for paint and lacquered carbon).
+const GLSL = /* glsl */`
+uniform int uKind;
+uniform vec3 uCenter;
+uniform vec3 uHub;
+uniform vec3 uOrigin;
+uniform float uBaked;
+varying vec3 vLocal;
+varying vec3 vObjN;
+varying vec2 vUv2;
+float h3(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float noise3(vec3 x) {
+  vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(h3(i), h3(i + vec3(1,0,0)), f.x), mix(h3(i + vec3(0,1,0)), h3(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(h3(i + vec3(0,0,1)), h3(i + vec3(1,0,1)), f.x), mix(h3(i + vec3(0,1,1)), h3(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float seg(vec2 p, vec2 a, vec2 b) { vec2 pa = p - a, ba = b - a; return length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0)); }
+float arc(vec2 p, vec2 c, float r, float a0, float a1) {
+  vec2 d = p - c; float ang = atan(d.y, d.x); if (ang < a0) ang += 6.2831853;
+  if (ang <= a1) return abs(length(d) - r);
+  return min(length(p - (c + r * vec2(cos(a0), sin(a0)))), length(p - (c + r * vec2(cos(a1), sin(a1)))));
+}
+float two(vec2 p) { float d = arc(p, vec2(0.5, 1.0), 0.34, -0.55, 3.3); d = min(d, seg(p, vec2(0.79, 0.82), vec2(0.12, 0.1))); return min(d, seg(p, vec2(0.12, 0.1), vec2(0.9, 0.1))); }
+float six(vec2 p) { float d = abs(length(p - vec2(0.5, 0.45)) - 0.34); return min(d, arc(p, vec2(0.95, 0.62), 0.78, 1.6, 3.4)); }
+// The carbon twill: 6 mm tows, the weave in the plane the surface mostly faces; fades to its
+// average where the weave is finer than a pixel.
+vec3 weave(vec3 local, vec3 n, float k) {
+  n = abs(normalize(n));
+  vec2 q = local.xz;
+  if (n.x > n.y && n.x > n.z) q = local.zy; else if (n.z > n.y) q = local.xy;
+  vec2 cell = floor(q / 0.006);
+  bool tw = mod(floor((cell.x + cell.y * 0.5 + 4096.0) / 2.0), 2.0) > 0.5;
+  vec2 f = fract(q / 0.006);
+  float tow = 0.5 + 0.5 * sin((tw ? f.y : f.x) * 3.14159);
+  float fine = clamp(length(fwidth(q)) / 0.006 - 0.4, 0.0, 1.0);
+  float v = mix(0.75 + 0.45 * tow * (tw ? 1.2 : 0.8), 1.0, fine);
+  return vec3(k, k, k * 1.12) * v;
+}
+vec3 livery(vec3 p, vec3 n, out float rough) {
+  vec3 c = vec3(0.006, 0.006, 0.008), red = vec3(0.27, 0.006, 0.012);
+  float line = p.y - (0.40 + 0.11 * (p.z + 1.6));
+  float flash = smoothstep(-0.004, 0.004, line) * (1.0 - smoothstep(0.045, 0.05, line));
+  float pin = smoothstep(0.05, 0.054, line) * (1.0 - smoothstep(0.064, 0.068, line));
+  float side = 1.0 - smoothstep(0.55, 0.8, abs(normalize(n).y));
+  float span = step(-1.9, p.z) * step(p.z, 0.6);
+  c = mix(c, red, flash * side * span);
+  c = mix(c, vec3(0.85), pin * side * span);
+  float nose = step(0.9, p.z);
+  c = mix(c, red, nose * (1.0 - smoothstep(0.035, 0.04, abs(p.x))) * step(0.3, p.y));
+  c = mix(c, red, nose * smoothstep(0.08, 0.1, abs(p.x)) * (1.0 - smoothstep(0.36, 0.37, p.y)));
+  c = mix(c, red, step(p.z, -0.2) * step(-2.2, p.z) * (1.0 - smoothstep(0.03, 0.035, abs(p.x))) * step(0.7, p.y));
+  float seams = (1.0 - smoothstep(0.0015, 0.003, abs(p.z - 0.92))) + (1.0 - smoothstep(0.0015, 0.003, abs(p.z + 0.62)))
+              + (1.0 - smoothstep(0.0015, 0.003, abs(p.z + 1.45))) * step(0.55, p.y);
+  c = mix(c, vec3(0.0), clamp(seams, 0.0, 1.0) * 0.85);
+  float off = (fract((abs(p.x) + p.y) / 0.09) - 0.5) * 0.09, fast = 0.0;
+  for (int k = 0; k < 3; k++) {
+    float zs = (k == 0 ? 0.92 : k == 1 ? -0.62 : -1.45) - 0.014;
+    fast = max(fast, 1.0 - smoothstep(0.0008, 0.0016, abs(length(vec2(off, p.z - zs)) - 0.0045)));
+  }
+  fast *= step(0.45, p.y);
+  c = mix(c, vec3(0.035, 0.035, 0.04), fast);
+  rough = 0.035 + 0.02 * noise3(p * 40.0) + 0.05 * smoothstep(0.62, 0.85, noise3(p * 3.0 + 7.0)) + 0.25 * fast;
+  return c;
+}
+`;
+
+function carMaterial(part) {
+  const kinds = { plain: 0, livery: 1, coat: 2, carbon: 3, carbonSatin: 4, rubber: 5, number: 6 };
+  const k = kinds[part.kind] ?? 0;
+  const paint = k === 1 || k === 2 || k === 3 || k === 6;
+  const m = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(...part.color),
+    roughness: paint ? 0.38 : part.roughness,
+    metalness: part.metallic,
+    clearcoat: paint ? 1 : 0,
+    clearcoatRoughness: k === 3 ? 0.06 : 0.035,
+    emissive: new THREE.Color(...part.emissive).multiplyScalar(0.6),
+  });
+  if (k === 0) return m;
+  m.customProgramCacheKey = () => "car" + k;
+  m.onBeforeCompile = (sh) => {
+    sh.uniforms.uKind = { value: k };
+    sh.uniforms.uCenter = { value: new THREE.Vector3(...(part.kind === "livery" ? part.vec : [0, 0, 0])) };
+    sh.uniforms.uHub = { value: new THREE.Vector3(...(part.kind === "rubber" ? part.vec : [0, 0, 0])) };
+    sh.uniforms.uOrigin = { value: new THREE.Vector3(...center) };
+    sh.uniforms.uBaked = { value: part.baked ? 1 : 0 };
+    sh.vertexShader = sh.vertexShader
+      .replace("#include <common>", "#include <common>\nvarying vec3 vLocal; varying vec3 vObjN; varying vec2 vUv2;")
+      .replace("#include <begin_vertex>", "#include <begin_vertex>\nvLocal = position; vObjN = normal; vUv2 = uv;");
+    sh.fragmentShader = sh.fragmentShader
+      .replace("#include <common>", "#include <common>\n" + GLSL)
+      .replace("#include <roughnessmap_fragment>", `#include <roughnessmap_fragment>
+        {
+          // pt.local in the film: the car's coordinates measured from its middle.
+          vec3 local = vLocal - uOrigin;
+          float r = roughnessFactor;
+          if (uKind == 1) {
+            diffuseColor.rgb = livery(local + uCenter, vObjN, r); r = 0.32 + r;
+            // (uv.x is how open the point is, baked by the engine: enclosed places are dark and dull.)
+            float open = mix(1.0, smoothstep(0.12, 0.75, vUv2.x), uBaked);
+            diffuseColor.rgb *= mix(0.12, 1.0, open); r += 0.45 * (1.0 - open);
+          }
+          else if (uKind == 3) { diffuseColor.rgb = weave(local, vObjN, 0.018); }
+          else if (uKind == 4) { diffuseColor.rgb = weave(local, vObjN, 0.014); r = 0.36; }
+          else if (uKind == 5) {
+            vec3 q = local - uHub; float rr = length(q.yz);
+            float tread = smoothstep(0.348, 0.356, rr);
+            float grain = noise3(vec3(q.x * 60.0, rr * 400.0, 0.0));
+            diffuseColor.rgb = mix(vec3(0.014, 0.014, 0.015), vec3(0.024, 0.024, 0.026) * (0.85 + 0.25 * grain), tread);
+            r = mix(0.42, 0.58 + 0.08 * grain, tread);
+          }
+          else if (uKind == 6) {
+            vec2 q = vec2(vUv2.x * 2.6, vUv2.y * 1.5); q.x -= q.y * 0.22;
+            float d = min(two(q - vec2(0.1, 0.05)), six(q - vec2(1.25, 0.05)));
+            diffuseColor.rgb = mix(vec3(0.006, 0.006, 0.008), vec3(0.9, 0.9, 0.88), 1.0 - smoothstep(0.075, 0.09, d));
+            r = 0.3;
+          }
+          roughnessFactor = r;
+        }`);
+  };
+  return m;
+}
+
+// ---------------------------------------------------------------- load the car
+// model.json + model.bin come from `sw export examples/f1/elements/f1car.ts --out examples/f1/viewer`.
+// Each part's look is recognised from its surface() WGSL, and re-done in GLSL above.
+function kindOf(code) {
+  if (!code) return { kind: "plain" };
+  const vec = (after) => {
+    const m = code.match(new RegExp(after.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*vec3f\\(([^)]*)\\)"));
+    return m ? m[1].split(",").map(Number) : undefined;
+  };
+  if (code.includes("Panel gaps")) return { kind: "livery", vec: vec("pt.local +"), baked: code.includes("pt.uv.x") };
+  if (code.includes("fn two(")) return { kind: "number" };
+  if (code.includes("twill") && code.includes("0.32")) return { kind: "carbonSatin" };
+  if (code.includes("twill")) return { kind: "carbon" };
+  if (code.includes("tread")) return { kind: "rubber", vec: vec("pt.local -") };
+  if (code.includes("orange peel") || code.includes("0.03 + 0.04")) return { kind: "coat" };
+  return { kind: "plain" };
+}
+const car = new THREE.Group();
+scene.add(car);
+const [spec, bin] = await Promise.all([fetch("model.json").then((r) => r.json()), fetch("model.bin").then((r) => r.arrayBuffer())]);
+center = spec.center;
+for (const raw of spec.parts) {
+  const part = { ...raw, ...kindOf(raw.shader) };
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(bin, part.position.offset * 1, part.position.length), 3));
+  g.setAttribute("normal", new THREE.BufferAttribute(new Float32Array(bin, part.normal.offset, part.normal.length), 3));
+  g.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(bin, part.uv.offset, part.uv.length), 2));
+  g.setIndex(new THREE.BufferAttribute(new Uint32Array(bin, part.index.offset, part.index.length), 1));
+  const mesh = new THREE.Mesh(g, carMaterial(part));
+  mesh.castShadow = mesh.receiveShadow = true;
+  car.add(mesh);
+}
+document.getElementById("loading").remove();
+
+// ---------------------------------------------------------------- views
+const views = {
+  front34: { eye: [3.4, 1.1, 4.4], at: [0, 0.4, 0.2] },
+  front: { eye: [0, 0.55, 6.2], at: [0, 0.42, 0] },
+  side: { eye: [5.6, 0.6, 0.2], at: [0, 0.45, 0.2] },
+  rear34: { eye: [-4.2, 1.4, -4.4], at: [0, 0.45, -0.3] },
+  top: { eye: [0.6, 9.0, 0.0], at: [0, 0.3, 0] },
+  detail: { eye: [1.6, 0.55, 4.1], at: [0.35, 0.18, 2.6] },
+};
+let flight = null;
+function fly(name) {
+  const v = views[name];
+  flight = { t: 0, from: { eye: camera.position.clone(), at: controls.target.clone() }, to: { eye: new THREE.Vector3(...v.eye), at: new THREE.Vector3(...v.at) } };
+}
+document.querySelectorAll("[data-view]").forEach((b) => b.addEventListener("click", () => { spin(false); fly(b.dataset.view); }));
+const spinButton = document.getElementById("spin");
+function spin(on) { controls.autoRotate = on; controls.autoRotateSpeed = 0.8; spinButton.classList.toggle("on", on); }
+spinButton.addEventListener("click", () => spin(!controls.autoRotate));
+controls.addEventListener("start", () => { flight = null; });
+
+// (Sized every frame from the window: a page opened in a hidden tab starts at 0 × 0.)
+function fit() {
+  const w = innerWidth, h = innerHeight, size = renderer.getSize(new THREE.Vector2());
+  if (w > 0 && h > 0 && (size.x !== w || size.y !== h)) {
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    renderer.setSize(w, h);
+  }
+}
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = clock.getDelta();
+  if (flight) {
+    flight.t = Math.min(1, flight.t + dt / 1.1);
+    const e = flight.t < 0.5 ? 4 * flight.t ** 3 : 1 - (-2 * flight.t + 2) ** 3 / 2;
+    camera.position.lerpVectors(flight.from.eye, flight.to.eye, e);
+    controls.target.lerpVectors(flight.from.at, flight.to.at, e);
+    if (flight.t >= 1) flight = null;
+  }
+  fit();
+  controls.update();
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

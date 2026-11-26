@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "lib": ["ES2022"],
+    "types": [],
+    "allowImportingTsExtensions": true,
+    "paths": {
+      "scenewright": ["./lib/scenewright/index.ts"],
+      "scenewright/std": ["./lib/scenewright/std.ts"],
+      "scenewright/stage": ["./lib/scenewright/stage.ts"],
+      "scenewright/trace": ["./lib/scenewright/trace.ts"],
+      "scenewright/splat": ["./lib/scenewright/splat.ts"],
+      "scenewright/neural": ["./lib/scenewright/neural.ts"],
+      "scenewright/drive": ["./lib/scenewright/drive.ts"],
+      "scenewright/face": ["./lib/scenewright/face.ts"],
+      "scenewright/solid": ["./lib/scenewright/solid.ts"],
+      "scenewright/shape": ["./lib/scenewright/shape.ts"]
+    }
+  },
+  "include": ["examples/**/*.ts", "lib/**/*.ts"]
+}

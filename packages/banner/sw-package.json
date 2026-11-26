@@ -1,0 +1,9 @@
+{
+  "name": "banner",
+  "version": "0.1.0",
+  "description": "A flag that waves in the wind: a cloth solver packaged as one 3D object.",
+  "main": "index.ts",
+  "tests": [
+    { "name": "wave", "script": "tests/wave.ts", "at": [0, 1.5, 3] }
+  ]
+}
