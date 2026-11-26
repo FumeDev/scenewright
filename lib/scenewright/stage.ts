@@ -368,6 +368,12 @@ export interface ObjectOptions {
    */
   translucency?: Signal;
   /**
+   * Light going into the body and coming out elsewhere — wax, fruit, marble, skin: the distance in
+   * meters it travels inside between changes of direction (0.002 dense fruit flesh, 0.01 wax or
+   * marble, 0.03 milk-glass). Only the path tracer shows it; for closed shapes.
+   */
+  scatter?: number;
+  /**
    * Your own WGSL for this object's surface and/or shape:
    *   fn surface(pt: SurfacePoint, base: Surface) -> Surface      // color, roughness… per pixel
    *   fn displace(local: vec3f, normal: vec3f, uv: vec2f, t: f32) -> vec3f   // move vertices
@@ -1084,6 +1090,11 @@ export interface StageOptions {
    * unless you also give `sun`. Best path-traced, where the panorama also casts the soft shadows.
    */
   environment?: Environment;
+  /**
+   * A sheet of pictures that surface() hooks read with \`scene_image(rect, uv)\`, where rect is a
+   * picture's place on the sheet as vec4f(x, y, width, height) in 0–1.
+   */
+  images?: Tex;
   /** Default true. */
   shadows?: boolean;
   /**
@@ -1180,7 +1191,16 @@ var<storage, read> stage_indices: array<u32>;
 /// What your surface() hook receives about the point being shaded.
 struct SurfacePoint { world: vec3f, local: vec3f, normal: vec3f, uv: vec2f, time: f32, view: vec3f }
 /// What surface() returns: change any field of \`base\` and return it.
-struct Surface { color: vec3f, metallic: f32, roughness: f32, emissive: vec3f, normal: vec3f, opacity: f32, transmission: f32, ior: f32, translucency: f32 }
+struct Surface { color: vec3f, metallic: f32, roughness: f32, emissive: vec3f, normal: vec3f, opacity: f32, transmission: f32, ior: f32, translucency: f32, scatter: f32 }
+
+//IMAGES var stage_images: texture_2d<f32>;
+/// A picture from the stage's sheet of pictures (\`images\`): \`rect\` is where it lies on the sheet, \`uv\` repeats.
+fn scene_image(rect: vec4f, uv: vec2f) -> vec4f {
+//IMAGES    let size = vec2f(textureDimensions(stage_images)) * rect.zw;
+//IMAGES    let at = rect.xy + clamp(fract(uv), 0.5 / size, 1.0 - 0.5 / size) * rect.zw;
+//IMAGES    if (true) { return textureSampleLevel(stage_images, linear_sampler, at, 0.0); }
+    return vec4f(1.0);
+}
 
 struct StageV {
     @builtin(position) position: vec4f,
@@ -1322,7 +1342,7 @@ fn stage_shade(v: StageV, t: f32, p: Params) -> vec4f {
     object_origin = p.position + p.offset;
     object_turn = stage_rotation(p.rotate);
     camera_eye = eye;
-    let base = Surface(p.base_color * v.tint, p.metallic, p.roughness, p.emissive * v.tint, normalize(v.normal), p.opacity, 0.0, 1.5, p.translucency);
+    let base = Surface(p.base_color * v.tint, p.metallic, p.roughness, p.emissive * v.tint, normalize(v.normal), p.opacity, 0.0, 1.5, p.translucency, 0.0);
     let s = surface(SurfacePoint(v.world, v.local, base.normal, v.uv, t, view), base);
     var n = normalize(s.normal);
     if (p.flat_normals > 0.5) { n = normalize(cross(dpdx(v.world), dpdy(v.world))); }
@@ -1395,12 +1415,13 @@ const TAILS = {
 };
 
 /** Assemble one kernel: the object's own WGSL first (so its error lines are its own), then the library. */
-function stageKernel(pass: keyof typeof TAILS, user: Kernel | undefined, instanced: boolean, shadows: boolean, envmap = false): Kernel {
+function stageKernel(pass: keyof typeof TAILS, user: Kernel | undefined, instanced: boolean, shadows: boolean, envmap = false, images = false): Kernel {
   const code = user?.code ?? "";
   let lib = STAGE_WGSL;
   if (instanced) lib = lib.replace(/\/\/INSTANCED/g, "");
   if (envmap && pass === "color") lib = lib.replace(/\/\/ENVMAP/g, "");
   if (shadows && pass === "color") lib = lib.replace(/\/\/SHADOWS/g, "");
+  if (images && pass === "color") lib = lib.replace(/\/\/IMAGES/g, "");
   const hooks = (/\bfn\s+surface\s*\(/.test(code) ? "" : DEFAULT_SURFACE) + (/\bfn\s+displace\s*\(/.test(code) ? "" : DEFAULT_DISPLACE)
     + (/\bfn\s+scatter\s*\(/.test(code) ? "" : DEFAULT_SCATTER);
   return { ...(user ?? {}), code: `${code}\n${instanced ? INSTANCE_DECL : ""}${hooks}${lib}${TAILS[pass]}` };
@@ -1720,7 +1741,7 @@ export function stage(objects: Object3D[], options: StageOptions = {}): Tex {
       const base = {
         index: p.index, metallic: p.params.metallic, roughness: p.params.roughness,
         transmission: o.transmission ?? (o.material ? preset.transmission : p.glass.transmission) ?? p.glass.transmission ?? preset.transmission ?? 0,
-        ior: o.ior ?? p.glass.ior ?? 1.5, translucency: o.translucency ?? 0, visible: p.params.visible, castShadow: o.castShadow !== false, shader: p.shader?.code,
+        ior: o.ior ?? p.glass.ior ?? 1.5, translucency: o.translucency ?? 0, scatter: o.scatter ?? 0, visible: p.params.visible, castShadow: o.castShadow !== false, shader: p.shader?.code,
       };
       if (!p.instanced) {
         // A part of a model or group carries the whole thing's box: trace it with its own.
@@ -1783,7 +1804,7 @@ export function stage(objects: Object3D[], options: StageOptions = {}): Tex {
         focusPoint: focusObject ? bounds3(focusObject).center : pullsFocus(focus) ? (focus as Signal) : shared.cam_target,
         focusDistance: focusObject || focus === undefined || pullsFocus(focus) ? 0 : (focus as Signal),
       },
-      fog: options.fog, clamp: options.clamp ?? 8, backdrop: options.backdrop ?? false, environment: envmap ? { map: envmap.map, soft: envmap.soft } : undefined,
+      fog: options.fog, clamp: options.clamp ?? 8, backdrop: options.backdrop ?? false, environment: envmap ? { map: envmap.map, soft: envmap.soft } : undefined, images: options.images,
       denoise: options.denoise === false ? false : { strength: (typeof options.denoise === "object" ? options.denoise.strength : undefined) ?? 1 },
       fast: (renderQuality() || options.quality) === "fast",
       cuts: cam.cuts ?? [],
@@ -1809,8 +1830,8 @@ export function stage(objects: Object3D[], options: StageOptions = {}): Tex {
   // 2. The picture: solid things first, the shadow-catching floor last.
   const order = traced ? [] : [...prepared.filter((p) => !p.isGround), ...prepared.filter((p) => p.isGround)];
   for (const p of order) {
-    const bind = { ...p.bind, ...(shadowMap ? { stage_shadow_map: depthOf(shadowMap) } : {}), ...(envmap ? { stage_envmap: envmap.map, stage_envsoft: envmap.soft } : {}) };
-    const made = draw(stageKernel("color", p.shader, p.instanced, !!shadowMap, !!envmap), {
+    const bind = { ...p.bind, ...(shadowMap ? { stage_shadow_map: depthOf(shadowMap) } : {}), ...(envmap ? { stage_envmap: envmap.map, stage_envsoft: envmap.soft } : {}), ...(options.images ? { stage_images: options.images } : {}) };
+    const made = draw(stageKernel("color", p.shader, p.instanced, !!shadowMap, !!envmap, !!options.images), {
       id: root ? `${p.label}.draw` : `${id}.color`, vertices: p.count, instances: p.copies, params: p.params, bind,
       blend: p.isGround ? "alpha" : "opaque", depthWrite: !p.isGround,
       ...(root ? { into: root } : { depth: true, msaa: options.msaa ?? 4, clear: [0, 0, 0, 0] as [number, number, number, number] }),

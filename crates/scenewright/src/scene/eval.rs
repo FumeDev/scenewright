@@ -197,7 +197,7 @@ pub fn shape_size(scene: &Scene, path: &str, shape: &Shape) -> Result<V3> {
             let k = height.map(|h| h / size[1].max(1e-9)).unwrap_or(1.0);
             [size[0] * k, size[1] * k, size[2] * k]
         }
-        Shape::Sheet { .. } | Shape::Mesh { .. } => super::mesh::build(shape).map_err(|e| SceneError(format!("\"{path}\".shape ({}): {e}", shape.kind())))?.expect("a sheet or mesh").size,
+        Shape::Sheet { .. } | Shape::Mesh { .. } | Shape::Tube { .. } => super::mesh::build(shape).map_err(|e| SceneError(format!("\"{path}\".shape ({}): {e}", shape.kind())))?.expect("a sheet or mesh").size,
         Shape::Solid { tree, cell } => solid_size(&tree.to_string(), *cell).map_err(|e| SceneError(format!("\"{path}\".shape (solid): {e}")))?.0,
     })
 }
@@ -292,7 +292,10 @@ impl<'a> Solver<'a> {
             if c.place.is_some() {
                 continue;
             }
-            let pos = c.position.as_ref().map(|s| vec3(&s.eval(0.0), 0.0)).unwrap_or([0.0; 3]);
+            let pos = c.position.as_ref().map(|s| vec3(&s.eval(0.0), 0.0)).unwrap_or_else(|| match &c.shape {
+                Some(shape @ (Shape::Tube { .. } | Shape::Mesh { .. })) => super::mesh::build(shape).ok().flatten().map(|b| b.center).unwrap_or([0.0; 3]),
+                _ => [0.0; 3],
+            });
             let (rot, scale) = rest(c);
             if let Some(b) = self.loose_box(child, &space.then(&Affine::trs(pos, rot, scale)))? {
                 out = Some(out.map(|o| o.join(&b)).unwrap_or(b));
@@ -352,13 +355,18 @@ impl<'a> Solver<'a> {
         let (rot, scale) = rest(obj);
         // A top-level object with neither rests on the ground at the middle.
         let ground = super::Place { on: Some("ground".into()), ..Default::default() };
+        // A tube or mesh is described in coordinates: given no place, it stands where they say.
+        let described = match &obj.shape {
+            Some(shape @ (Shape::Tube { .. } | Shape::Mesh { .. })) if obj.position.is_none() && obj.place.is_none() => super::mesh::build(shape).ok().flatten().map(|b| b.center),
+            _ => None,
+        };
         let relation = match (&obj.place, &obj.position, parent_of(path)) {
             (Some(p), _, _) => Some(p),
-            (None, None, None) => Some(&ground),
+            (None, None, None) if described.is_none() => Some(&ground),
             _ => None,
         };
         let (position, against) = match relation {
-            None => (obj.position.as_ref().map(|s| vec3(&s.eval(0.0), 0.0)).unwrap_or([0.0; 3]), None),
+            None => (obj.position.as_ref().map(|s| vec3(&s.eval(0.0), 0.0)).or(described).unwrap_or([0.0; 3]), None),
             Some(rel) => {
                 // Where it would be with its origin on its parent's.
                 let space = parent.then(&Affine::trs([0.0; 3], rot, scale));

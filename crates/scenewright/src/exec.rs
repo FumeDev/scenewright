@@ -1867,6 +1867,17 @@ impl Program {
         self.render_frame_profiled(engine, frame, None)
     }
 
+    /// Forget that the current frame was drawn, so the next `render_frame` of it draws again
+    /// (after a setting such as the sample limit changed). False, and nothing forgotten, for a
+    /// program that carries state from frame to frame: that one cannot draw a frame twice.
+    pub fn redraw(&mut self) -> bool {
+        if !self.step_set.is_empty() {
+            return false;
+        }
+        self.state_frame = i64::MIN / 2;
+        true
+    }
+
     /// Like `render_frame`, but waits for the GPU after each node and records milliseconds per node.
     pub fn render_frame_profiled(&mut self, engine: &mut Engine, frame: u32, mut profile: Option<&mut Vec<f64>>) -> Result<()> {
         let target = frame as i64;

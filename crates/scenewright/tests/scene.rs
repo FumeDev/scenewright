@@ -308,7 +308,7 @@ fn turned_boxes_are_tested_as_turned() {
     assert!(!issues(&apart, &r).iter().any(|i| i.message.contains("passes")), "{:?}", issues(&apart, &r));
     // Crossed through each other, they do.
     let crossed = apply(&apart, &[json!({ "op": "set", "path": "b", "position": [0, 1, 0], "rotation": [0, -45, 0] })]).unwrap();
-    assert!(issues(&crossed.scene, &crossed.resolved).iter().any(|i| i.message.contains("passes 10 cm into")), "{:?}", issues(&crossed.scene, &crossed.resolved));
+    assert!(issues(&crossed.scene, &crossed.resolved).iter().any(|i| i.message.contains("passes 5 cm into")), "{:?}", issues(&crossed.scene, &crossed.resolved));
     // Resting on something is touching, not passing through.
     let resting = scene(json!([
         { "op": "add", "path": "slab", "shape": { "kind": "box", "size": [1, 0.2, 1] } },
@@ -458,6 +458,119 @@ fn what_the_third_cold_run_tripped_on() {
     assert_eq!(text.lines().filter(|l| l.starts_with("note: made")).count(), 1, "{text}");
 }
 
+#[test]
+fn tubes_follow_their_path_and_stand_where_it_says() {
+    let s = scene(json!([
+        { "op": "add", "path": "pot", "shape": { "kind": "cylinder", "radius": 0.05, "height": 0.1 } },
+        // Written in the pot's coordinates: it starts at the pot's top and bends outward.
+        { "op": "add", "path": "pot/stem", "shape": { "kind": "tube", "path": [[0, 0.05, 0], [0, 0.15, 0], [0.05, 0.22, 0]], "radius": [0.003, 0.002, 0.001] } },
+        { "op": "add", "path": "cable", "shape": { "kind": "tube", "path": [[1, 0.01, 0], [1.5, 0.01, 0.2], [2, 0.01, 0]], "radius": 0.01 } },
+    ]));
+    let r = resolve(&s).unwrap();
+    let stem = r.nodes["pot/stem"].own.unwrap();
+    // The pot stands on the ground (its middle at y = 0.05), so the stem runs from y = 0.1 to 0.27.
+    assert!((stem.min[1] - 0.097).abs() < 0.004 && (stem.max[1] - 0.27).abs() < 0.004 && stem.max[0] > 0.045, "{stem:?}");
+    // A top-level tube is not dropped to the middle of the ground: it lies where its path runs.
+    let cable = r.nodes["cable"].own.unwrap();
+    assert!((cable.min[0] - 0.99).abs() < 0.01 && cable.min[1].abs() < 1e-6 && cable.max[2] > 0.19, "{cable:?}");
+    assert!(issues(&s, &r).iter().all(|i| i.level == "note"), "{:?}", issues(&s, &r));
+    assert!(fails(&s, json!({ "op": "add", "path": "x", "shape": { "kind": "tube", "path": [[0, 0, 0], [0, 1, 0]], "radius": [0.1, 0.1, 0.1] } })).contains("one per point"));
+}
+
+#[test]
+fn a_vessel_is_filled_from_its_own_inside() {
+    let glass = json!([[0, 0], [0.034, 0], [0.036, 0.003], [0.038, 0.12], [0.0365, 0.12], [0.0335, 0.01], [0.0315, 0.008], [0, 0.008]]);
+    let s = scene(json!([
+        { "op": "add", "path": "glass/body", "shape": { "kind": "lathe", "profile": glass }, "position": [0, 0.06, 0], "material": "glass" },
+        { "op": "fill", "path": "glass/water", "container": "glass/body", "level": 0.5 },
+        { "op": "set", "path": "glass", "place": { "on": "ground", "at": [1, 2] } },
+    ]));
+    let r = resolve(&s).unwrap();
+    let (body, water) = (r.nodes["glass/body"].own.unwrap(), r.nodes["glass/water"].own.unwrap());
+    // Inside the glass on every side, standing on its floor, half way up (plus the climb at the wall).
+    assert!(water.min[0] > body.min[0] + 0.002 && water.max[0] < body.max[0] - 0.002);
+    assert!((water.min[1] - 0.0083).abs() < 2e-4, "{water:?}");
+    assert!((water.max[1] - (0.008 + 0.112 * 0.5 + 0.0012)).abs() < 3e-4, "{water:?}");
+    // It moved with its glass, is clear, and bends light as water does.
+    assert!((water.center()[0] - 1.0).abs() < 1e-9 && (water.center()[2] - 2.0).abs() < 1e-9);
+    assert_eq!(serde_json::to_value(&s.objects["glass/water"].material).unwrap()["ior"], json!(1.33));
+    assert!(issues(&s, &r).iter().all(|i| i.level == "note"), "water in its glass is not a collision: {:?}", issues(&s, &r));
+    assert!(fails(&s, json!({ "op": "fill", "path": "glass/tea", "container": "glass" })).contains("not a lathe"));
+    assert!(fails(&s, json!({ "op": "fill", "path": "tea", "container": "glass/body" })).contains("beside its vessel"));
+}
+
+#[test]
+fn things_come_to_rest_where_their_shapes_meet() {
+    let bowl = json!([[0, 0], [0.05, 0], [0.085, 0.02], [0.105, 0.05], [0.112, 0.075], [0.108, 0.075], [0.1, 0.05], [0.08, 0.024], [0.045, 0.008], [0, 0.008]]);
+    let s = scene(json!([
+        { "op": "add", "path": "bowl", "shape": { "kind": "lathe", "profile": bowl } },
+        { "op": "add", "path": "a", "shape": { "kind": "sphere", "radius": 0.037 }, "position": [0.03, 0.09, 0] },
+        { "op": "add", "path": "b", "shape": { "kind": "sphere", "radius": 0.036 }, "position": [-0.045, 0.09, 0.01] },
+        { "op": "add", "path": "c", "shape": { "kind": "sphere", "radius": 0.036 }, "position": [0, 0.17, 0] },
+        { "op": "add", "path": "block", "shape": { "kind": "box", "size": [0.1, 0.1, 0.1] }, "position": [0.5, 0.4, 0], "rotation": [20, 0, 30] },
+    ]));
+    let ops = [json!({ "op": "settle", "paths": ["a", "b", "c", "block"] })];
+    let done = apply(&s, &ops).unwrap();
+    let at = |name: &str| done.resolved.nodes[name].own.unwrap();
+    // The first ball lies on the bowl's inner floor (8 mm up), not on the ground under it and not on the bowl's box.
+    assert!((at("a").min[1] - 0.008).abs() < 0.003, "{:?}", at("a"));
+    // The third rests on the other two, above them, inside the rim.
+    assert!(at("c").min[1] > at("a").min[1] + 0.02 && at("c").center()[0].abs() < 0.06, "{:?}", at("c"));
+    // A tipped block lands flat on the ground.
+    let block = at("block");
+    assert!(block.min[1].abs() < 0.002 && (block.size()[1] - 0.1).abs() < 0.004, "{block:?}");
+    // Nothing is inside anything, by their real surfaces; the notes say what each rests on.
+    assert!(issues(&done.scene, &done.resolved).iter().all(|i| i.level == "note"), "{:?}", issues(&done.scene, &done.resolved));
+    assert!(done.notes.iter().any(|n| n.starts_with("\"a\" settled") && n.contains("rests on \"bowl\"")), "{:?}", done.notes);
+    assert!(done.notes.iter().any(|n| n.starts_with("\"c\" settled") && n.contains("\"a\"") && n.contains("\"b\"")), "{:?}", done.notes);
+    // The same every time.
+    assert_eq!(apply(&s, &ops).unwrap().scene.to_text(), done.scene.to_text());
+    // And a ball pushed into another is told so, by depth.
+    let pushed = apply(&done.scene, &[json!({ "op": "set", "path": "c", "position": [0.03, 0.06, 0] })]).unwrap();
+    assert!(issues(&pushed.scene, &pushed.resolved).iter().any(|i| i.message.contains("passes")), "{:?}", issues(&pushed.scene, &pushed.resolved));
+}
+
+#[test]
+fn pictures_scatter_and_lens_reach_the_renderer() {
+    let dir = std::env::temp_dir().join(format!("sw-scene-img-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    red_png(&dir.join("red.png"));
+    let mut s = Scene::default();
+    s.dir = dir.clone();
+    let s = apply(&s, json!([
+        { "op": "material", "name": "paint", "image": "red.png", "imageSize": 0.2, "imageBump": 0.001 },
+        { "op": "add", "path": "ball", "shape": { "kind": "sphere", "radius": 0.2 }, "material": "paint" },
+        { "op": "add", "path": "wax", "shape": { "kind": "sphere", "radius": 0.2 }, "place": { "beside": "ball" }, "material": { "color": "#f0e2c0", "scatter": 0.01 } },
+        { "op": "render", "lens": { "vignette": 0.3, "grain": 0.1 } },
+    ]).as_array().unwrap()).unwrap().scene;
+    let low = lower(&s, &View::default()).unwrap();
+    let find = |id: &str| low["objects"].as_array().unwrap().iter().find(|o| o["id"] == id).unwrap().clone();
+    assert!(find("/ball")["material"]["image"]["file"].as_str().unwrap().ends_with("red.png"));
+    assert_eq!(find("/ball")["material"]["image"]["size"], json!([0.2, 0.2]));
+    assert!(find("/ball")["motion"].is_object(), "a pictured object keeps its own space, so the picture turns with it");
+    assert_eq!(find("/wax")["material"]["scatter"], json!(0.01));
+    assert_eq!(low["lens"]["vignette"], json!(0.3));
+    // The lens's marks are left off views that are for checking, not for looking.
+    assert!(lower(&s, &View { look: Some("top".into()), ..View::default() }).unwrap()["lens"].is_null());
+    // A picture that is not there is refused when the scene is changed.
+    assert!(fails(&s, json!({ "op": "material", "name": "paint", "image": "blue.png" })).contains("file not found"));
+    assert!(fails(&s, json!({ "op": "material", "name": "x", "imageSize": 2 })).contains("go with `image`"));
+    assert!(fails(&s, json!({ "op": "render", "lens": { "vignette": 3 } })).contains("0 to 1"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn red_png(file: &std::path::Path) {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, 4, 4);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[220u8, 20, 20].repeat(16)).unwrap();
+    }
+    std::fs::write(file, out).unwrap();
+}
+
 // ---------------------------------------------------------------- on the GPU
 
 fn film_of(scene_file: &std::path::Path, view: &str) -> PathBuf {
@@ -559,4 +672,58 @@ fn two_materials_may_name_their_helpers_alike() {
         let (black, white) = (middle(&make(0.0, 1.0), &format!("{name}-b"), view), middle(&make(1.0, 0.0), &format!("{name}-w"), view));
         assert!(white > 0.2 && black < white * 0.25, "{name}: black {black}, white {white}");
     }
+}
+
+#[test]
+fn a_picture_colors_a_surface_in_both_renderers() {
+    let dir = std::env::temp_dir().join(format!("sw-scene-pic-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    red_png(&dir.join("red.png"));
+    let mut blank = Scene::default();
+    blank.dir = dir.clone();
+    let s = apply(&blank, json!([
+        { "op": "add", "path": "ball", "shape": { "kind": "sphere", "radius": 0.5 }, "material": { "base": "matte", "image": "red.png", "imageSize": 0.3 } },
+        { "op": "world", "lighting": "soft", "background": "#000000" },
+        { "op": "camera", "name": "main", "target": "ball", "azimuth": 0, "elevation": 10, "fill": 1.5 },
+        { "op": "render", "size": [320, 240], "samples": 32 },
+    ]).as_array().unwrap()).unwrap().scene;
+    for (name, view) in [("rt", "{}"), ("pt", "{\"engine\":\"pathtrace\"}")] {
+        let file = dir.join(format!("{name}.scene.json"));
+        s.save(&file).unwrap();
+        let mut engine = Engine::new().expect("gpu");
+        let out = run_script(&film_of(&file, view), &mut engine.fonts).expect("the scene's film");
+        let mut program = Program::compile(&mut engine, out.graph, 1.0).expect("compile");
+        program.render_frame(&mut engine, 0).unwrap();
+        let cap = capture(&engine, &program, None).unwrap();
+        let px = cap.linear[120 * 320 + 160];
+        assert!(px[0] > 0.15 && px[0] > 5.0 * px[1].max(px[2]), "{name}: the ball wears the red picture: {px:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn light_goes_through_a_body_that_scatters() {
+    // A slab between the camera and a low sun: we look at its shaded side.
+    let make = |scatter: f64| {
+        scene(json!([
+            { "op": "add", "path": "slab", "shape": { "kind": "box", "size": [1, 1, 0.04] }, "position": [0, 0.6, 0], "material": { "color": "#e8e0c8", "roughness": 0.9, "scatter": scatter } },
+            { "op": "world", "lighting": "night", "sun": { "azimuth": 180, "elevation": 20, "intensity": 6, "color": "#ffffff" }, "ambient": { "intensity": 0.05 }, "ground": false, "background": "#000000" },
+            { "op": "camera", "name": "main", "target": "slab", "azimuth": 0, "elevation": 0, "fill": 1.6 },
+            { "op": "render", "size": [320, 240], "samples": 64 },
+        ]))
+    };
+    let view = "{\"engine\":\"pathtrace\"}";
+    let (solid, waxy) = (middle(&make(0.0), "sc0", view), middle(&make(0.02), "sc1", view));
+    assert!(waxy > 0.03 && waxy > 4.0 * solid.max(0.002), "solid {solid}, scattering {waxy}");
+    // And it gives back no more light than falls on it: lit from the front it is not brighter than a matte white one.
+    let front = |scatter: f64| {
+        scene(json!([
+            { "op": "add", "path": "slab", "shape": { "kind": "box", "size": [1, 1, 0.04] }, "position": [0, 0.6, 0], "material": { "color": "#ffffff", "roughness": 1, "scatter": scatter } },
+            { "op": "world", "lighting": "night", "sun": { "azimuth": 0, "elevation": 20, "intensity": 6, "color": "#ffffff" }, "ambient": { "intensity": 0.05 }, "ground": false, "background": "#000000" },
+            { "op": "camera", "name": "main", "target": "slab", "azimuth": 0, "elevation": 0, "fill": 1.6 },
+            { "op": "render", "size": [320, 240], "samples": 64, "exposure": 0.2 },
+        ]))
+    };
+    let (matte, wax) = (middle(&front(0.0), "sc2", view), middle(&front(0.01), "sc3", view));
+    assert!(wax <= matte * 1.05 && wax > matte * 0.4, "matte {matte}, scattering {wax}");
 }

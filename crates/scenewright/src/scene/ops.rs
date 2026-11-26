@@ -32,14 +32,19 @@ add       {"op":"add", "path":"table/top", "shape":{"kind":"box","size":[1.6,0.0
                        sheet{outline:[[x,z],…],fold,curl,twist,thickness}: a thin surface cut to an outline and bent — leaves,
                          petals, blades, pages. z runs along its length from the stem end; fold: degrees of V along it;
                          curl: degrees the length bends up (negative: droops); thickness 0 is a surface, above 0 a slab
+                       tube{path:[[x,y,z],…],radius}: a round tube curving through the points — stems, cables, handles;
+                         radius one number or one per point (tapering); straight:true for straight runs
                        mesh{positions:[[x,y,z],…],triangles:[[a,b,c],…],flat,uvs}: your own triangles
                        No shape: a group.
             position   [x,y,z] of its origin (the center of its box) in its parent's space
             place      {"on":"table"} · {"on":"ground","at":[x,z]} · {"beside":"sofa","side":"left","gap":0.3}
                        Instead of position. A top-level object with neither rests on the ground at [0,0].
             rotation   [x,y,z] degrees · scale: n or [x,y,z] · visible: 0/1 · castShadow · tags:[…] · note:"…" · check:false
-            material   a name (the scene's, or plastic matte metal chrome rubber glossy glass) or {base,color,roughness,metallic,emissive,transmission,translucency,ior,shader}
+            material   a name (the scene's, or plastic matte metal chrome rubber glossy glass) or {base,color,roughness,metallic,emissive,transmission,translucency,ior,image,shader}
+                       image: a .png/.jpg/.webp beside the scene — wood, stone, a label · imageSize: meters per repeat ·
+                         imageMap: "box" (default, seamless on any shape) | "uv" (wrapped) · imageBump: meters of relief
                        translucency 0–1: light through a thin sheet lights its far side (leaves, petals, paper, shades)
+                       scatter: meters light travels inside a closed body (0.004 fruit flesh, 0.01 wax, marble) — it glows from within
                        shader: WGSL "fn surface(pt: SurfacePoint, base: Surface) -> Surface { var s = base; …; return s; }" — a pattern from pt.local (meters, the object's own space);
                        helpers: noise3 fbm3(p, octaves) hash31 bump(normal, object_turn * gradient, strength) object_origin — see GUIDE.md "Patterns"
             color      "#rrggbb" — over the material's
@@ -60,6 +65,16 @@ copy      {"op":"copy", "path":"chair", "to":"chair.2", "position":[1,0.45,0]}
           {"op":"copy", "path":"post", "to":"post.#", "count":9, "step":[0.5,0,0]}                  a row
           A copy with everything below it. Other fields are set on the copy as with "set".
 
+fill      {"op":"fill", "path":"glass/water", "container":"glass/body", "level":0.7}
+          The liquid in a vessel made with "lathe": shaped from the vessel's own inside, a hair smaller, its surface
+          climbing the wall at the edge. Water by default (clear, ior 1.33); other fields are set on it as with "set"
+          ("color":"#f3d9a0" and "material":{…} for tea, oil, wine). level 0–1 · gap, meniscus in meters
+
+settle    {"op":"settle", "paths":["orange.1","orange.2","orange.3"]}        ("path" for one; "drop":0.02 lifts it first)
+          Let objects fall and come to rest where their shapes meet what is under them: fruit in a bowl, a knife
+          across a board, one thing leaning on another. Put each roughly where it should end up, just above; they
+          settle in the order given, each onto the ones before. The result is a plain position and rotation.
+
 material  {"op":"material", "name":"oak", "base":"matte", "color":"#8a5a2b", "roughness":0.6}      make or change
 camera    {"op":"camera", "name":"main", "target":"table", "azimuth":30, "elevation":20, "fill":0.7}
           or {"op":"camera","name":"door","position":[2,1.6,3],"lookAt":"table"}
@@ -72,9 +87,61 @@ world     {"op":"world", "lighting":"soft", "sun":{"azimuth":-40,"elevation":50,
 render    {"op":"render", "size":[1920,1080], "engine":"pathtrace", "samples":64, "duration":4, "fps":30, "camera":"main"}
           samples: light paths per pixel (64; 256–1024 for a clean final) · bounces (6; 16 by itself when the scene has glass)
           exposure: brightness multiplier (1) · shutter: motion blur, share of a frame (0)
+          lens: {"vignette":0.3,"grain":0.1,"bloom":0.2} — darker corners, sensor grain, light bleeding round bright things (each 0–1)
 "##;
 
-const OP_NAMES: &[&str] = &["add", "set", "remove", "move", "copy", "material", "camera", "world", "render"];
+const OP_NAMES: &[&str] = &["add", "set", "remove", "move", "copy", "fill", "settle", "material", "camera", "world", "render"];
+
+/// The liquid that fills a vessel made by turning a profile, up to `level` (0–1 of its inside
+/// height): the vessel's own inner wall, a hair smaller, with the surface climbing the glass at
+/// its edge. Returns the liquid's profile and how far its middle is above the vessel's.
+fn liquid(profile: &[[f64; 2]], level: f64, gap: f64, meniscus: f64) -> std::result::Result<(Vec<[f64; 2]>, f64), String> {
+    // The inside is what comes after the rim: the highest point of the profile.
+    let top = profile.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+    let rim = profile.iter().rposition(|p| (p[1] - top).abs() < 1e-12).unwrap_or(0);
+    let mut inside: Vec<[f64; 2]> = profile[rim..].iter().rev().copied().collect();
+    // From the middle of the floor up the wall.
+    if inside.len() < 2 || inside[0][0] > 1e-9 {
+        return Err("it has no inside: a vessel's profile goes up its outside, over the rim and back down the inside to the middle ([[0,0],[r,0],[r,h],[r-wall,h],[r-wall,floor],[0,floor]])".into());
+    }
+    let floor = inside.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+    if top - floor < 1e-6 {
+        return Err("its inside has no depth".into());
+    }
+    let surface = floor + (top - floor) * level;
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    inside.dedup();
+    for w in inside.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        out.push([(a[0] - gap).max(0.0), a[1].max(floor + gap).min(surface)]);
+        if b[1] >= surface && a[1] < surface {
+            // The wall crosses the surface here.
+            let t = (surface - a[1]) / (b[1] - a[1]);
+            let r = a[0] + (b[0] - a[0]) * t - gap;
+            // The surface climbs the wall and flattens within a few millimeters of it.
+            let reach = (meniscus * 3.0).min(r * 0.6);
+            out.push([r, surface + meniscus]);
+            if meniscus > 0.0 {
+                out.push([r - reach * 0.25, surface + meniscus * 0.4]);
+                out.push([r - reach * 0.6, surface + meniscus * 0.1]);
+                out.push([r - reach, surface]);
+            }
+            out.push([0.0, surface]);
+            break;
+        }
+    }
+    if out.last().map(|p| p[0]) != Some(0.0) {
+        return Err("the level is above its rim".into());
+    }
+    out[0] = [0.0, floor + gap];
+    out.dedup();
+    let mid = |ps: &[[f64; 2]]| {
+        let (lo, hi) = (ps.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min), ps.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max));
+        (lo + hi) / 2.0
+    };
+    let rise = mid(&out) - mid(profile);
+    Ok((out, rise))
+}
 
 /// What a batch did.
 #[derive(Debug)]
@@ -416,6 +483,99 @@ impl Batch {
                     self.scene.objects.insert(name.clone(), root);
                     self.touch(&name);
                 }
+            }
+            "settle" => {
+                let mut paths: Vec<String> = match (map.remove("path"), map.remove("paths")) {
+                    (Some(Value::String(p)), None) => vec![p],
+                    (None, Some(Value::Array(a))) if !a.is_empty() && a.iter().all(|v| v.is_string()) => a.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect(),
+                    _ => return err("settle: give `path` (one object) or `paths` (several, settled in that order)"),
+                };
+                let lift = match map.remove("drop") {
+                    None => 0.0,
+                    Some(v) => v.as_f64().filter(|d| (0.0..=10.0).contains(d)).ok_or_else(|| SceneError(format!("settle: `drop` is meters to lift it before letting go, 0 to 10, got {v}")))?,
+                };
+                if let Some(k) = map.keys().next() {
+                    return err(format!("settle: unknown field \"{k}\"{}", hint(k, ["path", "paths", "drop"])));
+                }
+                for p in paths.iter_mut() {
+                    *p = clean_path(p)?;
+                    self.scene.object(p).map_err(|e| SceneError(format!("settle: {}", e.0)))?;
+                }
+                for path in paths {
+                    if [&self.scene.objects[&path].position, &self.scene.objects[&path].rotation].iter().any(|s| s.as_ref().is_some_and(|s| s.is_animated())) {
+                        return err(format!("settle: \"{path}\" is keyframed; only a still object can be settled"));
+                    }
+                    let mut resolved = resolve(&self.scene)?;
+                    if lift > 0.0 {
+                        // Lifted in the world, whatever its parent's turn.
+                        let up = Affine { m: Affine::IDENTITY.m, t: [0.0, lift, 0.0] };
+                        for (name, node) in resolved.nodes.iter_mut().filter(|(n, _)| within(n, &path)) {
+                            node.world = up.then(&node.world);
+                            node.own = node.own.map(|b| b.moved([0.0, lift, 0.0]));
+                            node.tree = node.tree.map(|b| b.moved([0.0, lift, 0.0]));
+                            let _ = name;
+                        }
+                    }
+                    let done = super::settle::settle(&self.scene, &resolved, &path)?;
+                    let parent = match parent_of(&path) {
+                        Some(p) => resolved.nodes[p].world,
+                        None => Affine::IDENTITY,
+                    };
+                    let local = parent.inverse().ok_or_else(|| SceneError(format!("settle: the parent of \"{path}\" has a scale of 0")))?.then(&done.world);
+                    let (rot, _, _) = local.decompose();
+                    let v = |a: [f64; 3]| Some(Signal::Const(crate::graph::Value::Vec(a.iter().map(|x| (x * 1e5).round() / 1e5 + 0.0).collect())));
+                    let obj = self.scene.objects.get_mut(&path).expect("checked");
+                    obj.place = None;
+                    obj.position = v(local.t);
+                    obj.rotation = if rot.iter().all(|a| a.abs() < 1e-6) { None } else { v(rot) };
+                    let on = if done.rests_on.is_empty() { "nothing".to_string() } else { done.rests_on.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ") };
+                    self.notes.push(format!(
+                        "\"{path}\" settled: fell {}, turned {:.0}°, rests on {on}{}",
+                        super::report::length(done.fell - lift),
+                        done.turned,
+                        if done.still { "" } else { " — still moving when time ran out (8 s): it may be rolling or balanced on an edge; look at it" }
+                    ));
+                    self.touch(&path);
+                }
+            }
+            "fill" => {
+                let path = clean_path(&take_str(&mut map, "path", "fill")?)?;
+                let vessel = clean_path(&take_str(&mut map, "container", "fill")?)?;
+                let number = |map: &mut Map<String, Value>, key: &str, default: f64, lo: f64, hi: f64, what: &str| -> Result<f64> {
+                    match map.remove(key) {
+                        None => Ok(default),
+                        Some(v) => v.as_f64().filter(|x| *x >= lo && *x <= hi).ok_or_else(|| SceneError(format!("fill: `{key}` is {what}, got {v}"))),
+                    }
+                };
+                let level = number(&mut map, "level", 0.7, 0.02, 1.0, "how full, 0.02 to 1 of the inside height")?;
+                let gap = number(&mut map, "gap", 0.0003, 0.0, 0.01, "meters between the liquid and the vessel, 0 to 0.01")?;
+                let meniscus = number(&mut map, "meniscus", 0.0012, 0.0, 0.01, "meters the surface climbs the wall, 0 to 0.01")?;
+                let held = self.scene.object(&vessel).map_err(|e| SceneError(format!("fill: {}", e.0)))?.clone();
+                let Some(super::Shape::Lathe { profile }) = &held.shape else {
+                    return err(format!("fill: \"{vessel}\" is not a lathe. A vessel that can be filled is made by turning a profile (shape kind \"lathe\")"));
+                };
+                if parent_of(&path) != parent_of(&vessel) {
+                    return err(format!("fill: put the liquid beside its vessel (under \"{}\"), so the two move together", parent_of(&vessel).unwrap_or("the top level")));
+                }
+                if held.rotation.as_ref().is_some_and(|r| r.is_animated() || r.eval(0.0).iter().enumerate().any(|(k, a)| k != 1 && a.abs() > 1e-9)) {
+                    return err(format!("fill: \"{vessel}\" is tipped; a liquid's surface is level. Fill it upright (turn the group both are in, if the whole thing leans)"));
+                }
+                let (shape, rise) = liquid(profile, level, gap, meniscus).map_err(|e| SceneError(format!("fill: \"{vessel}\": {e}")))?;
+                self.free(&path, "fill")?;
+                let at = resolve(&self.scene)?.nodes[&vessel].position;
+                let tall = held.scale.as_ref().map(|s| s.eval(0.0)).map(|v| if v.len() == 3 { v[1] } else { v[0] }).unwrap_or(1.0);
+                let mut obj = Object {
+                    shape: Some(super::Shape::Lathe { profile: shape.iter().map(|p| [round(p[0]), round(p[1])]).collect() }),
+                    position: Some(Signal::Const(crate::graph::Value::Vec(vec![round(at[0]), round(at[1] + rise * tall), round(at[2])]))),
+                    scale: held.scale.clone(),
+                    material: Some(MaterialRef::Inline(Material { base: Some("glass".into()), color: Some(Value::String("#ffffff".into())), ior: Some(1.33), ..Material::default() })),
+                    ..Object::default()
+                };
+                if !map.is_empty() {
+                    obj = patch_object(&obj, map).map_err(|e| SceneError(format!("fill \"{path}\": {}", e.0)))?;
+                }
+                self.scene.objects.insert(path.clone(), obj);
+                self.touch(&path);
             }
             "material" => {
                 let name = take_str(&mut map, "name", "material")?;

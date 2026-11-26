@@ -1014,9 +1014,51 @@ fn render(common: &Common, out: &str, quality: &str, from: Option<f64>, to: Opti
     Ok(())
 }
 
+/// Set by `sw view`: say how long a path-traced picture will take before drawing it.
+static ESTIMATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long this frame will take, from the same frame with a few samples: the time samples cost
+/// grows in step with their number. Printed only when the answer is worth knowing.
+fn estimate(s: &mut Session, f: u32) -> Result<()> {
+    let most = s.program.active_nodes().iter().filter_map(|id| match s.program.graph.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Image(im)) if im.samples > 1 => Some(im.samples),
+        _ => None,
+    }).max();
+    let Some(full) = most.map(|m| s.engine.max_samples.map(|cap| cap.min(m)).unwrap_or(m)) else { return Ok(()) };
+    if full <= 16 {
+        return Ok(());
+    }
+    if !s.program.redraw() {
+        return Ok(());
+    }
+    let keep = s.engine.max_samples;
+    let mut timed = |cap: u32| -> Result<f64> {
+        s.engine.max_samples = Some(cap);
+        s.program.redraw();
+        let started = Instant::now();
+        s.program.render_frame(&mut s.engine, f)?;
+        s.engine.gpu.wait_idle();
+        Ok(started.elapsed().as_secs_f64())
+    };
+    // The first frame also builds everything; the next two differ only in their samples.
+    timed(1)?;
+    let (one, eight) = (timed(1)?, timed(8)?);
+    s.engine.max_samples = keep;
+    s.program.redraw();
+    let seconds = one + (eight - one).max(0.0) / 7.0 * (full as f64 - 1.0);
+    if seconds >= 8.0 {
+        let span = if seconds >= 90.0 { format!("{:.0} min", seconds / 60.0) } else { format!("{seconds:.0} s") };
+        eprintln!("path tracing: about {span} or less (clean areas stop early). For a quick look: --size 960x540 --samples 32");
+    }
+    Ok(())
+}
+
 fn frame(common: &Common, at: &At, out: &str) -> Result<()> {
     let mut s = open(common)?;
     let f = frame_of(at, &s.program)?;
+    if ESTIMATE.load(std::sync::atomic::Ordering::Relaxed) {
+        estimate(&mut s, f)?;
+    }
     s.program.render_frame(&mut s.engine, f)?;
     let cap = capture(&s.engine, &s.program, at.node.as_deref())?;
     if out.ends_with(".pfm") {
@@ -2231,15 +2273,7 @@ fn main() -> ExitCode {
             let scene = common.scene.clone().unwrap_or_default();
             let stem = scene.file_name().map(|n| n.to_string_lossy().replace(".scene.json", "").replace(".json", "")).unwrap_or_else(|| "scene".into());
             let out = out.clone().unwrap_or_else(|| format!("out/{stem}.png"));
-            // A path-traced still can take minutes and prints nothing meanwhile: say what is being drawn.
-            if let Ok(doc) = scenewright::scene::Scene::load(&scene) {
-                let traced = !common.realtime && (common.pathtrace || doc.render.engine.as_deref() == Some("pathtrace"));
-                if traced {
-                    let size = common.size.clone().unwrap_or_else(|| format!("{}x{}", doc.render.size()[0], doc.render.size()[1]));
-                    let samples = common.samples.or(doc.render.samples).unwrap_or(64);
-                    eprintln!("path tracing {size} at up to {samples} samples per pixel… (time grows with pixels × samples: a draft at --size 960x540 --samples 32 takes about an eighth of 1920x1080 at 64)");
-                }
-            }
+            ESTIMATE.store(true, std::sync::atomic::Ordering::Relaxed);
             frame(common, &At { at: Some(*at), frame: None, node: None }, &out)
         }
         Cmd::Render { common, out, quality, from, to, no_encode, shot } => render(common, out, quality, *from, *to, *no_encode, *shot),

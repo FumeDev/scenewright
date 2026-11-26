@@ -1476,3 +1476,39 @@ Not reproduced: that a camera's panel in a looks sheet is framed differently fro
 picture (compared on its scene: the same). Still open: relations for leaning and for settling round
 things in a bowl, a time estimate before a path-traced still, bent stems, and the realism limits
 listed above (meniscus and caustics, image textures, scattering inside thick things, lens effects).
+
+### The open list, worked through (2026-11-25)
+
+- **Stems** — `tube`: a round tube curving through a path, radius per point, built in `scene/mesh.rs`.
+  A tube or mesh given no position stands where its coordinates say.
+- **Leaning and settling** — `settle` (`scene/settle.rs`): each named object is a rigid body sampled
+  as points on its surface, everything else a distance field (exact for boxes, balls, cones, rings
+  and lathed profiles; triangles for solids, sheets, meshes and models), and it falls, slides with
+  friction and turns until still, at 1000 steps a second with speed capped at 1 m/s so it cannot
+  cross a wall 2 mm thick or more. Six objects settle in 0.07 s. The result is written back as a
+  plain position and rotation. The pass-through check now uses the same real shapes, so a ball in a
+  bowl is no longer "inside" it.
+- **Meniscus** — `fill`: the liquid of a lathed vessel made from its own inner profile, 0.3 mm
+  smaller, with the surface climbing the wall.
+- **Shadows of leaves** — shadow rays pass through translucent sheets, tinted (they already did
+  through glass).
+- **Lens** — `render.lens { vignette, grain, bloom }`, applied to finished pictures only.
+- **Time estimate** — `sw view` times the frame at 1 and at 8 samples and extrapolates; it said
+  "about 34 s or less" for a still that took 23 s. (Needed `Program::redraw`: the executor would not
+  draw a frame twice.)
+- **Image textures** — `image`, `imageSize`, `imageMap`, `imageBump` on materials. The scene's
+  pictures are laid onto one sheet (up to 36), both renderers read it with `scene_image(rect, uv)`,
+  and each material gets generated code that reads its picture from six sides (seamless on any
+  shape) or by uv. No mip levels: the real-time renderer shimmers on fine pictures far away; the
+  path tracer's samples average it.
+- **Scattering inside bodies** — `scatter` (meters): at a surface the path either takes the skin's
+  highlight or goes in, random-walks (up to 64 steps, each keeping the share of light that makes
+  the whole body show its color), and carries on from where it comes out as from a matte surface
+  there, so direct light is counted at the exit. Tested: a slab lit from behind is over four times
+  brighter with it, and lit from the front it is no brighter than a matte white one.
+
+Not done: **caustics**. The focused bright patterns under glass need light traced from the sun
+through the glass into a store that camera paths read; that is a new pass in the path tracer with
+its own kernels and a spatial table, and I did not want to bolt it on at the end of a long session
+without the time to validate it against Mitsuba as the rest of the tracer was. Light does reach the
+table under a glass (shadow rays pass through, tinted); it is not focused.

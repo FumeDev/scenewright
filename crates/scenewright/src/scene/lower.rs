@@ -109,13 +109,24 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
             // The grid the document's own arithmetic measured the solid on, so both mesh it alike.
             super::Shape::Solid { tree, cell } => json!({ "kind": "solid", "tree": tree, "cell": super::eval::solid_size(&tree.to_string(), *cell).map(|s| s.1).unwrap_or(0.005) }),
             // Sheets and meshes are built here and handed over as triangles.
-            super::Shape::Sheet { .. } | super::Shape::Mesh { .. } => {
+            super::Shape::Sheet { .. } | super::Shape::Mesh { .. } | super::Shape::Tube { .. } => {
                 use base64::Engine as _;
                 let built = super::mesh::build(shape).map_err(super::SceneError)?.expect("a sheet or mesh");
                 let b64 = |bytes: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(bytes);
                 json!({ "kind": "mesh", "key": built.key, "vertices": b64(built.vertices.iter().flat_map(|v| v.to_le_bytes()).collect()), "indices": b64(built.indices.iter().flat_map(|v| v.to_le_bytes()).collect()) })
             }
             other => serde_json::to_value(other).expect("serializable"),
+        };
+        let image = match &m.image {
+            None => Value::Null,
+            Some(file) => {
+                let full = scene.dir.join(file);
+                if !full.exists() {
+                    return Err(super::SceneError(format!("\"{path}\": its material's image was not found: {} (image files are relative to the scene file)", full.display())));
+                }
+                let size = m.image_size.as_ref().map(|v| v.to_vec()).unwrap_or(vec![1.0]);
+                json!({ "file": full.canonicalize().unwrap_or(full).to_string_lossy(), "size": [size[0], *size.last().unwrap_or(&1.0)], "map": m.image_map.as_deref().unwrap_or("box"), "bump": m.image_bump.unwrap_or(0.0) })
+            }
         };
         let mut out = json!({
             // Named by absolute path, as `sw inspect` and `sw probe` print it and `sw do` accepts it.
@@ -124,7 +135,7 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
             "size": node.shape_size,
             "material": {
                 "base": m.base, "color": m.color, "roughness": m.roughness, "metallic": m.metallic,
-                "emissive": m.emissive, "transmission": m.transmission, "translucency": m.translucency, "ior": m.ior, "shader": m.shader,
+                "emissive": m.emissive, "transmission": m.transmission, "translucency": m.translucency, "scatter": m.scatter, "ior": m.ior, "shader": m.shader, "image": image,
             },
         });
         if let (super::Shape::Sphere { .. }, Some(b)) = (shape, node.own) {
@@ -167,7 +178,7 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
                 }
             }
             out["motion"] = json!({ "position": first.t, "offset": sampled(&offset, 3, fps), "rotate": sampled(&rotate, 3, fps), "scale": sampled(&scale, 3, fps) });
-        } else if let (Some(_), (angles, sizes, true)) = (&m.shader, node.world.decompose()) {
+        } else if let (true, (angles, sizes, true)) = (m.shader.is_some() || m.image.is_some(), node.world.decompose()) {
             // A pattern is written in the object's own space: keep that space, so it turns with the object.
             out["motion"] = json!({ "position": node.world.t, "offset": [0, 0, 0], "rotate": angles, "scale": sizes });
         } else {
@@ -257,6 +268,8 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
         "bounces": bounces,
         "shutter": render.shutter,
         "exposure": render.exposure,
+        // The lens's marks belong to a finished picture, not to a layer or a diagnostic view.
+        "lens": if view.clay || view.transparent || view.look.is_some() { None } else { render.lens.clone() },
         "clay": view.clay,
         "transparent": view.transparent,
         "background": world.background.clone().unwrap_or_else(|| "#b9b9b4".into()),

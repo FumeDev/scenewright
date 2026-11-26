@@ -14,6 +14,8 @@ pub struct Built {
     pub vertices: Vec<f32>,
     pub indices: Vec<u32>,
     pub size: V3,
+    /// Where the middle of its box was in the coordinates it was described in.
+    pub center: V3,
     /// A name for what was built, for the renderers' own caches.
     pub key: String,
 }
@@ -63,7 +65,7 @@ fn finish(points: Vec<V3>, normals: Vec<V3>, uvs: Vec<[f64; 2]>, tris: Vec<[u32;
     for ((p, n), uv) in points.iter().zip(&normals).zip(&uvs) {
         vertices.extend_from_slice(&[(p[0] - c[0]) as f32, (p[1] - c[1]) as f32, (p[2] - c[2]) as f32, uv[0] as f32, n[0] as f32, n[1] as f32, n[2] as f32, uv[1] as f32]);
     }
-    Ok(Built { vertices, indices: tris.into_iter().flatten().collect(), size: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]], key })
+    Ok(Built { vertices, indices: tris.into_iter().flatten().collect(), size: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]], center: c, key })
 }
 
 /// Where a horizontal line at this z crosses the outline: its leftmost and rightmost x.
@@ -170,9 +172,98 @@ fn sheet(outline: &[[f64; 2]], curl: f64, fold: f64, twist: f64, thickness: f64,
     finish(points, ns, uvs, tris, key)
 }
 
+fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn mul(a: V3, k: f64) -> V3 {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// A round tube along a path: the path smoothed through its points, a ring of vertices at each
+/// step, the rings carried along without twisting, and a cap at each end.
+fn tube(path: &[V3], radii: &[f64], smooth: bool, sides: usize, key: String) -> Result<Built, String> {
+    // The center line: through every point, curving between them.
+    let mut line: Vec<(V3, f64)> = Vec::new();
+    if smooth && path.len() > 2 {
+        let at = |k: isize| path[k.clamp(0, path.len() as isize - 1) as usize];
+        for k in 0..path.len() - 1 {
+            let (p0, p1, p2, p3) = (at(k as isize - 1), at(k as isize), at(k as isize + 1), at(k as isize + 2));
+            for step in 0..8 {
+                let t = step as f64 / 8.0;
+                // Catmull–Rom: passes through p1 and p2.
+                let a = mul(p1, 2.0);
+                let b = mul(sub(p2, p0), t);
+                let c = mul(add(add(mul(p0, 2.0), mul(p1, -5.0)), add(mul(p2, 4.0), mul(p3, -1.0))), t * t);
+                let d = mul(add(add(mul(p0, -1.0), mul(p1, 3.0)), add(mul(p2, -3.0), p3)), t * t * t);
+                line.push((mul(add(add(a, b), add(c, d)), 0.5), radii[k] + (radii[k + 1] - radii[k]) * t));
+            }
+        }
+        line.push((path[path.len() - 1], radii[path.len() - 1]));
+    } else {
+        line = path.iter().copied().zip(radii.iter().copied()).collect();
+    }
+    line.dedup_by(|a, b| dot(sub(a.0, b.0), sub(a.0, b.0)) < 1e-18);
+    if line.len() < 2 {
+        return Err("`path` needs at least two different points".into());
+    }
+    let n = line.len();
+    let tangent = |k: usize| unit(sub(line[(k + 1).min(n - 1)].0, line[k.saturating_sub(1)].0));
+    // A direction across the tube, carried from ring to ring so the tube does not twist.
+    let t0 = tangent(0);
+    let mut side = unit(cross(t0, if t0[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }));
+    let total: f64 = (1..n).map(|k| dot(sub(line[k].0, line[k - 1].0), sub(line[k].0, line[k - 1].0)).sqrt()).sum();
+    let (mut points, mut ns, mut uvs, mut tris) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut along = 0.0;
+    for k in 0..n {
+        let t = tangent(k);
+        side = unit(sub(side, mul(t, dot(side, t))));
+        let other = cross(t, side);
+        if k > 0 {
+            along += dot(sub(line[k].0, line[k - 1].0), sub(line[k].0, line[k - 1].0)).sqrt();
+        }
+        for i in 0..=sides {
+            let a = i as f64 / sides as f64 * std::f64::consts::TAU;
+            let out = add(mul(side, a.cos()), mul(other, a.sin()));
+            points.push(add(line[k].0, mul(out, line[k].1)));
+            ns.push(out);
+            uvs.push([i as f64 / sides as f64, along / total]);
+        }
+    }
+    let at = |i: usize, k: usize| (k * (sides + 1) + i) as u32;
+    for k in 0..n - 1 {
+        for i in 0..sides {
+            tris.push([at(i, k), at(i + 1, k), at(i + 1, k + 1)]);
+            tris.push([at(i, k), at(i + 1, k + 1), at(i, k + 1)]);
+        }
+    }
+    // Caps: a fan about each end's center, facing out along the path.
+    for (k, facing) in [(0usize, -1.0), (n - 1, 1.0)] {
+        if line[k].1 <= 1e-9 {
+            continue;
+        }
+        let out = mul(tangent(k), facing);
+        let center = points.len() as u32;
+        points.push(line[k].0);
+        ns.push(out);
+        uvs.push([0.5, if k == 0 { 0.0 } else { 1.0 }]);
+        for i in 0..sides {
+            let (a, b) = (points.len() as u32, points.len() as u32 + 1);
+            points.push(points[at(i, k) as usize]);
+            points.push(points[at(i + 1, k) as usize]);
+            ns.extend([out, out]);
+            uvs.extend([[0.5, 0.0], [0.5, 0.0]]);
+            tris.push(if facing > 0.0 { [center, a, b] } else { [center, b, a] });
+        }
+    }
+    finish(points, ns, uvs, tris, key)
+}
+
 /// The triangles of a sheet or mesh shape (`None` for every other kind). Built once per description.
 pub fn build(shape: &Shape) -> Result<Option<Arc<Built>>, String> {
-    if !matches!(shape, Shape::Sheet { .. } | Shape::Mesh { .. }) {
+    if !matches!(shape, Shape::Sheet { .. } | Shape::Mesh { .. } | Shape::Tube { .. }) {
         return Ok(None);
     }
     use std::hash::{Hash, Hasher};
@@ -203,6 +294,23 @@ pub fn build(shape: &Shape) -> Result<Option<Arc<Built>>, String> {
                 return Err("`thickness` is meters, 0 (a surface) or more".into());
             }
             sheet(outline, *curl, *fold, *twist, *thickness, *detail, key)?
+        }
+        Shape::Tube { path, radius, straight, sides } => {
+            if path.len() < 2 {
+                return Err("`path` needs at least two [x, y, z] points".into());
+            }
+            if path.iter().flatten().any(|v| !v.is_finite()) {
+                return Err("`path` has a value that is not a finite number".into());
+            }
+            let radii: Vec<f64> = match radius {
+                super::Radius::One(r) => vec![*r; path.len()],
+                super::Radius::Each(rs) if rs.len() == path.len() => rs.clone(),
+                super::Radius::Each(rs) => return Err(format!("`radius` is one number, or one per point of `path` ({} points, {} radii)", path.len(), rs.len())),
+            };
+            if radii.iter().any(|r| !(*r >= 0.0 && r.is_finite())) || !radii.iter().any(|r| *r > 0.0) {
+                return Err("`radius` is meters, 0 or more, and above 0 somewhere (0 at an end makes a point)".into());
+            }
+            tube(path, &radii, !*straight, sides.unwrap_or(12).clamp(3, 64) as usize, key)?
         }
         Shape::Mesh { positions, triangles, uvs, flat } => {
             if positions.len() < 3 || triangles.is_empty() {

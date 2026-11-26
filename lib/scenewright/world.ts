@@ -14,7 +14,7 @@
  *
  * The command line renders a scene file directly (`sw view room.scene.json`), which is `sceneFilm`.
  */
-import { image, measure, rect, rgb, scriptStack, text, vector, video, videoInfo, type Signal, type Tex } from "scenewright";
+import { image, measure, picture, rect, rgb, scriptStack, text, vector, video, videoInfo, type Signal, type Tex } from "scenewright";
 import { boxMesh, cylinderMesh, gridMesh, latheMesh, model, sphereMesh, stage, torusMesh, type Mesh, type Object3D, type ObjectOptions, type StageOptions } from "scenewright/stage";
 import { solidMesh, type Solid } from "scenewright/solid";
 
@@ -43,6 +43,7 @@ export interface View {
 interface Lowered {
   size: [number, number]; fps: number; duration: number; still: boolean;
   engine: string; samples?: number; bounces?: number; shutter?: number; exposure?: number;
+  lens?: { vignette?: number; grain?: number; bloom?: number } | null;
   clay: boolean; transparent: boolean; background: string;
   lighting?: string; sun?: StageOptions["sun"]; ambient?: StageOptions["ambient"]; ground?: StageOptions["ground"]; fog?: StageOptions["fog"];
   camera: { target: V3 | Signal; azimuth: Signal; elevation: Signal; distance: Signal; fov: Signal; blur?: number; aperture?: number; focus?: number };
@@ -53,7 +54,7 @@ interface LoweredObject {
   id: string;
   shape: { kind: string } & Record<string, unknown>;
   size: V3;
-  material: { base?: string; color?: unknown; roughness?: Signal; metallic?: Signal; emissive?: Signal; transmission?: Signal; translucency?: Signal; ior?: number; shader?: string };
+  material: { base?: string; color?: unknown; roughness?: Signal; metallic?: Signal; emissive?: Signal; transmission?: Signal; translucency?: Signal; scatter?: number; ior?: number; shader?: string; image?: { file: string; size: [number, number]; map: string; bump: number } | null };
   visible?: Signal; castShadow?: boolean; lint?: boolean;
   /** Spheres: how finely to mesh it, from how large it is in the picture. */
   segments?: number;
@@ -168,6 +169,70 @@ function meshOf(o: LoweredObject): Mesh {
   return mesh;
 }
 
+/** The scene's pictures on one sheet, and where each lies on it. */
+interface Sheet { atlas: Tex; rects: Map<string, [number, number, number, number]> }
+
+function sheetOf(data: Lowered, id: string): Sheet | null {
+  const files = [...new Set(data.objects.map((o) => o.material.image?.file).filter((f): f is string => !!f))];
+  if (files.length === 0 || data.clay) return null;
+  if (files.length > 36) throw new Error(`scene: ${files.length} different material images; a scene can use up to 36`);
+  const cols = Math.ceil(Math.sqrt(files.length)), rows = Math.ceil(files.length / cols);
+  const cell = files.length > 16 ? 512 : 1024;
+  const rects = new Map<string, [number, number, number, number]>();
+  files.forEach((f, k) => rects.set(f, [(k % cols) / cols, Math.floor(k / cols) / rows, 1 / cols, 1 / rows]));
+  // Laid onto the sheet a few at a time: a kernel reads only so many textures.
+  let atlas: Tex | null = null;
+  for (let from = 0; from < files.length; from += 6) {
+    const part = files.slice(from, from + 6);
+    const bind: Record<string, Tex> = {};
+    part.forEach((f, j) => (bind[`p${j}`] = picture(f, { id: `${id}.image${from + j}` })));
+    if (atlas) bind.before = atlas;
+    atlas = image(`${part.map((_, j) => `var p${j}: texture_2d<f32>;`).join("\n")}
+${atlas ? "var before: texture_2d<f32>;" : ""}
+fn image(uv: vec2f) -> vec4f {
+    let cell = vec2f(${cols}.0, ${rows}.0);
+    let k = i32(floor(uv.y * cell.y)) * ${cols} + i32(floor(uv.x * cell.x));
+    let f = fract(uv * cell);
+${part.map((_, j) => `    if (k == ${from + j}) { return sample(p${j}, f); }`).join("\n")}
+    return ${atlas ? "sample(before, uv)" : "vec4f(1.0)"};
+}`, { id: `${id}.images${from ? from / 6 : ""}`, bind, size: [cols * cell, rows * cell] });
+  }
+  return { atlas: atlas!, rects };
+}
+
+/** WGSL that reads a material's picture at a surface point, and the default surface that wears it. */
+function imageCode(img: NonNullable<LoweredObject["material"]["image"]>, rect: [number, number, number, number], own: string | undefined): string {
+  const r = `vec4f(${rect.map((v) => v.toFixed(6)).join(", ")})`;
+  const size = `vec2f(${img.size[0].toFixed(6)}, ${img.size[1].toFixed(6)})`;
+  const read = img.map === "uv"
+    ? `fn material_image_at(p: vec3f, n: vec3f, uv: vec2f) -> vec4f { return scene_image(${r}, uv / ${size}); }`
+    : `fn material_image_at(p: vec3f, n: vec3f, uv: vec2f) -> vec4f {
+    // Laid on from the three pairs of sides, each weighted by how squarely the surface faces it.
+    var w = pow(abs(n), vec3f(4.0));
+    w = w / max(w.x + w.y + w.z, 1e-6);
+    let s = ${size};
+    // (Half a repeat off, so the middle of the picture, not its edge, is at the middle of the object.)
+    return scene_image(${r}, vec2f(p.z, p.y) / s + 0.5) * w.x + scene_image(${r}, vec2f(p.x, p.z) / s + 0.5) * w.y + scene_image(${r}, vec2f(p.x, p.y) / s + 0.5) * w.z;
+}`;
+  const head = `${read}
+/// This material's picture at the point being shaded.
+fn material_image(pt: SurfacePoint) -> vec4f { return material_image_at(pt.local, transpose(object_turn) * pt.normal, pt.uv); }
+/// The surface wearing the picture: its color, and its relief if the material asks for one.
+fn material_surface(pt: SurfacePoint, base: Surface) -> Surface {
+    var s = base;
+    let n = transpose(object_turn) * pt.normal;
+    let c = material_image_at(pt.local, n, pt.uv);
+    s.color = base.color * c.rgb;
+${img.bump > 0 && img.map !== "uv" ? `    let e = ${(Math.min(img.size[0], img.size[1]) / 512).toFixed(7)};
+    let h = luma(c.rgb);
+    let g = vec3f(luma(material_image_at(pt.local + vec3f(e, 0.0, 0.0), n, pt.uv).rgb) - h, luma(material_image_at(pt.local + vec3f(0.0, e, 0.0), n, pt.uv).rgb) - h, luma(material_image_at(pt.local + vec3f(0.0, 0.0, e), n, pt.uv).rgb) - h) / e;
+    s.normal = bump(s.normal, object_turn * g, ${img.bump.toFixed(6)});` : ""}
+    return s;
+}
+`;
+  return head + (own ?? "fn surface(pt: SurfacePoint, base: Surface) -> Surface { return material_surface(pt, base); }");
+}
+
 /** A flat color for an object's name: the same name, the same color. */
 function clayColor(id: string): V3 {
   let h = 2166136261;
@@ -176,7 +241,7 @@ function clayColor(id: string): V3 {
   return [f(0), f(8), f(4)];
 }
 
-function look(o: LoweredObject, clay: boolean): ObjectOptions {
+function look(o: LoweredObject, clay: boolean, sheet: Sheet | null = null): ObjectOptions {
   if (clay) return { id: o.id, color: clayColor(o.id), material: "matte" };
   const m = o.material, out: ObjectOptions = { id: o.id };
   if (m.base) out.material = m.base as ObjectOptions["material"];
@@ -188,13 +253,19 @@ function look(o: LoweredObject, clay: boolean): ObjectOptions {
   }
   for (const k of ["roughness", "metallic", "emissive", "transmission", "translucency"] as const) if (m[k] !== undefined && m[k] !== null) out[k] = m[k];
   if (m.ior) out.ior = m.ior;
+  if (m.scatter) out.scatter = m.scatter;
   if (m.shader) out.shader = { code: m.shader };
+  if (m.image && sheet) {
+    out.shader = { code: imageCode(m.image, sheet.rects.get(m.image.file)!, m.shader) };
+    // The picture is the color unless one was given to tint it.
+    if (out.color === undefined) out.color = "#ffffff";
+  }
   return out;
 }
 
-function objectsOf(data: Lowered): Object3D[] {
+function objectsOf(data: Lowered, sheet: Sheet | null = null): Object3D[] {
   return data.objects.map((o): Object3D => {
-    const options: ObjectOptions = { ...look(o, data.clay) };
+    const options: ObjectOptions = { ...look(o, data.clay, sheet) };
     if (o.visible !== undefined && o.visible !== null) options.visible = o.visible;
     if (o.castShadow !== undefined) options.castShadow = o.castShadow;
     if (o.lint === false) options.lint = false;
@@ -242,8 +313,11 @@ function draw(data: Lowered, id: string, prefix = ""): Tex {
     if (data.shutter) options.shutter = data.shutter;
     if (data.fog) options.fog = data.fog;
   }
+  if (data.lens?.bloom) options.glow = { strength: data.lens.bloom * 1.5 };
   if (data.clay) options.lighting = "soft";
-  return stage(objectsOf(data), options);
+  const sheet = sheetOf(data, id);
+  if (sheet) options.images = sheet.atlas;
+  return stage(objectsOf(data, sheet), options);
 }
 
 /** A picture over a plain color. */
@@ -254,6 +328,26 @@ fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
     let s = sample(shot, uv);
     return vec4f(p.back * (1.0 - s.a) + s.rgb, 1.0);
 }`, { id, bind: { shot }, params: { back: rgb(color) } });
+}
+
+/** What a lens and sensor add to a finished picture: darker corners, grain. */
+function throughLens(picture: Tex, lens: Lowered["lens"]): Tex {
+  if (!lens || !(lens.vignette || lens.grain)) return picture;
+  return image(`struct Params { vignette: f32, grain: f32 }
+var picture: texture_2d<f32>;
+fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
+    let s = sample(picture, uv);
+    // Fall-off toward the corners, as the fourth power of the cosine of the angle off the axis.
+    let d = (uv - 0.5) * vec2f(sw.resolution.x / sw.resolution.y, 1.0);
+    let c = 1.0 / (1.0 + dot(d, d) * 1.6);
+    var rgb = s.rgb * mix(1.0, c * c, p.vignette);
+    // Grain: finer than a pixel is not seen, so it is per pixel; stronger in the mid-tones, different in each channel a little.
+    let px = floor(uv * sw.resolution);
+    let n = vec3f(hash21(px + 17.0 * floor(t * 24.0)), hash21(px + 31.7), hash21(px + 59.3)) - 0.5;
+    let mid = 4.0 * luma(rgb) * (1.0 - min(luma(rgb), 1.0));
+    rgb += (n.x * 0.75 + n * 0.25) * p.grain * 0.12 * (0.35 + 0.65 * mid);
+    return vec4f(max(rgb, vec3f(0.0)), s.a);
+}`, { id: "scene.lens", bind: { picture }, params: { vignette: lens.vignette ?? 0, grain: lens.grain ?? 0 } });
 }
 
 /**
@@ -274,7 +368,7 @@ export function sceneFilm(src: string, view: View & { size?: [number, number] } 
   const data = read(src, view);
   return video({ size: data.size, fps: data.fps, duration: data.duration }, () => {
     const shot = draw(data, "scene");
-    return data.transparent ? shot : onColor(shot, data.background, "scene.out");
+    return data.transparent ? shot : throughLens(onColor(shot, data.background, "scene.out"), data.lens);
   });
 }
 

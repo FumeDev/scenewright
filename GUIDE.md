@@ -85,6 +85,7 @@ Shapes (sizes in meters, origin at the center of the box around the shape):
 | `lathe` | `profile: [[radius, height], …]` bottom to top, turned about the vertical axis (64 steps round): vases, glasses, shades. Points are joined by straight lines: give a curve 8–12 points |
 | `solid` | `tree`: solids combined (see below), `cell`: the meshing grid in meters |
 | `sheet` | `outline: [[x, z], …]` — a thin surface cut to that outline and bent (see below); `fold`, `curl`, `twist` (degrees), `thickness` |
+| `tube` | `path: [[x, y, z], …]`, `radius` (one number, or one per point) — a round tube curving through the points: stems, cables, handles, wire. `straight: true` for straight runs |
 | `mesh` | `positions: [[x, y, z], …]`, `triangles: [[a, b, c], …]` (counter-clockwise from outside), `flat: true` for faceted faces, `uvs` — for shapes computed by a script |
 | `model` | `src: "chair.glb"` (beside the scene file), `height` — always give `height`, files come in any unit |
 
@@ -103,6 +104,11 @@ and paper and is what `translucency` needs; with a thickness it is a slab (a bla
 `fold` 0). Lying flat it faces up; its origin is the middle of its box like every shape, so to attach
 a leaf by its stem end put it in a group at the attachment point and offset it by half its length.
 Vary `fold`, `curl`, `scale` and `rotation` from copy to copy: identical leaves read as plastic.
+
+A `tube` or `mesh` given neither `position` nor `place` stands where its coordinates say, in its
+parent's space — so a stem's path can be written in the pot's coordinates and its leaves placed at
+points along the same path. (Give it a `position` and that is where the middle of its box goes, as
+for every shape.)
 
 **Solids.** Anything that should read as one molded piece: parts melted together, holes really cut.
 Each solid is `{"op": NAME, …}`, in the object's own coordinates:
@@ -146,6 +152,26 @@ table and the mug is still on it. Setting `position` drops `place`, and the othe
 Rows and rings: `{"op":"copy","path":"chair","to":"chair.#","count":5,"around":{"center":[0,0]}}`
 (five more, turned to face the same way round) or `"step": [0.5, 0, 0]`.
 
+### Letting things come to rest
+
+`place` puts boxes against boxes. For anything that should lie where shapes meet — fruit in a bowl, a
+knife across the edge of a board, one thing leaning on another — put each object roughly where it
+should end up, a little above, and let it fall:
+
+```json
+{ "op": "settle", "paths": ["orange.1", "orange.2", "orange.3", "orange.4"] }
+```
+
+Each drops under gravity onto the real shapes under it (not their boxes), slides and turns with
+friction, and stops; the next settles onto it. The answer says how far each fell, how much it turned
+and what it rests on, and the scene keeps the result as a plain `position` and `rotation`. It takes
+milliseconds. `"drop": 0.02` lifts each first. A thing reported as "still moving when time ran out"
+is rolling or balanced: look at it. Walls thinner than 2 mm can be fallen through.
+
+The liquid in a vessel is one operation too: `{"op":"fill","path":"glass/water","container":"glass/body","level":0.7}`
+makes it from the vessel's own inside (a `lathe`), a hair smaller, with the surface climbing the wall
+at the edge as water does. It is water unless you say otherwise (`"color"`, `"material"`).
+
 ### Materials, light, cameras
 
 - `"material"`: a preset (`plastic` `matte` `metal` `chrome` `rubber` `glossy` `glass`), a material of
@@ -160,13 +186,26 @@ Rows and rings: `{"op":"copy","path":"chair","to":"chair.#","count":5,"around":{
   shaded side is nearly black. It is for surfaces with no thickness; both renderers show it.
 - **Glass and water**: `"material":"glass","color":"#ffffff"`. The color tints light every time it crosses a
   surface, so anything but white goes grey-green through a tumbler's walls; tint only on purpose and
-  barely (`#f4fffb`). Water in a glass is a second object inside it with `ior: 1.33`: make it the
-  size of the inside or up to half a millimeter smaller, never larger — water that reaches into the
-  glass wall renders as broken patches. Glass shows what is behind and under it, bent: against a
+  barely (`#f4fffb`). Water in a glass: use the `fill` operation. (Made by hand it is a second object
+  inside the glass with `ior: 1.33`, the size of the inside or up to half a millimeter smaller, never
+  larger — water that reaches into the glass wall renders as broken patches.) Glass shows what is behind and under it, bent: against a
   plain pale wall it looks milky however well it is made, so give it something with edges to bend
   (a tile joint, the board, a shadow line), let the sun cross it, and keep it near the focus distance. A scene with
   glass is traced with 16 bounces instead of 6 by itself; a dark glass means more are needed
   (`{"op":"render","bounces":24}`).
+- **Pictures on surfaces**: `"image": "oak.jpg"` on a material lays a picture file (beside the scene)
+  over the surface: real wood, stone, fabric, paper, a label. `"imageSize"` is how many meters one
+  repeat covers (a number, or [across, up]); `"imageBump"` raises relief from its light and dark
+  (0.0005 for wood grain). By default it is laid on from all sides in meters, so it fits any shape
+  without stretching (`"imageMap": "box"`); `"uv"` wraps it by the shape's own coordinates, for a
+  label round a can or a page (`imageSize` is then the share of the surface one repeat covers).
+  The picture multiplies `color`; leave color out to show it as it is. Use pictures that repeat
+  without a visible edge. Up to 36 different pictures in a scene. In a `shader`, `material_image(pt)`
+  reads the picture and `material_surface(pt, base)` is the surface wearing it, to build on.
+- **Light inside things**: `"scatter": 0.01` lets light go into a closed body, wander and come out
+  elsewhere, as it does in wax, marble, fruit, milk and skin: the value is how far it travels inside
+  between changes of direction, in meters (0.002–0.005 fruit flesh and skin, 0.01 wax and marble,
+  0.03 cloudy glass). Thin parts and edges glow when lit from behind. Path tracer only.
 - **Patterns** — wood grain, speckle, glaze, peel: `"shader"` on a material is WGSL that changes the
   surface per point. Flat color is what makes a render look like a diagram; use this for every
   natural material.
@@ -247,18 +286,20 @@ scene is about a second at 960×540, a furnished one 15–100 s at 1920×1080. D
 a `shader` pattern on every natural material; one low, warm, soft `sun` with lowered `ambient`; a real
 surrounding (walls, a window frame casting shadow) instead of an empty ground; a long lens
 (`fov` 25–30) close to the subject with a little `blur`; rounded edges (`radius`) on every box.
-Path-traced pictures are denoised; grain that remains needs more `samples`. `background` is only the
+`{"op":"render","lens":{"vignette":0.3,"grain":0.1,"bloom":0.2}}` adds what a camera adds: darker
+corners, sensor grain, light bleeding round the brightest things. A little of each is the last
+step from render to photograph; it is left off diagnostic views (`--look`, `--clay`).
+`sw view` says how long a path-traced picture will take before it starts, when that is more than a
+few seconds. Path-traced pictures are denoised; grain that remains needs more `samples`. `background` is only the
 color behind the picture: it gives no light and is not what glass and metal reflect — that is the
 lighting preset's sky, colored by `ambient`. `sun.intensity` and `ambient.intensity` multiply the
-preset's own (1 leaves it as it is). What `place` cannot say yet: leaning one thing on another, or settling round things into a bowl —
-work those positions out in the script that writes the operations, and read `sw do`'s answer.
-Things nobody models and every photograph has: a few crumbs,
+preset's own (1 leaves it as it is). Things nobody models and every photograph has: a few crumbs,
 a mark on the wall, objects not quite parallel, a little wear on edges.
 Plants: leaves are `sheet` shapes with `fold`, `curl` and `translucency`, each a little different,
 and the sun placed so that some are seen against it.
-What scenes cannot do yet: image textures, light scattering inside thick things (skin, wax, marble),
-water drops and a meniscus, lens effects (vignette, bloom, grain), a sky or room photograph as the
-surroundings.
+Shadows of glass and of translucent leaves are tinted, not black. What scenes cannot do yet: the
+bright focused patterns glass throws on a table (caustics), water drops, a sky or room photograph
+as the surroundings.
 
 ### Motion
 
@@ -274,7 +315,7 @@ passing through each other). Relations (`place`) are solved at t = 0.
 | message | meaning | fix |
 |---|---|---|
 | floats N above X, touching nothing | its box touches no other object and not the ground | `place: {"on": …}`, or `check: false` for a hanging lamp |
-| passes N into X | their boxes, turned as they are, are into each other | move one; `check: false` for a part meant to sit inside another |
+| passes N into X | the surface of one is inside the other (measured on their real shapes) | move one, or `settle` it; `check: false` for a part meant to sit inside another |
 | reaches N below the ground | part of it is under y = 0 | raise it, or `{"op":"world","ground":false}` |
 | is N across. Sizes are meters | built in centimeters or millimeters | divide by 100 or 1000 |
 | camera C cannot see the middle of X: Y is in the way | a straight line from the camera to X hits Y | change `azimuth`/`elevation`, or move Y |
@@ -282,9 +323,9 @@ passing through each other). Relations (`place`) are solved at t = 0.
 | keyframed but render.duration is 0 | a still shows only t = 0 | `{"op":"render","duration":4}` |
 
 Balls, cylinders, cones, rings and lathed shapes are boxed as round things, and solids as they are
-meshed, so `on` rests them properly however they are turned. Boxes and models are boxed by their own
-box, and the pass-through check measures every shape by its box: a round thing near another's corner
-can be reported when it is clear. Trust the picture over the box.
+meshed, so `on` rests them properly however they are turned. The pass-through check measures real
+surfaces; the "floats" check still goes by boxes, so a ball resting deep in a bowl counts as
+touching it, and a thing beside a curved one may count as touching when there is a gap.
 
 Parts of one top-level object are never checked against each other (a blade in its handle, leaves on
 a stem, oranges under `bowl/`), so `check: false` is rarely needed: keep it for the few objects that

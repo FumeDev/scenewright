@@ -33,6 +33,8 @@ export interface TraceItem {
   transmission: Signal;
   /** 0 to 1: light passing through a thin surface to light its far side. */
   translucency?: Signal;
+  /** Meters light travels inside the body between changes of direction (0: it does not go in). */
+  scatter?: number;
   ior: number;
   visible: Signal;
   castShadow: boolean;
@@ -93,6 +95,8 @@ export interface TraceSetup {
    * or studio, and the same blurred to what a matte surface facing each direction receives.
    */
   environment?: { map: Tex; soft: Tex };
+  /** A sheet of pictures surface() hooks read with scene_image(rect, uv). */
+  images?: Tex;
   denoise: false | { strength: number };
   /**
    * Fast mode: take a fraction of `samples` each frame and reuse earlier frames' samples for the
@@ -164,6 +168,7 @@ struct TraceObject {
     metallic: f32, roughness: f32, transmission: f32, ior: f32,
     node: f32, tri: f32, hook: f32, shadow: f32,
     visible: f32, index: f32, light: f32, translucency: f32,
+    scatter: f32, pad2: f32, pad3: f32, pad4: f32,
 }
 struct BvhNode { lo: vec3f, a: u32, hi: vec3f, b: u32 }
 struct BvhTri { v0: vec4f, e1: vec4f, e2: vec4f, n0: vec4f, n1: vec4f, n2: vec4f }
@@ -173,9 +178,16 @@ var<storage, read> tr_tris: array<BvhTri>;
 
 /// The same types the real-time stage gives a surface() hook, so one hook serves both renderers.
 struct SurfacePoint { world: vec3f, local: vec3f, normal: vec3f, uv: vec2f, time: f32, view: vec3f }
-struct Surface { color: vec3f, metallic: f32, roughness: f32, emissive: vec3f, normal: vec3f, opacity: f32, transmission: f32, ior: f32, translucency: f32 }
+struct Surface { color: vec3f, metallic: f32, roughness: f32, emissive: vec3f, normal: vec3f, opacity: f32, transmission: f32, ior: f32, translucency: f32, scatter: f32 }
 var<private> object_origin: vec3f;
 var<private> object_turn: mat3x3f;
+//IMAGES var tr_images: texture_2d<f32>;
+fn scene_image(rect: vec4f, uv: vec2f) -> vec4f {
+//IMAGES    let size = vec2f(textureDimensions(tr_images)) * rect.zw;
+//IMAGES    let at = rect.xy + clamp(fract(uv), 0.5 / size, 1.0 - 0.5 / size) * rect.zw;
+//IMAGES    if (true) { return textureSampleLevel(tr_images, linear_sampler, at, 0.0); }
+    return vec4f(1.0);
+}
 var<private> camera_eye: vec3f;
 /// Set tr_have and tr_given when the camera ray's first surface is already known: tr_path()
 /// then starts from it instead of looking for it again.
@@ -326,7 +338,7 @@ fn tr_surface(hit: TrHit, o: vec3f, d: vec3f, time: f32, p: Params) -> TrSurf {
     let pos = o + d * hit.t;
     if (hit.obj == -2) {
         let up = vec3f(0.0, 1.0, 0.0);
-        return TrSurf(pos, up, Surface(p.floor_color, p.floor_metallic, p.floor_roughness, vec3f(0.0), up, 1.0, 0.0, 1.5, 0.0));
+        return TrSurf(pos, up, Surface(p.floor_color, p.floor_metallic, p.floor_roughness, vec3f(0.0), up, 1.0, 0.0, 1.5, 0.0, 0.0));
     }
     let i = hit.obj;
     let k = hit.tri;
@@ -345,7 +357,7 @@ fn tr_surface(hit: TrHit, o: vec3f, d: vec3f, time: f32, p: Params) -> TrSurf {
     if (dot(n, ng) < 0.0) { ng = -ng; }
     let local = (transpose(rot) * (pos - origin)) / s;
     let base = Surface(tr_objects[i].color.rgb, tr_objects[i].metallic, tr_objects[i].roughness, tr_objects[i].emissive.rgb, n, 1.0,
-                       tr_objects[i].transmission, tr_objects[i].ior, tr_objects[i].translucency);
+                       tr_objects[i].transmission, tr_objects[i].ior, tr_objects[i].translucency, tr_objects[i].scatter);
     object_origin = origin;
     object_turn = rot;
     var m = tr_hook(i32(tr_objects[i].hook), SurfacePoint(pos, local, n, uv, time, -d), base);
@@ -959,7 +971,7 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
 
         var s: TrSurf;
         if (placed) { s = tr_start_surf; } else { s = tr_surface(hit, o, d, time, p); }
-        let m = s.mat;
+        var m = s.mat;
         if (hit.obj == -2 && see_through) {
             if (p.floor_mode < 1.5 || p.floor_mode > 2.5) {
                 let shade = tr_catcher(s.pos, rng, p);
@@ -973,14 +985,58 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
                 if (cover <= 0.0) { return vec4f(0.0); }
             }
         }
-        let v = -d;
+        var v = -d;
         var ng = s.ng;
         let entering = dot(ng, v) > 0.0;
         if (!entering) { ng = -ng; }
         var n = m.normal;
         if (dot(n, ng) < 0.0) { n = -n; }
         if (dot(n, v) <= 1e-4) { n = ng; }
-        let eps = 2e-4 * (1.0 + hit.t);
+        var eps = 2e-4 * (1.0 + hit.t);
+
+        // A body light goes into: wax, fruit, marble, skin. What does not bounce off its skin
+        // enters, wanders inside — a step, a change of direction, a little color taken each time —
+        // and leaves somewhere else. From there on the path carries on as from a matte white
+        // surface at the place it came out; the color is what the wandering left of the light.
+        if (m.scatter > 0.0 && entering && hit.obj >= 0 && m.metallic < 0.5 && m.transmission < 0.5) {
+            let fin = tr_fres(tr_f0(m.ior), max(dot(n, v), 1e-4));
+            let skin = clamp(tr_coat_chance(fin, m.color), 0.02, 0.98);
+            if (tr_rand(rng) < skin) {
+                // This sample is the skin's own highlight: no base under it.
+                m.color = vec3f(0.0);
+                m.scatter = 0.0;
+                thr /= skin;
+            } else {
+                thr *= (1.0 - fin) / (1.0 - skin);
+                // The share of light each change of direction keeps, such that the body as a whole shows its color (van de Hulst).
+                let c = clamp(m.color, vec3f(0.0), vec3f(0.999));
+                let q = vec3f(4.09712) + 4.20863 * c - sqrt(vec3f(9.59217) + 41.6808 * c + 17.7126 * c * c);
+                let keep = vec3f(1.0) - q * q;
+                var at = s.pos - ng * eps;
+                var dir = tr_cosine(-n, vec2f(tr_rand(rng), tr_rand(rng)));
+                var out_hit = TrHit(0.0, -1, 0u, vec2f(0.0));
+                var found = false;
+                for (var k = 0; k < 64; k++) {
+                    let step_len = -log(max(1.0 - tr_rand(rng), 1e-6)) * m.scatter;
+                    let h = tr_scene(at, dir, step_len, p);
+                    if (h.obj != -1) { out_hit = h; found = true; break; }
+                    at += dir * step_len;
+                    thr *= keep;
+                    let z = 1.0 - 2.0 * tr_rand(rng);
+                    let rr = sqrt(max(1.0 - z * z, 0.0));
+                    let phi = 6.2831853 * tr_rand(rng);
+                    dir = vec3f(rr * cos(phi), z, rr * sin(phi));
+                }
+                if (!found) { break; }
+                s = tr_surface(out_hit, at, dir, time, p);
+                ng = s.ng;
+                if (dot(ng, dir) < 0.0) { ng = -ng; }
+                n = ng;
+                v = ng;
+                eps = 2e-4 * (1.0 + out_hit.t);
+                m = Surface(vec3f(1.0), 0.0, 1.0, vec3f(0.0), n, 1.0, 0.0, 1.0, 0.0, 0.0);
+            }
+        }
 
         if (tr_max3(m.emissive) > 0.0) {
             var w = 1.0;
@@ -1312,8 +1368,10 @@ fn tr_shadow(o: vec3f, d: vec3f, tmax: f32, p: Params) -> vec3f {
         let h = tr_mesh(u32(tr_objects[i].node), u32(tr_objects[i].tri), ro, rd, tmax, true);
         if (h.x > 0.0) {
             let glass = tr_objects[i].transmission * (1.0 - tr_objects[i].metallic);
-            if (glass < 0.5) { return vec3f(0.0); }
-            through *= tr_objects[i].color.rgb * glass;
+            // Glass tints; a thin translucent sheet lets its share through, colored; anything else blocks.
+            let thin = tr_objects[i].translucency * (1.0 - tr_objects[i].metallic);
+            if (glass < 0.5 && thin <= 0.0) { return vec3f(0.0); }
+            through *= tr_objects[i].color.rgb * select(thin, glass, glass >= 0.5);
         }
     }
     return through;
@@ -1377,8 +1435,10 @@ fn tr_shadow(o: vec3f, d: vec3f, tmax: f32, p: Params) -> vec3f {
         if (h.obj < 0) { break; }
         let i = h.obj;
         let glass = tr_objects[i].transmission * (1.0 - tr_objects[i].metallic);
-        if (glass < 0.5) { return vec3f(0.0); }
-        if (i != last) { through *= tr_objects[i].color.rgb * glass; }
+        let thin = tr_objects[i].translucency * (1.0 - tr_objects[i].metallic);
+        if (glass < 0.5 && thin <= 0.0) { return vec3f(0.0); }
+        // A sheet tints at every crossing (each leaf is its own surface); a glass object once.
+        if (glass < 0.5) { through *= tr_objects[i].color.rgb * thin; } else if (i != last) { through *= tr_objects[i].color.rgb * glass; }
         last = i;
         gone += h.t + 1e-4 * (1.0 + gone + h.t);
         if (gone >= tmax) { break; }
@@ -1462,7 +1522,7 @@ fn tr_fill(i: u32, t: f32, p: Params) {
                 tr_start = true;
                 tr_indirect = true;
                 tr_start_t = hit.t;
-                tr_start_surf = TrSurf(s.pos, ng, Surface(vec3f(1.0), 0.0, 1.0, vec3f(0.0), n, 1.0, 0.0, 1.5, 0.0));
+                tr_start_surf = TrSurf(s.pos, ng, Surface(vec3f(1.0), 0.0, 1.0, vec3f(0.0), n, 1.0, 0.0, 1.5, 0.0, 0.0));
                 let arriving = tr_path(s.pos + n, -n, &rng, t, p);
                 tr_start = false;
                 tr_indirect = false;
@@ -2222,11 +2282,12 @@ export function pathtrace(setup: TraceSetup): TraceResult {
   const fogCode = setup.fog?.shader?.code;
   // Glass (anything that may let light through) makes shadow rays walk every surface in order.
   const hard = hardwareRays();
-  const glass = items.some((it) => typeof it.transmission !== "number" || it.transmission > 0);
+  const glass = items.some((it) => typeof it.transmission !== "number" || it.transmission > 0 || (it.translucency !== undefined && (typeof it.translucency !== "number" || it.translucency > 0)));
   let lib = (hard ? "enable wgpu_ray_query;\n" : "") + TRACE_WGSL
     .replace("//GEOMETRY", hard ? `const TR_GLASS = ${glass};\n${GEOMETRY_HARD}` : GEOMETRY_SOFT)
     .replace("//HOOKS", hooks).replace("//FOGHOOK", fogCode && /\bfn\s+fog_density\s*\(/.test(fogCode) ? fogCode : DEFAULT_FOG);
   if (setup.environment) lib = lib.replace(/\/\/ENVMAP/g, "");
+  if (setup.images) lib = lib.replace(/\/\/IMAGES/g, "");
   // Three versions of the library: without a light cache, reading it, and (the kernel that
   // fills it) reading and writing it, which WGSL only allows through atomic numbers.
   // (Without ray-tracing hardware a walk costs far more: the first frame's extra walks are fewer,
@@ -2303,7 +2364,7 @@ export function pathtrace(setup: TraceSetup): TraceResult {
       position: it.position, offset: d(it.offset), rotate: d(it.rotate), scale: d(it.scale),
       color: it.color, emissive: it.emissive,
       lo: it.mesh.bounds[0].map((v) => v - (it.pad ?? 0)) as V3, hi: it.mesh.bounds[1].map((v) => v + (it.pad ?? 0)) as V3,
-      metallic: it.metallic, roughness: it.roughness, transmission: it.transmission, ior: it.ior, translucency: it.translucency ?? 0,
+      metallic: it.metallic, roughness: it.roughness, transmission: it.transmission, ior: it.ior, translucency: it.translucency ?? 0, scatter: it.scatter ?? 0,
       node: m.node, tri: m.tri, hook: hookOf[n], shadow: it.castShadow ? 1 : 0,
       visible: d(it.visible), index: it.index, light: it.light ? 1 : 0,
     };
@@ -2345,7 +2406,7 @@ export function pathtrace(setup: TraceSetup): TraceResult {
     cache: 0, cache_cell: Math.max(setup.sceneRadius / 50, 1e-3), cache_keep: 0,
     fresh: freshAt(setup.cuts ?? [], setup.fps),
   };
-  const bind = { tr_objects: objects, tr_tris: traced.tris, ...(hard ? { tr_world: objects } : { tr_nodes: traced.nodes }), ...(setup.environment ? { tr_envmap: setup.environment.map, tr_envsoft: setup.environment.soft } : {}) };
+  const bind = { tr_objects: objects, tr_tris: traced.tris, ...(hard ? { tr_world: objects } : { tr_nodes: traced.nodes }), ...(setup.environment ? { tr_envmap: setup.environment.map, tr_envsoft: setup.environment.soft } : {}), ...(setup.images ? { tr_images: setup.images } : {}) };
 
   const scale = setup.resolution;
   const guide = image(kernel("guide"), { id: `${id}.guide`, params, bind, scale });

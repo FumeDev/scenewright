@@ -157,6 +157,7 @@ pub fn issues(scene: &Scene, resolved: &Resolved) -> Vec<Issue> {
     // objects are — are into each other by more than a touch.
     if boxes.len() <= 2500 {
         let solid = |path: &str| (&resolved.nodes[path].world, resolved.nodes[path].shape_size.expect("checked objects have shapes"));
+        let mut shapes = super::settle::Shapes::new(scene, resolved);
         for (i, (pa, a)) in boxes.iter().enumerate() {
             for (pb, b) in boxes.iter().skip(i + 1) {
                 if top_level(pa) == top_level(pb) || a.gaps(b).iter().any(|g| *g >= 0.0) {
@@ -174,11 +175,15 @@ pub fn issues(scene: &Scene, resolved: &Resolved) -> Vec<Issue> {
                 if inside(pa, pb) || inside(pb, pa) {
                     continue;
                 }
-                let depth = penetration(solid(pa), solid(pb));
+                // Their boxes are into each other: now by their real surfaces (a ball in a bowl is in its box, not in the bowl).
+                if penetration(solid(pa), solid(pb)) <= 0.0 {
+                    continue;
+                }
+                let depth = shapes.depth(pa, pb).unwrap_or_else(|| penetration(solid(pa), solid(pb)));
                 let thin = |x: &Aabb| x.size().iter().cloned().filter(|s| *s > 0.0).fold(f64::INFINITY, f64::min);
                 let least = thin(a).min(thin(b));
                 if depth > 0.01_f64.max(if least.is_finite() { least * 0.15 } else { 0.0 }) {
-                    out.push(Issue { level: "warning", about: pa.to_string(), message: format!("passes {} into \"{pb}\" (measured on their boxes, turned as they are). Move one, or set `check: false` on a part meant to sit inside another", length(depth)) });
+                    out.push(Issue { level: "warning", about: pa.to_string(), message: format!("passes {} into \"{pb}\". Move one, settle it ({{\"op\":\"settle\",\"path\":\"{pa}\"}}), or set `check: false` on a part meant to sit inside another", length(depth)) });
                 }
             }
         }

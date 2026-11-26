@@ -19,6 +19,7 @@ pub mod lower;
 pub mod mesh;
 pub mod ops;
 pub mod report;
+pub mod settle;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -205,6 +206,18 @@ pub enum Shape {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<u32>,
     },
+    /// A round tube along a path: stems, stalks, cables, handles, wire. `path` is [x, y, z]
+    /// points it passes through, curving between them (`straight: true` joins them with straight
+    /// runs). `radius` is one number or one per point (tapering; 0 at an end makes a point).
+    Tube {
+        path: Vec<V3>,
+        radius: Radius,
+        #[serde(default, skip_serializing_if = "is_false")]
+        straight: bool,
+        /// Vertices round the tube. Default 12.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sides: Option<u32>,
+    },
     /// Your own triangles: `positions` [[x, y, z], …] and `triangles` [[a, b, c], …] (indices,
     /// counter-clockwise seen from outside). `flat: true` gives every triangle a flat face.
     Mesh {
@@ -223,6 +236,14 @@ pub enum Shape {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cell: Option<f64>,
     },
+}
+
+/// A tube's radius: the same all along, or one per point of its path.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Radius {
+    One(f64),
+    Each(Vec<f64>),
 }
 
 fn is_false(v: &bool) -> bool {
@@ -247,6 +268,7 @@ impl Shape {
             Shape::Solid { .. } => "solid",
             Shape::Sheet { .. } => "sheet",
             Shape::Mesh { .. } => "mesh",
+            Shape::Tube { .. } => "tube",
         }
     }
 }
@@ -301,11 +323,30 @@ pub struct Material {
     /// it — a leaf or petal against the sun, paper, a lampshade, thin cloth. For `sheet` shapes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translucency: Option<Signal>,
+    /// Light going into the body and out somewhere else — fruit flesh, wax, marble, skin, milk:
+    /// meters it travels inside between changes of direction (0.002 dense, 0.01 waxy, 0.03 cloudy).
+    /// Path tracer only; for closed shapes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scatter: Option<f64>,
     /// 0 solid … 1 clear (path tracer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transmission: Option<Signal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ior: Option<f64>,
+    /// A picture laid over the surface: a .png, .jpg or .webp beside the scene file — wood, stone,
+    /// fabric, a label. It multiplies `color` (leave color out for the picture as it is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// How large one repeat of the picture is on the surface, meters: a number or [across, up]. Default 1.
+    /// (With `imageMap: "uv"`: the share of the surface one repeat covers.)
+    #[serde(default, rename = "imageSize", skip_serializing_if = "Option::is_none")]
+    pub image_size: Option<crate::graph::Value>,
+    /// "box" (default): laid on from the six sides, in meters, seamless on any shape. "uv": wrapped by the shape's own coordinates (a label round a bottle, a page).
+    #[serde(default, rename = "imageMap", skip_serializing_if = "Option::is_none")]
+    pub image_map: Option<String>,
+    /// Relief from the picture's light and dark, meters between black and white: 0.0005 for wood grain, 0.002 for rough stone.
+    #[serde(default, rename = "imageBump", skip_serializing_if = "Option::is_none")]
+    pub image_bump: Option<f64>,
     /// Your own pattern, as WGSL: `fn surface(pt: SurfacePoint, base: Surface) -> Surface` — change
     /// `base.color`, `.roughness`, `.metallic`, `.emissive`, `.normal` from `pt.local` (meters, in the
     /// object's own space, so the pattern turns and moves with it), `pt.uv`, `pt.world`, `pt.normal`.
@@ -456,6 +497,24 @@ pub struct Render {
     pub shutter: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure: Option<f64>,
+    /// What a real lens and sensor add: `{ vignette, grain, bloom }`, each 0–1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens: Option<Lens>,
+}
+
+/// The marks of a camera on a picture. All 0 to 1; leave one out for none of it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lens {
+    /// Corners darker than the middle. 0.2 is a good lens, 0.5 a cheap one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vignette: Option<f64>,
+    /// Sensor noise. 0.1 is fine grain, 0.3 a high-ISO look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grain: Option<f64>,
+    /// Light bleeding around the brightest things. 0.3 is gentle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bloom: Option<f64>,
 }
 
 impl Render {
@@ -600,6 +659,18 @@ impl Scene {
         for (name, cam) in &self.cameras {
             self.validate_camera(name, cam)?;
         }
+        // Pictures that materials wear must be there: said when the scene is changed, not when it is drawn.
+        let inline = self.objects.iter().filter_map(|(p, o)| match &o.material {
+            Some(MaterialRef::Inline(m)) => Some((format!("\"{p}\".material"), m)),
+            _ => None,
+        });
+        for (what, m) in self.materials.iter().map(|(n, m)| (format!("material \"{n}\""), m)).chain(inline) {
+            if let Some(img) = &m.image {
+                if !self.dir.join(img).is_file() {
+                    return err(format!("{what}.image: file not found: {} (image files are relative to the scene file)", self.dir.join(img).display()));
+                }
+            }
+        }
         if let Some(l) = &self.world.lighting {
             if !LIGHTING_PRESETS.contains(&l.as_str()) {
                 return err(format!("world.lighting: unknown preset \"{l}\"{}", hint(l, LIGHTING_PRESETS.iter().copied())));
@@ -648,6 +719,13 @@ impl Scene {
         }
         if !(r.duration() >= 0.0 && r.duration() <= 3600.0) {
             return err(format!("render.duration is seconds, 0 (a still) to 3600, got {}", r.duration()));
+        }
+        if let Some(l) = &r.lens {
+            for (name, v) in [("vignette", l.vignette), ("grain", l.grain), ("bloom", l.bloom)] {
+                if v.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
+                    return err(format!("render.lens.{name} is 0 to 1, got {}", v.unwrap_or(0.0)));
+                }
+            }
         }
         if let Some(c) = &r.camera {
             if !self.cameras.contains_key(c) {
@@ -859,7 +937,7 @@ fn validate_shape(path: &str, shape: &Shape) -> Result<()> {
                 positive("height", *h)?;
             }
         }
-        Shape::Sheet { .. } | Shape::Mesh { .. } => {
+        Shape::Sheet { .. } | Shape::Mesh { .. } | Shape::Tube { .. } => {
             mesh::build(shape).map_err(|e| SceneError(format!("\"{path}\".shape ({}): {e}", shape.kind())))?;
         }
         Shape::Solid { tree, cell } => {
@@ -892,6 +970,28 @@ fn validate_material(what: &str, m: &Material) -> Result<()> {
             }
         }
     }
+    if let Some(img) = &m.image {
+        let lower = img.to_lowercase();
+        if ![".png", ".jpg", ".jpeg", ".webp"].iter().any(|e| lower.ends_with(e)) {
+            return err(format!("{what}.image must be a .png, .jpg or .webp file, got \"{img}\""));
+        }
+    }
+    if let Some(v) = &m.image_size {
+        if !(1..=2).contains(&v.len()) || v.to_vec().iter().any(|x| !(*x > 0.0)) {
+            return err(format!("{what}.imageSize is meters per repeat, above 0: a number or [across, up]"));
+        }
+    }
+    if let Some(map) = &m.image_map {
+        if !["box", "uv"].contains(&map.as_str()) {
+            return err(format!("{what}.imageMap is \"box\" or \"uv\", got \"{map}\""));
+        }
+    }
+    if m.image_bump.is_some_and(|b| !(0.0..=0.05).contains(&b)) {
+        return err(format!("{what}.imageBump is meters of relief, 0 to 0.05"));
+    }
+    if m.image.is_none() && (m.image_size.is_some() || m.image_map.is_some() || m.image_bump.is_some()) {
+        return err(format!("{what}: imageSize, imageMap and imageBump go with `image`"));
+    }
     if let Some(code) = &m.shader {
         if !code.contains("fn surface") {
             return err(format!("{what}.shader must define `fn surface(pt: SurfacePoint, base: Surface) -> Surface {{ var s = base; …; return s; }}`"));
@@ -899,6 +999,9 @@ fn validate_material(what: &str, m: &Material) -> Result<()> {
         if code.contains("fn displace") || code.contains("fn scatter") {
             return err(format!("{what}.shader: only `surface` can be given to a scene object; `displace` and `scatter` need a film script"));
         }
+    }
+    if m.scatter.is_some_and(|d| !(0.0..=1.0).contains(&d)) {
+        return err(format!("{what}.scatter is meters light travels inside the body, 0 to 1 (0.002 fruit, 0.01 wax)"));
     }
     if let Some(i) = m.ior {
         if !(1.0..=4.0).contains(&i) {
@@ -993,6 +1096,7 @@ pub fn explain_serde(msg: &str) -> String {
     }
     msg.replace("data did not match any variant of untagged enum Signal", "expected a number, [x, y, z], or keyframes { \"keys\": [[time, value, \"ease\"], …] }")
         .replace("data did not match any variant of untagged enum MaterialRef", "a material is a name (\"oak\", \"chrome\") or { base, color, roughness, metallic, emissive, transmission, ior }")
+        .replace("data did not match any variant of untagged enum Radius", "radius is one number (meters), or a list with one per point of the path")
         .replace("data did not match any variant of untagged enum Focus", "focus is an object's path (\"mug\") or meters from the camera")
         .replace("data did not match any variant of untagged enum Target", "expected an object path (\"table\"), a list of paths, or a point [x, y, z]")
 }
