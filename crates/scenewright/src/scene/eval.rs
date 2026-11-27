@@ -249,6 +249,8 @@ pub struct Resolved {
     pub nodes: BTreeMap<String, Placed>,
     /// The box around every shape.
     pub extent: Option<Aabb>,
+    /// The scene's physics, once it has been worked out.
+    pub physics: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<super::physics::Baked>>>>,
 }
 
 fn rest(obj: &Object) -> (V3, V3) {
@@ -258,7 +260,7 @@ fn rest(obj: &Object) -> (V3, V3) {
 }
 
 fn animated(obj: &Object) -> bool {
-    [&obj.position, &obj.rotation, &obj.scale].iter().any(|s| s.as_ref().is_some_and(|s| s.is_animated()))
+    obj.physics.as_ref().is_some_and(|p| p.is_body()) || [&obj.position, &obj.rotation, &obj.scale].iter().any(|s| s.as_ref().is_some_and(|s| s.is_animated()))
 }
 
 struct Solver<'a> {
@@ -448,6 +450,12 @@ pub fn resolve(scene: &Scene) -> Result<Resolved> {
 
 /// An object's space in the world at time `t` (placement by relation stays where it was solved).
 pub fn world_at(scene: &Scene, resolved: &Resolved, path: &str, t: f64) -> Affine {
+    // A body, and what is below it, is where the physics has carried it from its place at rest.
+    if let Some(body) = super::physics::body_of(scene, path) {
+        if let Some(about) = super::physics::baked(scene, resolved, t).and_then(|b| b.about(body, t)) {
+            return about.then(&resolved.nodes[path].world);
+        }
+    }
     let obj = &scene.objects[path];
     let parent = parent_of(path).map(|p| world_at(scene, resolved, p, t)).unwrap_or(Affine::IDENTITY);
     let position = match (&obj.position, &obj.place) {

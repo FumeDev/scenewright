@@ -75,6 +75,21 @@ settle    {"op":"settle", "paths":["orange.1","orange.2","orange.3"]}        ("p
           across a board, one thing leaning on another. Put each roughly where it should end up, just above; they
           settle in the order given, each onto the ones before. The result is a plain position and rotation.
 
+physics   A field of an object, set with "add" or "set" — not an op of its own:
+          {"op":"set", "path":"ball", "physics":{}}                              a rigid body: falls, collides, slides, comes to rest
+          {"op":"set", "path":"ball", "physics":{"mass":0.4, "bounce":0.6, "friction":0.3, "velocity":[2,0,0], "spin":[0,0,-360], "start":0.5}}
+          A body is the object with everything below it, moving as one piece from where the scene puts it at t = 0.
+          Everything else with a shape is collided with as it stands; a keyframed object pushes bodies out of its way.
+          mass kg (default: its box at half the density of water) · bounce 0–1 (0.2) · friction 0–1 (0.5)
+          velocity m/s and spin degrees/s at the start · start: seconds it is held before it is let go
+          "body":"fixed" gives a still thing its own friction and bounce · "body":"none": nothing collides with it
+          {"op":"world", "physics":{"gravity":[0,-9.81,0], "friction":0.5, "bounce":0.2}}      gravity; the ground's friction and bounce
+          It runs over render.duration and is the same every time. `sw describe` says what each body does (what it hits,
+          when and where it comes to rest); `sw sheet FILE` shows it. Walls thinner than 4 mm can be passed through.
+bake      {"op":"bake", "at":3}        ("path"/"paths" for some bodies only)
+          Keep the bodies where the physics has them at that moment, as plain positions and rotations, and remove their
+          `physics`: for a still of things that fell where they fell (a spilled box, a pile), or to carry on by hand.
+
 material  {"op":"material", "name":"oak", "base":"matte", "color":"#8a5a2b", "roughness":0.6}      make or change
 camera    {"op":"camera", "name":"main", "target":"table", "azimuth":30, "elevation":20, "fill":0.7}
           or {"op":"camera","name":"door","position":[2,1.6,3],"lookAt":"table"}
@@ -90,7 +105,7 @@ render    {"op":"render", "size":[1920,1080], "engine":"pathtrace", "samples":64
           lens: {"vignette":0.3,"grain":0.1,"bloom":0.2} — darker corners, sensor grain, light bleeding round bright things (each 0–1)
 "##;
 
-const OP_NAMES: &[&str] = &["add", "set", "remove", "move", "copy", "fill", "settle", "material", "camera", "world", "render"];
+const OP_NAMES: &[&str] = &["add", "set", "remove", "move", "copy", "fill", "settle", "bake", "material", "camera", "world", "render"];
 
 /// The liquid that fills a vessel made by turning a profile, up to `level` (0–1 of its inside
 /// height): the vessel's own inner wall, a hair smaller, with the surface climbing the glass at
@@ -537,6 +552,59 @@ impl Batch {
                     ));
                     self.touch(&path);
                 }
+            }
+            "bake" => {
+                let at = match map.remove("at") {
+                    None if self.scene.render.duration() > 0.0 => self.scene.render.duration(),
+                    None => return err("bake: give `at`, the moment (seconds) at which the bodies are kept as they stand"),
+                    Some(v) => v.as_f64().filter(|t| (0.0..=600.0).contains(t)).ok_or_else(|| SceneError(format!("bake: `at` is seconds, 0 to 600, got {v}")))?,
+                };
+                let only: Option<Vec<String>> = match (map.remove("path"), map.remove("paths")) {
+                    (None, None) => None,
+                    (Some(Value::String(p)), None) => Some(vec![clean_path(&p)?]),
+                    (None, Some(Value::Array(a))) if !a.is_empty() && a.iter().all(|v| v.is_string()) => Some(a.iter().map(|v| clean_path(v.as_str().unwrap_or_default())).collect::<Result<_>>()?),
+                    _ => return err("bake: `path` is one body, `paths` several; leave both out for every body"),
+                };
+                if let Some(k) = map.keys().next() {
+                    return err(format!("bake: unknown field \"{k}\"{}", hint(k, ["at", "path", "paths"])));
+                }
+                let resolved = resolve(&self.scene)?;
+                let bodies: Vec<String> = self.scene.objects.iter().filter(|(_, o)| o.physics.as_ref().is_some_and(|p| p.is_body())).map(|(p, _)| p.clone()).collect();
+                if let Some(missing) = only.iter().flatten().find(|p| !bodies.contains(p)) {
+                    self.scene.object(missing).map_err(|e| SceneError(format!("bake: {}", e.0)))?;
+                    return err(format!("bake: \"{missing}\" is not a physics body (it has no `physics`, or is fixed)"));
+                }
+                if bodies.is_empty() {
+                    return err("bake: the scene has no physics bodies. Give an object `\"physics\":{}` first");
+                }
+                let done = super::physics::baked(&self.scene, &resolved, at).ok_or_else(|| SceneError("bake: the physics could not be run".into()))?;
+                let mut kept = 0;
+                for path in bodies.iter().filter(|p| only.as_ref().map(|o| o.contains(p)).unwrap_or(true)) {
+                    let Some(about) = done.about(path, at) else { continue };
+                    let parent = match parent_of(path) {
+                        Some(p) => resolved.nodes[p].world,
+                        None => Affine::IDENTITY,
+                    };
+                    let local = parent.inverse().ok_or_else(|| SceneError(format!("bake: the parent of \"{path}\" has a scale of 0")))?.then(&about.then(&resolved.nodes[path].world));
+                    let (rot, _, _) = local.decompose();
+                    let v = |a: [f64; 3]| Some(Signal::Const(crate::graph::Value::Vec(a.iter().map(|x| (x * 1e5).round() / 1e5 + 0.0).collect())));
+                    let obj = self.scene.objects.get_mut(path).expect("listed");
+                    obj.place = None;
+                    obj.position = v(local.t);
+                    obj.rotation = if rot.iter().all(|a| a.abs() < 1e-6) { None } else { v(rot) };
+                    obj.physics = None;
+                    kept += 1;
+                    self.touch(path);
+                }
+                let moving: Vec<&str> = done.facts.iter().filter(|f| f.rest_at.is_none_or(|t| t > at) && only.as_ref().map(|o| o.contains(&f.path)).unwrap_or(true)).map(|f| f.path.as_str()).collect();
+                self.notes.push(format!(
+                    "{kept} bod{} kept as {} at {at} s; {} `physics` is removed, so {} still now{}",
+                    if kept == 1 { "y" } else { "ies" },
+                    if kept == 1 { "it stands" } else { "they stand" },
+                    if kept == 1 { "its" } else { "their" },
+                    if kept == 1 { "it is" } else { "they are" },
+                    if moving.is_empty() { String::new() } else { format!(" — {} had not come to rest by then: a later `at` may look more settled", moving.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", ")) }
+                ));
             }
             "fill" => {
                 let path = clean_path(&take_str(&mut map, "path", "fill")?)?;

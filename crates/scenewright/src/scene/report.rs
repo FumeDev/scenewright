@@ -122,6 +122,10 @@ pub fn issues(scene: &Scene, resolved: &Resolved) -> Vec<Issue> {
                 by_root.entry(r).or_default().push(i);
             }
             for members in by_root.values() {
+                // A body in mid-air is about to fall: that is what it is for.
+                if members.iter().any(|i| super::physics::body_of(scene, boxes[*i].0).is_some()) {
+                    continue;
+                }
                 let lowest = members.iter().map(|i| boxes[*i].1.min[1]).fold(f64::INFINITY, f64::min);
                 let all = members.iter().map(|i| boxes[*i].1).reduce(|a, b| a.join(&b)).expect("not empty");
                 let eps = slack(&all, None);
@@ -235,7 +239,25 @@ pub fn issues(scene: &Scene, resolved: &Resolved) -> Vec<Issue> {
     let moving: Vec<&str> = scene.objects.keys().map(String::as_str).filter(|p| resolved.nodes[*p].moves).collect();
     if !moving.is_empty() && scene.render.duration() == 0.0 {
         let roots: Vec<&str> = moving.iter().copied().filter(|p| !moving.iter().any(|q| q != p && within(p, q))).collect();
-        out.push(Issue { level: "warning", about: "render".into(), message: format!("{} keyframed but render.duration is 0 (a still): set {{\"op\":\"render\",\"duration\":4}} to see it move", if roots.len() == 1 { format!("\"{}\" is", roots[0]) } else { format!("{} objects are", roots.len()) }) });
+        let bodies = roots.iter().filter(|p| super::physics::body_of(scene, p).is_some()).count();
+        let what = if bodies == roots.len() { "moved by physics" } else if bodies == 0 { "keyframed" } else { "keyframed or moved by physics" };
+        out.push(Issue { level: "warning", about: "render".into(), message: format!("{} {what} but render.duration is 0 (a still), so nothing moves: set {{\"op\":\"render\",\"duration\":4}}{}", if roots.len() == 1 { format!("\"{}\" is", roots[0]) } else { format!("{} objects are", roots.len()) }, if bodies > 0 { ", or keep the bodies where they come to rest with {\"op\":\"bake\",\"at\":3}" } else { "" }) });
+    }
+    if let Some(done) = physics_of(scene, resolved) {
+        for f in &done.facts {
+            if let Some(t) = f.lost {
+                out.push(Issue { level: "warning", about: f.path.clone(), message: format!("falls out of the world (gone by {} s): nothing is under it{}", trim(t, 2), if has_ground { "" } else { " and the world has no ground" }) });
+            } else if f.rest_at.is_none() && f.end_speed > 0.05 {
+                out.push(Issue { level: "note", about: f.path.clone(), message: format!("is still moving when the scene ends ({} m/s at {} s)", trim(f.end_speed, 2), trim(scene.render.duration(), 2)) });
+            }
+        }
+        // Flicker: a thing that stays in place and goes back and forth for a second or more.
+        for f in done.facts.iter().filter(|f| f.shake >= 0.001 && f.shake_for >= 1.0) {
+            out.push(Issue { level: "warning", about: f.path.clone(), message: format!("shakes in place for {} s (up to {} back and forth in half a second, from {} s): it will flicker in the film. Things wedged against each other or balanced on an edge do this; move it a little, change what it rests on, or end the scene before then", trim(f.shake_for, 1), length(f.shake), trim(f.shake_at, 2)) });
+        }
+        for n in &done.notes {
+            out.push(Issue { level: "warning", about: "physics".into(), message: n.clone() });
+        }
     }
     for path in &moving {
         if scene.objects[*path].shape.is_some() && !resolved.nodes[*path].world.decompose().2 {
@@ -325,6 +347,11 @@ fn facts(scene: &Scene, resolved: &Resolved, path: &str) -> (String, String, Str
     }
     if [&obj.position, &obj.rotation, &obj.scale].iter().any(|s| s.as_ref().is_some_and(|s| s.is_animated())) {
         notes.push("keyframed".into());
+    }
+    match obj.physics.as_ref().map(|p| p.body.as_deref().unwrap_or("dynamic")) {
+        Some("dynamic") => notes.push("physics body".into()),
+        Some(other) => notes.push(format!("physics {other}")),
+        None => {}
     }
     if obj.visible.as_ref().is_some_and(|v| !v.is_animated() && v.scalar(0.0) <= 0.0) {
         notes.push("hidden".into());
@@ -462,6 +489,11 @@ pub fn describe(scene: &Scene, resolved: &Resolved, name: &str, options: &Descri
         scene.active_camera().unwrap_or("default (three-quarter view of everything)")
     ));
 
+    let ph = physics_lines(scene, resolved);
+    if !ph.is_empty() {
+        out.push_str(&format!("\n{ph}"));
+    }
+
     let found = issues(scene, resolved);
     let real = found.iter().filter(|i| i.level != "note").count();
     if found.is_empty() {
@@ -476,7 +508,7 @@ pub fn describe(scene: &Scene, resolved: &Resolved, name: &str, options: &Descri
 pub fn issue_lines(found: &[Issue]) -> String {
     let mut out = String::new();
     for i in found {
-        out.push_str(&format!("  {:<7}  {} {}\n", i.level, if i.about.contains(' ') || i.about == "render" || i.about == "cameras" { i.about.clone() } else { format!("\"{}\"", i.about) }, i.message));
+        out.push_str(&format!("  {:<7}  {} {}\n", i.level, if i.about.contains(' ') || i.about == "render" || i.about == "physics" || i.about == "cameras" { i.about.clone() } else { format!("\"{}\"", i.about) }, i.message));
     }
     out
 }
@@ -551,6 +583,7 @@ pub fn changes(scene: &Scene, resolved: &Resolved, touched: &[String], removed: 
     for n in notes.iter().filter(|n| made.len() <= 3 || !n.starts_with("made group \"")) {
         out.push_str(&format!("note: {n}\n"));
     }
+    out.push_str(&physics_lines(scene, resolved));
     let now = issues(scene, resolved);
     let new: Vec<Issue> = now.iter().filter(|i| i.level != "note" && !before.contains(i)).cloned().collect();
     let fixed = before.iter().filter(|i| i.level != "note" && !now.contains(i)).count();
@@ -607,4 +640,44 @@ fn direction(d: V3) -> String {
         }
     }
     if parts.is_empty() { "at the same place".into() } else { parts.join(", ") }
+}
+
+/// The scene's physics over its own duration, if it has bodies and time to move in.
+fn physics_of(scene: &Scene, resolved: &Resolved) -> Option<std::sync::Arc<super::physics::Baked>> {
+    (scene.render.duration() > 0.0).then(|| super::physics::baked(scene, resolved, scene.render.duration())).flatten()
+}
+
+/// What the physics does, a line a body: read instead of watching the film.
+pub fn physics_lines(scene: &Scene, resolved: &Resolved) -> String {
+    let Some(done) = physics_of(scene, resolved) else { return String::new() };
+    let g = scene.world.physics.as_ref().and_then(|p| p.gravity).unwrap_or([0.0, -9.81, 0.0]);
+    let mut out = format!("physics over {} s · {} bod{} · gravity ({})\n", trim(scene.render.duration(), 2), done.facts.len(), if done.facts.len() == 1 { "y" } else { "ies" }, triple(g));
+    for f in done.facts.iter().take(24) {
+        let mut parts = vec![format!("{} kg", trim(f.mass, 3))];
+        match &f.first_hit {
+            Some((t, who)) if *t > 1.0 / 60.0 => parts.push(format!("first touches {who} at {} s", trim(*t, 2))),
+            Some(_) => {}
+            None => parts.push("touches nothing".into()),
+        }
+        parts.push(format!("top speed {} m/s", trim(f.top_speed, 2)));
+        let moved = [f.to[0] - f.from[0], f.to[1] - f.from[1], f.to[2] - f.from[2]];
+        let far = (moved[0] * moved[0] + moved[1] * moved[1] + moved[2] * moved[2]).sqrt();
+        let on = if f.rests_on.is_empty() { String::new() } else { format!(" on {}", f.rests_on.join(", ")) };
+        let ends = match (f.lost, f.rest_at) {
+            (Some(t), _) => format!("falls out of the world by {} s", trim(t, 2)),
+            (None, Some(t)) if far < 0.002 && f.turned < 0.5 => format!("stays where it is{on}{}", if t > 0.5 { String::new() } else { String::new() }),
+            (None, Some(t)) => format!("at rest from {} s{on}, center ({}), {} from its start, turned {}°", trim(t, 2), triple(f.to), length(far), trim(f.turned, 0)),
+            (None, None) if f.end_speed < 0.03 => format!("just coming to rest at the end{on}, center ({}), {} from its start, turned {}°", triple(f.to), length(far), trim(f.turned, 0)),
+            (None, None) => format!("still moving at the end: {} m/s, center ({})", trim(f.end_speed, 2), triple(f.to)),
+        };
+        parts.push(ends);
+        if f.shake >= 0.001 {
+            parts.push(format!("SHAKES in place for {} s: up to {} back and forth in half a second (from {} s)", trim(f.shake_for, 1), length(f.shake), trim(f.shake_at, 2)));
+        }
+        out.push_str(&format!("  {}  {}\n", f.path, parts.join(" · ")));
+    }
+    if done.facts.len() > 24 {
+        out.push_str(&format!("  … and {} more bodies\n", done.facts.len() - 24));
+    }
+    out
 }

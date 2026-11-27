@@ -14,30 +14,30 @@ use super::eval::{Aabb, Affine, Resolved};
 use super::{err, within, Result, Scene, SceneError, Shape, V3};
 use crate::solid::Surface;
 
-fn add(a: V3, b: V3) -> V3 {
+pub(super) fn add(a: V3, b: V3) -> V3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
-fn sub(a: V3, b: V3) -> V3 {
+pub(super) fn sub(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
-fn mul(a: V3, k: f64) -> V3 {
+pub(super) fn mul(a: V3, k: f64) -> V3 {
     [a[0] * k, a[1] * k, a[2] * k]
 }
-fn dot(a: V3, b: V3) -> f64 {
+pub(super) fn dot(a: V3, b: V3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-fn cross(a: V3, b: V3) -> V3 {
+pub(super) fn cross(a: V3, b: V3) -> V3 {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
-fn len(a: V3) -> f64 {
+pub(super) fn len(a: V3) -> f64 {
     dot(a, a).sqrt()
 }
-type M3 = [[f64; 3]; 3];
-const ID: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-fn mv(m: &M3, v: V3) -> V3 {
+pub(super) type M3 = [[f64; 3]; 3];
+pub(super) const ID: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+pub(super) fn mv(m: &M3, v: V3) -> V3 {
     [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
 }
-fn mm(a: &M3, b: &M3) -> M3 {
+pub(super) fn mm(a: &M3, b: &M3) -> M3 {
     let mut out = [[0.0; 3]; 3];
     for i in 0..3 {
         for j in 0..3 {
@@ -46,11 +46,11 @@ fn mm(a: &M3, b: &M3) -> M3 {
     }
     out
 }
-fn transpose(m: &M3) -> M3 {
+pub(super) fn transpose(m: &M3) -> M3 {
     [[m[0][0], m[1][0], m[2][0]], [m[0][1], m[1][1], m[2][1]], [m[0][2], m[1][2], m[2][2]]]
 }
 /// The rotation by |w| radians about w.
-fn turn(w: V3) -> M3 {
+pub(super) fn turn(w: V3) -> M3 {
     let a = len(w);
     if a < 1e-12 {
         return ID;
@@ -65,7 +65,7 @@ fn turn(w: V3) -> M3 {
     ]
 }
 /// The axis-times-angle of a rotation.
-fn spin(m: &M3) -> V3 {
+pub(super) fn spin(m: &M3) -> V3 {
     let c = ((m[0][0] + m[1][1] + m[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0);
     let a = c.acos();
     let axis = [m[2][1] - m[1][2], m[0][2] - m[2][0], m[1][0] - m[0][1]];
@@ -87,7 +87,7 @@ pub enum Field {
 }
 
 impl Field {
-    fn at(&self, p: V3) -> f64 {
+    pub(super) fn at(&self, p: V3) -> f64 {
         match self {
             Field::Box(half, r) => {
                 let q = [p[0].abs() - (half[0] - r), p[1].abs() - (half[1] - r), p[2].abs() - (half[2] - r)];
@@ -138,7 +138,7 @@ impl Field {
 }
 
 /// A shape as a field and as points on its surface, both in its own space.
-fn describe(scene: &Scene, path: &str, shape: &Shape, size: V3, cache: &mut HashMap<String, (Arc<Surface>, bool, Vec<V3>)>) -> Result<(Field, Vec<V3>)> {
+pub(super) fn describe(scene: &Scene, path: &str, shape: &Shape, size: V3, cache: &mut HashMap<String, (Arc<Surface>, bool, Vec<V3>)>) -> Result<(Field, Vec<V3>)> {
     let ring = |r: f64, y: f64, n: usize, out: &mut Vec<V3>| {
         for i in 0..n {
             let a = i as f64 / n as f64 * std::f64::consts::TAU;
@@ -164,7 +164,24 @@ fn describe(scene: &Scene, path: &str, shape: &Shape, size: V3, cache: &mut Hash
                     }
                 }
             }
-            Field::Box(h, radius.min(h[0]).min(h[1]).min(h[2]))
+            let field = Field::Box(h, radius.min(h[0]).min(h[1]).min(h[2]));
+            // Rounded edges: the points are brought onto the rounded surface, so that where the
+            // points say the box ends and where the field says it ends are the same place.
+            if *radius > 0.0 {
+                let e = 1e-6_f64.max(radius * 1e-3);
+                for p in points.iter_mut() {
+                    for _ in 0..3 {
+                        let d = field.at(*p);
+                        let g = [field.at(add(*p, [e, 0.0, 0.0])) - d, field.at(add(*p, [0.0, e, 0.0])) - d, field.at(add(*p, [0.0, 0.0, e])) - d];
+                        let l = len(g);
+                        if l < 1e-15 || d.abs() < 1e-9 {
+                            break;
+                        }
+                        *p = sub(*p, mul(g, d / l));
+                    }
+                }
+            }
+            field
         }
         Shape::Sphere { radius } => {
             for k in 0..120 {

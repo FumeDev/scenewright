@@ -160,7 +160,8 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
             out["castShadow"] = json!(c);
         }
         // Exempt if it, or anything above it, is.
-        if scene.objects.iter().any(|(p, o)| super::within(path, p) && o.check == Some(false)) {
+        // …or if the physics moves it: that keeps real surfaces apart, which the film's check, working on boxes, cannot see.
+        if scene.objects.iter().any(|(p, o)| super::within(path, p) && o.check == Some(false)) || (!still && super::physics::body_of(scene, path).is_some()) {
             out["lint"] = json!(false);
         }
         if node.moves && !still {

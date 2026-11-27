@@ -38,9 +38,15 @@ sw view room.scene.json --looks front,right,top,persp -o out/room.png
 sw export room.scene.json -o out/room.glb
 ```
 
-`sw ops` lists the nine operations with an example of each. `sw measure`, `sw undo`, `sw log`,
+`sw ops` lists the operations with an example of each. `sw measure`, `sw undo`, `sw log`,
 `--dry-run` and `--json` are there for the rest. `examples/scenes/desk.ops.json` builds a furnished
 desk in one batch.
+
+**Physics** is part of the document: give an object `"physics": {}` and it is a rigid body that falls,
+collides, slides and comes to rest over the scene's duration, against everything else in the scene.
+Nothing is recorded; the same scene gives the same motion every time, and `sw describe` says what each
+body does (what it hits, when and where it stops) without rendering a frame.
+`examples/scenes/dominoes.ops.json` is a ball down a ramp into a row of dominoes.
 
 ## Status
 

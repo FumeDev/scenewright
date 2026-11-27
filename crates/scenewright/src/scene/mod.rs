@@ -18,6 +18,7 @@ pub mod export;
 pub mod lower;
 pub mod mesh;
 pub mod ops;
+pub mod physics;
 pub mod report;
 pub mod settle;
 
@@ -151,6 +152,57 @@ pub struct Object {
     /// `false` exempts it from the placement checks (a hanging lamp, a thing in mid-air on purpose).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<bool>,
+    /// Makes it (with everything below it) a rigid body that falls, collides and comes to rest over the scene's time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics: Option<Physics>,
+}
+
+/// How an object takes part in the scene's physics. Objects without it stand still and are collided with.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Physics {
+    /// "dynamic" (default): moved by gravity and collisions. "fixed": stays put (for giving a still thing its own
+    /// friction and bounce). "none": nothing collides with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Kilograms. Default: its box's volume at half the density of water.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass: Option<f64>,
+    /// 0 ice … 1 rubber. Default 0.5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friction: Option<f64>,
+    /// 0 lands dead … 1 loses nothing. Default 0.2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounce: Option<f64>,
+    /// Meters a second at the start, in the world.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub velocity: Option<V3>,
+    /// Degrees a second about the world's X, Y and Z at the start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spin: Option<V3>,
+    /// Seconds it is held where it is before it is let go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<f64>,
+}
+
+impl Physics {
+    pub fn is_body(&self) -> bool {
+        matches!(self.body.as_deref(), None | Some("dynamic"))
+    }
+}
+
+/// The scene's physics as a whole.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorldPhysics {
+    /// Meters a second squared. Default [0, -9.81, 0].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gravity: Option<V3>,
+    /// The ground's friction and bounce.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounce: Option<f64>,
 }
 
 /// What an object looks like before any transform. Sizes in meters; the origin is the center of its box.
@@ -433,6 +485,9 @@ pub struct World {
     /// Air you can see (path tracer): `{ density, color, … }`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fog: Option<serde_json::Value>,
+    /// Gravity, and how the ground takes a hit: `{ gravity, friction, bounce }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics: Option<WorldPhysics>,
 }
 
 impl World {
@@ -681,6 +736,16 @@ impl Scene {
                 check_hex(what, c)?;
             }
         }
+        if let Some(ph) = &self.world.physics {
+            if let Some(g) = ph.gravity.filter(|g| g.iter().any(|x| !x.is_finite() || x.abs() > 1000.0)) {
+                return err(format!("world.physics.gravity is [x, y, z] meters a second squared ([0, -9.81, 0] on Earth), each within ±1000, got {g:?}"));
+            }
+            for (field, v, hi) in [("friction", ph.friction, 2.0), ("bounce", ph.bounce, 1.0)] {
+                if let Some(v) = v.filter(|v| !(0.0..=hi).contains(v)) {
+                    return err(format!("world.physics.{field} (the ground's) is 0 to {hi}, got {v}"));
+                }
+            }
+        }
         if let Some(g) = &self.world.ground {
             if !(g.is_boolean() || g.is_object()) {
                 return err("world.ground is true (catches shadows), false (none) or { color, roughness, material } (a visible floor)");
@@ -756,6 +821,35 @@ impl Scene {
         }
         if let Some(s) = &obj.visible {
             check_signal(&what("visible"), s, &[1])?;
+        }
+        if let Some(ph) = &obj.physics {
+            if !matches!(ph.body.as_deref(), None | Some("dynamic" | "fixed" | "none")) {
+                return err(format!("{}: body is \"dynamic\" (falls and collides), \"fixed\" (stays put) or \"none\" (nothing collides with it), got \"{}\"", what("physics"), ph.body.as_deref().unwrap_or("")));
+            }
+            for (field, v, lo, hi, unit) in [("mass", ph.mass, 1e-6, 1e9, "kilograms"), ("friction", ph.friction, 0.0, 2.0, "0 (ice) to 1 (rubber)"), ("bounce", ph.bounce, 0.0, 1.0, "0 (lands dead) to 1 (loses nothing)"), ("start", ph.start, 0.0, 3600.0, "seconds")] {
+                if let Some(v) = v.filter(|v| !(lo..=hi).contains(v)) {
+                    return err(format!("{}.{field} is {unit}, {lo} to {hi}, got {v}", what("physics")));
+                }
+            }
+            for (field, v, most, unit) in [("velocity", ph.velocity, 100.0, "meters a second"), ("spin", ph.spin, 36000.0, "degrees a second")] {
+                if let Some(v) = v.filter(|v| v.iter().any(|x| !x.is_finite() || x.abs() > most)) {
+                    return err(format!("{}.{field} is [x, y, z] {unit}, each within ±{most}, got {v:?}", what("physics")));
+                }
+            }
+            if ph.is_body() {
+                // One rigid thing cannot also follow keyframes, or be inside another.
+                for (p, o) in self.objects.iter().filter(|(p, _)| within(p, path) || within(path, p)) {
+                    let keyed = [&o.position, &o.rotation, &o.scale].iter().any(|s| s.as_ref().is_some_and(|s| s.is_animated()));
+                    if keyed {
+                        return err(format!("\"{path}\" is a physics body, but {} is keyframed: a body is moved by the physics alone. Remove the keyframes, or the body's `physics` (a keyframed object without physics pushes bodies out of its way)", if p == path { "it".to_string() } else { format!("\"{p}\"") }));
+                    }
+                    if p != path && within(path, p) && o.physics.as_ref().is_some_and(|q| q.is_body()) {
+                        return err(format!("\"{path}\" is a physics body inside another, \"{p}\": a body moves as one piece with everything below it. Give `physics` to one of the two, or move \"{path}\" out"));
+                    }
+                }
+            } else if ph.mass.is_some() || ph.velocity.is_some() || ph.spin.is_some() || ph.start.is_some() {
+                return err(format!("{}: mass, velocity, spin and start belong to a body that moves (body \"dynamic\"); a \"{}\" one takes only friction and bounce", what("physics"), ph.body.as_deref().unwrap_or("")));
+            }
         }
         if let Some(c) = &obj.color {
             check_color(&what("color"), c)?;

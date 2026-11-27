@@ -573,6 +573,154 @@ fn red_png(file: &std::path::Path) {
 
 // ---------------------------------------------------------------- on the GPU
 
+fn physics_of(s: &Scene, seconds: f64) -> scenewright::scene::physics::Baked {
+    scenewright::scene::physics::run(s, &resolve(s).unwrap(), seconds)
+}
+
+#[test]
+fn bodies_fall_bounce_and_slide_as_the_textbook_says() {
+    // Dropped one meter: lands after √(2h/g) = 0.452 s, and with bounce 0.5 ends at rest where it fell.
+    let s = scene(json!([{ "op": "add", "path": "ball", "shape": { "kind": "sphere", "radius": 0.1 }, "position": [0, 1.1, 0], "physics": { "bounce": 0.5 } }]));
+    let f = &physics_of(&s, 4.0).facts[0];
+    let (t, on) = f.first_hit.clone().unwrap();
+    assert!((t - 0.4515).abs() < 0.01 && on == "ground", "{f:?}");
+    assert!(f.rest_at.is_some() && close(f.to, [0.0, 0.1, 0.0]) || (f.to[1] - 0.1).abs() < 0.002 && f.to[0].abs() < 1e-6, "{f:?}");
+    assert!((f.top_speed - (2.0 * 9.81_f64).sqrt()).abs() < 0.05, "{f:?}");
+    // Sliding at 2 m/s with friction 0.5 on 0.5: stops after v²/(2μg) = 0.408 m, without turning.
+    let s = scene(json!([{ "op": "add", "path": "box", "shape": { "kind": "box", "size": [0.3, 0.1, 0.3] }, "physics": { "velocity": [2, 0, 0] } }]));
+    let f = &physics_of(&s, 3.0).facts[0];
+    assert!((f.to[0] - 0.408).abs() < 0.02 && f.turned < 1.0 && f.rest_at.is_some(), "{f:?}");
+    // Ice goes four times as far on a quarter of the friction... and further still on none.
+    let s = scene(json!([{ "op": "add", "path": "box", "shape": { "kind": "box", "size": [0.3, 0.1, 0.3] }, "physics": { "velocity": [2, 0, 0], "friction": 0.125 } }, { "op": "world", "physics": { "friction": 0.125 } }]));
+    let f = &physics_of(&s, 6.0).facts[0];
+    assert!((f.to[0] - 1.631).abs() < 0.08, "{f:?}");
+    // On a slope friction holds below atan(0.5) = 26.6° and not above.
+    let slope = |deg: f64| {
+        let (sn, cs) = deg.to_radians().sin_cos();
+        // The box sits on the ramp's upper face, 0.5 m up-slope of the ramp's middle.
+        let at = [-0.5 * cs + 0.1 * sn, 1.0 + 0.5 * sn + 0.1 * cs, 0.0];
+        let s = scene(json!([
+            { "op": "add", "path": "ramp", "shape": { "kind": "box", "size": [3, 0.1, 1] }, "position": [0, 1, 0], "rotation": [0, 0, -deg], "check": false },
+            { "op": "add", "path": "box", "shape": { "kind": "box", "size": [0.2, 0.1, 0.2] }, "position": at, "rotation": [0, 0, -deg], "physics": {} },
+        ]));
+        let f = physics_of(&s, 2.0).facts[0].clone();
+        ((f.to[0] - f.from[0]).powi(2) + (f.to[1] - f.from[1]).powi(2)).sqrt()
+    };
+    assert!(slope(20.0) < 0.01, "slid {} on 20°", slope(20.0));
+    assert!(slope(35.0) > 0.5, "slid {} on 35°", slope(35.0));
+    // Gravity is the world's to change: on the moon the same drop takes √(2h/1.62) = 1.11 s.
+    let s = scene(json!([{ "op": "add", "path": "ball", "shape": { "kind": "sphere", "radius": 0.1 }, "position": [0, 1.1, 0], "physics": {} }, { "op": "world", "physics": { "gravity": [0, -1.62, 0] } }]));
+    assert!((physics_of(&s, 3.0).facts[0].first_hit.clone().unwrap().0 - 1.111).abs() < 0.02);
+}
+
+#[test]
+fn a_tower_stands_until_something_hits_it() {
+    let tower = json!([
+        { "op": "add", "path": "crate", "shape": { "kind": "box", "size": [0.2, 0.2, 0.2] }, "physics": {} },
+        { "op": "copy", "path": "crate", "to": "crate.#", "count": 5, "step": [0, 0.2, 0] },
+    ]);
+    let s = scene(tower.clone());
+    let done = physics_of(&s, 4.0);
+    for f in &done.facts {
+        let moved = (0..3).map(|k| (f.to[k] - f.from[k]).powi(2)).sum::<f64>().sqrt();
+        assert!(moved < 0.003 && f.turned < 1.0 && f.rest_at.is_some(), "{f:?}");
+    }
+    assert_eq!(done.facts[5].rests_on, vec!["crate.5".to_string()]);
+    // A ball thrown at it: crates leave the tower, and all of it comes to rest on something.
+    let mut ops = tower.as_array().unwrap().clone();
+    ops.push(json!({ "op": "add", "path": "ball", "shape": { "kind": "sphere", "radius": 0.1 }, "position": [-1.5, 0.7, 0], "physics": { "velocity": [5, 1, 0], "mass": 3 } }));
+    let s = scene(Value::Array(ops));
+    let done = physics_of(&s, 6.0);
+    let crates: Vec<_> = done.facts.iter().filter(|f| f.path.starts_with("crate")).collect();
+    assert!(crates.iter().filter(|f| (f.to[0] - f.from[0]).abs() > 0.3).count() >= 2, "{crates:?}");
+    assert!(crates.iter().all(|f| f.rest_at.is_some() && !f.rests_on.is_empty() && f.to[1] > 0.09), "{crates:?}");
+    // The same every time, to the last digit.
+    assert_eq!(serde_json::to_string(&done.facts).unwrap(), serde_json::to_string(&physics_of(&s, 6.0).facts).unwrap());
+}
+
+#[test]
+fn what_has_fallen_lies_still() {
+    // Flicker is measured, not looked for: `shake` is how far a body goes back and forth in half
+    // a second while staying in place. Dominoes with rounded edges, toppled into a leaning row —
+    // the scene in which they once shook for seconds after falling.
+    for (spacing, radius) in [(0.045, 0.002), (0.055, 0.002), (0.055, 0.0), (0.065, 0.002)] {
+        let domino = json!({ "kind": "box", "size": [0.012, 0.1, 0.05], "radius": radius });
+        let s = scene(json!([
+            { "op": "add", "path": "d", "shape": domino, "physics": { "mass": 0.03, "friction": 0.6, "bounce": 0.1 } },
+            { "op": "copy", "path": "d", "to": "d.#", "count": 11, "step": [spacing, 0, 0] },
+            { "op": "set", "path": "d", "physics": { "mass": 0.03, "friction": 0.6, "bounce": 0.1, "velocity": [0.6, 0, 0] } },
+        ]));
+        let done = physics_of(&s, 5.0);
+        let fallen = done.facts.iter().filter(|f| f.turned > 30.0).count();
+        assert!(fallen >= 10, "spacing {spacing}: only {fallen} of 12 fell");
+        for f in &done.facts {
+            assert!(f.rest_at.is_some(), "spacing {spacing} radius {radius}: {} never came to rest: {f:?}", f.path);
+            assert!(f.shake < 0.004 && f.shake_for <= 0.5, "spacing {spacing} radius {radius}: {} shakes {:.1} mm for {} s from {} s", f.path, f.shake * 1000.0, f.shake_for, f.shake_at);
+        }
+    }
+    // A tall tower with its edges exactly in line: nothing moves, nothing shakes, for five seconds.
+    let s = scene(json!([
+        { "op": "add", "path": "crate", "shape": { "kind": "box", "size": [0.2, 0.2, 0.2] }, "physics": {} },
+        { "op": "copy", "path": "crate", "to": "crate.#", "count": 7, "step": [0, 0.2, 0] },
+    ]));
+    for f in &physics_of(&s, 5.0).facts {
+        let moved = (0..3).map(|k| (f.to[k] - f.from[k]).powi(2)).sum::<f64>().sqrt();
+        assert!(moved < 0.003 && f.shake < 0.001 && f.rest_at.is_some(), "{f:?}");
+    }
+    // Round things too: cans standing on cans, balls in a bowl.
+    let s = scene(json!([
+        { "op": "add", "path": "can", "shape": { "kind": "cylinder", "radius": 0.03, "height": 0.1 }, "physics": {} },
+        { "op": "copy", "path": "can", "to": "can.#", "count": 3, "step": [0, 0.1, 0] },
+        { "op": "add", "path": "bowl", "shape": { "kind": "lathe", "profile": [[0, 0], [0.1, 0], [0.2, 0.1], [0.21, 0.1], [0.11, -0.01], [0, -0.01]] }, "position": [1, 0.055, 0] },
+        { "op": "add", "path": "ball", "shape": { "kind": "sphere", "radius": 0.03 }, "position": [1.03, 0.3, 0], "physics": {} },
+        { "op": "copy", "path": "ball", "to": "ball.#", "count": 5, "step": [-0.008, 0.08, 0.005] },
+    ]));
+    for f in &physics_of(&s, 5.0).facts {
+        assert!(f.shake < 0.001, "{} shakes {:.1} mm for {} s", f.path, f.shake * 1000.0, f.shake_for);
+    }
+}
+
+#[test]
+fn physics_is_part_of_the_document() {
+    let mut s = Scene::default();
+    // (Its own folder, so what is kept on disk between runs is this run's.)
+    s.dir = std::env::temp_dir().join(format!("sw-physics-{}", std::process::id()));
+    let ops = json!([
+        { "op": "add", "path": "cart/bed", "shape": { "kind": "box", "size": [0.4, 0.1, 0.2] }, "position": [0, 0.05, 0] },
+        { "op": "add", "path": "cart/flag", "shape": { "kind": "box", "size": [0.02, 0.3, 0.02] }, "position": [0.15, 0.25, 0] },
+        { "op": "set", "path": "cart", "position": [0, 1, 0], "physics": {} },
+        { "op": "add", "path": "pusher", "shape": { "kind": "box", "size": [0.1, 0.3, 0.6] }, "position": { "keys": [[0, [-1.5, 0.15, 0]], [1, [-1.5, 0.15, 0]], [3, [1, 0.15, 0]]] } },
+        { "op": "render", "duration": 4 },
+    ]);
+    let done = apply(&s, ops.as_array().unwrap()).unwrap();
+    let (s, r) = (done.scene, done.resolved);
+    // A body in mid-air is not a mistake; the report says what it will do.
+    assert!(issues(&s, &r).iter().all(|i| i.level == "note"), "{:?}", issues(&s, &r));
+    let text = describe(&s, &r, "t", &DescribeOptions { under: None, tag: None, depth: None });
+    assert!(text.contains("physics over 4 s · 1 body") && text.contains("first touches ground at 0.4"), "{text}");
+    // It falls as one piece: the flag keeps its place on the bed.
+    assert!(close(world_at(&s, &r, "cart", 0.0).t, [0.0, 1.0, 0.0]));
+    let (bed, flag) = (world_at(&s, &r, "cart/bed", 0.9).t, world_at(&s, &r, "cart/flag", 0.9).t);
+    assert!((bed[1] - 0.05).abs() < 0.005 && (flag[1] - bed[1] - 0.2).abs() < 0.005 && (flag[0] - bed[0] - 0.15).abs() < 0.005, "{bed:?} {flag:?}");
+    // The keyframed pusher has no physics of its own, and shoves the cart ahead of it.
+    let end = world_at(&s, &r, "cart", 4.0).t;
+    assert!(end[0] > 1.0 && end[0] < 1.8, "{end:?}");
+    // The renderers are handed the motion, frame by frame.
+    let low = lower(&s, &View::default()).unwrap();
+    let bed = low["objects"].as_array().unwrap().iter().find(|o| o["id"] == "/cart/bed").unwrap();
+    assert!(bed["motion"]["offset"]["sampled"].as_str().is_some_and(|a| a.len() == 121 * 3 * 4 * 4 / 3) && bed["motion"]["offset"]["rate"] == 30.0, "the cart's bed is not handed over as sampled motion");
+    // Baked, the bodies are plain objects where the physics left them.
+    let baked = apply(&s, &[json!({ "op": "bake", "at": 4 })]).unwrap();
+    let cart = &baked.scene.objects["cart"];
+    assert!(cart.physics.is_none() && close(resolve(&baked.scene).unwrap().nodes["cart"].world.t, [(end[0] * 1e5).round() / 1e5, (end[1] * 1e5).round() / 1e5, (end[2] * 1e5).round() / 1e5]), "{cart:?}");
+    // What cannot be: a body that also follows keyframes, a body inside a body, a still with bodies in it.
+    assert!(fails(&s, json!({ "op": "set", "path": "pusher", "physics": {} })).contains("keyframed"));
+    assert!(fails(&s, json!({ "op": "set", "path": "cart/flag", "physics": {} })).contains("inside another"));
+    assert!(fails(&s, json!({ "op": "set", "path": "cart", "physics": { "bouncy": 1 } })).contains("bounce"));
+    let still = apply(&s, &[json!({ "op": "render", "duration": 0 })]).unwrap();
+    assert!(issues(&still.scene, &still.resolved).iter().any(|i| i.message.contains("moved by physics") && i.message.contains("bake")), "{:?}", issues(&still.scene, &still.resolved));
+}
+
 fn film_of(scene_file: &std::path::Path, view: &str) -> PathBuf {
     let film = scene_file.with_extension("film.ts");
     std::fs::write(&film, format!("import {{ sceneFilm }} from \"scenewright/world\";\nexport default sceneFilm({}, {view});\n", serde_json::to_string(&scene_file.to_string_lossy()).unwrap())).unwrap();

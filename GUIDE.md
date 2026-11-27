@@ -172,6 +172,62 @@ The liquid in a vessel is one operation too: `{"op":"fill","path":"glass/water",
 makes it from the vessel's own inside (a `lathe`), a hair smaller, with the surface climbing the wall
 at the edge as water does. It is water unless you say otherwise (`"color"`, `"material"`).
 
+### Physics: things that fall, collide and come to rest over time
+
+`settle` is for a still. For motion, give an object `physics` and the scene a duration:
+
+```json
+[
+  { "op": "add", "path": "ball", "shape": { "kind": "sphere", "radius": 0.03 }, "position": [-0.86, 0.26, 0],
+    "physics": { "mass": 0.25, "bounce": 0.3 } },
+  { "op": "add", "path": "domino", "shape": { "kind": "box", "size": [0.012, 0.1, 0.05] }, "position": [-0.2, 0.05, 0],
+    "physics": {} },
+  { "op": "copy", "path": "domino", "to": "domino.#", "count": 11, "step": [0.055, 0, 0] },
+  { "op": "render", "duration": 4 }
+]
+```
+
+- An object with `physics` is a **rigid body**: it and everything below it move as one piece, from
+  where the scene puts it at t = 0, under gravity. `{}` is enough.
+- **Everything else with a shape is collided with** as it stands: floors, ramps, bowls, walls need
+  nothing. A keyframed object without physics is a pusher: bodies get out of its way.
+- Fields, all optional: `mass` kg (default: its box at half the density of water) · `bounce` 0–1
+  (0.2) · `friction` 0–1 (0.5) · `velocity` [x, y, z] m/s and `spin` [x, y, z] degrees/s at the start ·
+  `start` seconds it is held before being let go. `"body": "fixed"` gives a still thing its own
+  friction and bounce (ice, a trampoline); `"body": "none"` takes it out of the way of everything.
+- `{"op":"world","physics":{"gravity":[0,-9.81,0],"friction":0.5,"bounce":0.2}}` sets gravity and how
+  the ground takes a hit.
+
+It is not a recording: the document holds only what the bodies are and how they start, and the same
+arithmetic gives the same motion every time, on every command. **Read what happens instead of
+rendering it** — every `sw do` and `sw describe` ends with a line a body:
+
+```
+physics over 4 s · 14 bodies · gravity (0, -9.81, 0)
+  ball      0.25 kg · first touches ramp at 0.05 s · top speed 1.64 m/s · still moving at the end: 0.05 m/s, center (-0.172, 0.03, 0.045)
+  domino.12 0.03 kg · top speed 1.06 m/s · at rest from 2.31 s on domino.11, ground, center (0.464, 0.006, 0), 7.4 cm from its start, turned 90°
+```
+
+A body that will flicker says so: `SHAKES in place for 2 s: up to 1.5 cm back and forth in half a
+second (from 2 s)`, and it is a warning under issues when it lasts a second or more. That is measured
+from the motion itself (steps that undo the step before, while the thing stays where it is), because
+a tremble of a millimeter cannot be seen in a contact sheet and is obvious in the film. No line, no
+flicker.
+
+So "did the last domino fall?", "does the ball reach the cup?", "is four seconds enough?" are answered
+by the text; change a mass, a position or the duration and read again. Then `sw sheet FILE` to see
+it and `sw render FILE -o out.mp4` to keep it. A camera whose target is a body follows it.
+
+For a **still of things where they fell** (a spilled box, a heap of coins, toppled blocks), run the
+physics and keep the result: `{"op":"bake","at":3}` writes every body's position and rotation at
+that moment into the document and removes their `physics` (`"paths"` for some of them only).
+
+For collisions a box is a plain box: rounded edges (`radius`) and cushioned faces are drawn but not
+felt. Limits: bodies are rigid (no cloth, rope, liquid, breaking, hinges or motors); a wall thinner than
+4 mm can be passed through by something fast; a ball is exact, other round things are many-sided
+underneath, so a cylinder rolls a little less far than it should; a tower stands, but very tall
+stacks of thin things are not to be trusted. A body cannot be keyframed or sit inside another body.
+
 ### Materials, light, cameras
 
 - `"material"`: a preset (`plastic` `matte` `metal` `chrome` `rubber` `glossy` `glass`), a material of
@@ -309,6 +365,8 @@ moving parents to any depth (a blade on a hub on a post). Set a length with
 `{"op":"render","duration":4}`; then `sw render room.scene.json -o room.mp4`,
 `sw sheet room.scene.json` and `sw check room.scene.json` (which watches every frame for objects
 passing through each other). Relations (`place`) are solved at t = 0.
+For motion that follows from gravity and collisions rather than from keyframes, see Physics above:
+the two mix (a keyframed paddle hits a ball that has `physics`).
 
 ### What the checks say, and what to do
 

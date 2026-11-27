@@ -1512,3 +1512,91 @@ through the glass into a store that camera paths read; that is a new pass in the
 its own kernels and a spatial table, and I did not want to bolt it on at the end of a long session
 without the time to validate it against Mitsuba as the rest of the tracer was. Light does reach the
 table under a glass (shadow rays pass through, tinted); it is not focused.
+
+### Physics in the scene document (2026-11-26)
+
+Asked for: "a physics engine where the model can embed physics into scene if it wants to".
+
+`settle` drops one thing at a time and keeps where it lands. Physics is the same idea over time and
+for many things at once, and it is declared, not run: an object with a `physics` field is a rigid
+body (with everything below it), every other shape is collided with as it stands, a keyframed
+object pushes, and `world.physics` holds gravity and the ground's friction and bounce. The document
+stores no motion. `world_at(path, t)` asks the simulation, which is worked out once per process,
+kept on disk under a hash of the objects and the world, and extended when a later moment is asked
+for. So every reader of the scene — the renderers through `lower`, `describe`, the camera that
+follows an object — sees the same motion without knowing physics exists.
+
+- **The solver** (`scene/physics.rs`). Bodies are points on their surfaces and distance fields at
+  once (the fields `settle` already had); a point of one inside the field of another is a contact,
+  with the field's slope as its direction. A pair keeps at most four contacts (the deepest and the
+  ones furthest from it). Speeds are solved by sequential impulses — no closing along the normal,
+  Coulomb friction along two tangents, bounce above a threshold speed — sixteen passes from the
+  lowest contact up, starting from the last step's impulses; overlap is undone by a separate
+  motion that is thrown away, so pushing things apart adds no energy. Steps are 1/480 s or shorter
+  (nothing moves more than 4 mm between looks). Things at rest sleep and are woken by what hits
+  them or by what they rest on moving.
+- **What it took to get there.** The first version resolved overlap by position alone, point by
+  point (as `settle` does): single bodies were fine, a body on a body rocked for ever. One averaged
+  contact per pair was no better. A ball as sampled points rolled like a polyhedron and wandered
+  half a meter sideways from a straight drop: a ball is now a center and a radius. An aligned tower
+  sank into itself because the points on a crate's bottom edge lie exactly on the edge of the crate
+  below, where "which way is out" is a coin toss, and those were the points the four-contact rule
+  picked: points far shallower than the pair's deepest are now left out.
+- **Checked against arithmetic** (tests): a one-meter drop lands at 0.452 s; a box sliding at 2 m/s
+  on friction 0.5 stops after 0.404 m (0.408); on a quarter of the friction after four times that;
+  a box holds on a 20° slope and slides on 35° (the limit is 26.6°); the moon's gravity gives the
+  moon's fall time; a tower of six stands for four seconds without moving 3 mm, and comes apart
+  when a ball is thrown at it; two runs agree to the last digit.
+- **Read, not watched.** `sw do` and `sw describe` print a line a body: what it first touches and
+  when, its top speed, when and where it comes to rest and on what, or that it is still moving, or
+  that it fell out of the world. A body in mid-air is no longer reported as floating.
+- **`bake`** keeps the bodies where they are at a moment and removes their physics: a still of
+  things where they fell.
+- Cost: the dominoes example (14 bodies, 4 s) takes 0.2 s; a ball into a tower of six, 0.08 s.
+
+Not done: joints, hinges, motors and springs; soft things (cloth, rope), liquids, breaking; forces
+other than gravity (wind, magnets, a push at a moment other than the start); continuous collision
+(walls under 4 mm); exact cylinders and capsules (they are sampled, so they roll with a little
+resistance); mass from the real volume (it is the box's); physics in the .glb export (t = 0 only).
+The film check's pass-through test works on boxes and is switched off for bodies. No fresh agent
+has used any of this yet.
+
+### Flicker after falling (2026-11-27)
+
+Reported: the dominoes flicker after they have fallen. Not visible in a contact sheet (the motion
+is a millimeter or so) and I am a poor judge of video, so the first step was a number.
+
+- **The measure.** `Fact.shake`: at thirty looks a second, the distance a body's edge travels in
+  steps that undo the step before, summed over half a second, counted only when at least three
+  steps reverse and the body ends the half second within 5 mm of where it began. A bounce reverses
+  once; a tumble goes somewhere; a flicker does neither. `sw describe` prints it on the body's line
+  and raises a warning when it lasts a second. On the example it read 1.5–2 cm per half second on
+  seven dominoes for two to three seconds.
+- **What it was**, in the order found, each confirmed by switching it off and reading the measure
+  over 26 scenes (domino rows of two spacings, lengths and masses, sharp and rounded; a tower of
+  eight; a heap):
+  1. A contact existed only while a point was inside the other shape, so a thing at rest was in
+     contact every other step. Contacts are now made up to 2 mm before touching and held to "come
+     no nearer than the gap".
+  2. With that margin, the four contacts kept per pair were chosen for spread, and points hovering
+     over a rounded edge crowded out the ones bearing weight: a rounded domino standing alone fell
+     over. Touching points are now chosen before near ones.
+  3. Carried-over friction was stored along two tangent directions whose choice flips when a
+     surface is tilted near 45° — where leaning dominoes are. It is stored as a vector in the world.
+  4. The deeper one: for box against box, "which way is out" was asked of the distance field point
+     by point, and at an edge that lines up with an edge the answer is noise (slanted 15–40°, a
+     different slant each step, and carrying real force sideways). Boxes against boxes are now
+     worked out as boxes — the axis of least overlap, then one face clipped to the other — which
+     gives one direction and up to four exact points. For physics a rounded box is a box.
+  5. With clean contacts a tower of eight still shook: forces carried over whole build up pushes
+     between a box's four corners that cancel and so are never corrected. Nine tenths of the
+     pressure and half the friction are carried over.
+- **Now.** Over the 26 scenes: 30 s of in-place shaking in total before, 1 s after, worst 3 mm (a
+  stack rocking for half a second after being hit). The example: every domino at rest by 2.0 s, no
+  shake reported. A test fails if a fallen row, a tower, standing cans or balls in a bowl shake.
+
+Still true: more solver passes do not make it steadier (32 was worse than 16 on several scenes),
+which says the iteration is not as well-behaved as it should be; I chose the settings by measuring,
+not by proof. Shapes other than boxes and balls still take their contact direction from the
+distance field (with a correction where a pair's points disagree); they measured clean in the
+scenes tried, which were few.

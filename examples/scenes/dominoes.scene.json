@@ -1,0 +1,106 @@
+{
+  "scenewright": 1,
+  "conventions": "meters; Y up; +Z toward the default camera; degrees; rotation = Y·X·Z; colors sRGB #rrggbb; an object's origin is the center of its shape's box; paths name objects, a/b is a child of a",
+  "objects": {
+    "ball": { "shape": { "kind": "sphere", "radius": 0.03 }, "position": [-0.86, 0.262, 0], "material": "red", "physics": { "bounce": 0.3, "mass": 0.25 } },
+    "bell": { "shape": { "kind": "cylinder", "height": 0.06, "radius": 0.04 }, "position": [0.5, 0.03, 0], "material": "red", "physics": { "mass": 0.2 } },
+    "domino": {
+      "shape": { "kind": "box", "radius": 0.002, "size": [0.012, 0.1, 0.05] },
+      "position": [-0.2, 0.05, 0],
+      "material": "ivory",
+      "physics": { "bounce": 0.1, "friction": 0.6, "mass": 0.03 }
+    },
+    "domino.10": {
+      "shape": { "kind": "box", "radius": 0.002, "size": [0.012, 0.1, 0.05] },
+      "position": [0.295, 0.05, 0],
+      "material": "ivory",
+      "physics": { "bounce": 0.1, "friction": 0.6, "mass": 0.03 }
+    },
+    "domino.11": {
+      "shape": { "kind": "box", "radius": 0.002, "size": [0.012, 0.1, 0.05] },
+      "position": [0.35, 0.05, 0],
+      "material": "ivory",
+      "physics": { "bounce": 0.1, "friction": 0.6, "mass": 0.03 }
+    },
+    "domino.12": {
+      "shape": { "kind": "box", "radius": 0.002, "size": [0.012, 0.1, 0.05] },
+      "position": [0.405, 0.05, 0],
+      "material": "ivory",
+      "physics": { "bounce": 0.1, "friction": 0.6, "mass": 0.03 }
+    },
+    "domino.2": {
+      "shape": { "kind": "box", "radius": 0.002, "size": [0.012, 0.1, 0.05] },
+      "position": [-0.145, 0.05, 0],
+      "material": "ivory",
+      "physics": { "bounce": 0.1, "friction": 0.6, "mass": 0.03 }
+    },
+    "domino.3": {
+      "shape": { "kind": "box", "radius": 0.002, "size": [0.012, 0.1, 0.05] },
+      "position": [-0.09, 0.05, 0],
+      "material": "ivory",
+      "physics": { "bounce": 0.1, "friction": 0.6, "mass": 0.03 }
+    },
+    "domino.4": {
+      "shape": { "kind": "box", "radius": 0.002, "size": [0.012, 0.1, 0.05] },
+      "position": [-0.035, 0.05, 0],
+      "material": "ivory",
+      "physics": { "bounce": 0.1, "friction": 0.6, "mass": 0.03 }
+    },
+    "domino.5": {
+      "shape": { "kind": "box", "radius": 0.002, "size": [0.012, 0.1, 0.05] },
+      "position": [0.02, 0.05, 0],
+      "material": "ivory",
+      "physics": { "bounce": 0.1, "friction": 0.6, "mass": 0.03 }
+    },
+    "domino.6": {
+      "shape": { "kind": "box", "radius": 0.002, "size": [0.012, 0.1, 0.05] },
+      "position": [0.075, 0.05, 0],
+      "material": "ivory",
+      "physics": { "bounce": 0.1, "friction": 0.6, "mass": 0.03 }
+    },
+    "domino.7": {
+      "shape": { "kind": "box", "radius": 0.002, "size": [0.012, 0.1, 0.05] },
+      "position": [0.13, 0.05, 0],
+      "material": "ivory",
+      "physics": { "bounce": 0.1, "friction": 0.6, "mass": 0.03 }
+    },
+    "domino.8": {
+      "shape": { "kind": "box", "radius": 0.002, "size": [0.012, 0.1, 0.05] },
+      "position": [0.185, 0.05, 0],
+      "material": "ivory",
+      "physics": { "bounce": 0.1, "friction": 0.6, "mass": 0.03 }
+    },
+    "domino.9": {
+      "shape": { "kind": "box", "radius": 0.002, "size": [0.012, 0.1, 0.05] },
+      "position": [0.24, 0.05, 0],
+      "material": "ivory",
+      "physics": { "bounce": 0.1, "friction": 0.6, "mass": 0.03 }
+    },
+    "ramp": {
+      "shape": { "kind": "box", "size": [0.6, 0.02, 0.16] },
+      "position": [-0.62, 0.12, 0],
+      "rotation": [0, 0, -20],
+      "material": "oak",
+      "check": false,
+      "note": "the ball's run-up; held in the air on purpose"
+    }
+  },
+  "materials": {
+    "ivory": { "base": "plastic", "color": "#efe9dc", "roughness": 0.35 },
+    "oak": { "base": "matte", "color": "#8a5a2b", "roughness": 0.6 },
+    "red": { "base": "plastic", "color": "#c8322b", "roughness": 0.25 }
+  },
+  "cameras": {
+    "main": { "target": [0.05, 0.05, 0], "azimuth": 25, "distance": 1.5, "elevation": 18, "fov": 35 }
+  },
+  "world": {
+    "ground": { "color": "#7f8a93", "roughness": 0.7 },
+    "lighting": "soft",
+    "sun": { "azimuth": -35, "elevation": 50, "intensity": 1 }
+  },
+  "render": {
+    "duration": 4,
+    "fps": 30,
+    "size": [1280, 720]
+  }
+}

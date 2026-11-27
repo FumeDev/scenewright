@@ -1,0 +1,17 @@
+[
+  {"op":"material","name":"ivory","base":"plastic","color":"#efe9dc","roughness":0.35},
+  {"op":"material","name":"red","base":"plastic","color":"#c8322b","roughness":0.25},
+  {"op":"material","name":"oak","base":"matte","color":"#8a5a2b","roughness":0.6},
+  {"op":"world","lighting":"soft","ground":{"color":"#7f8a93","roughness":0.7},"sun":{"azimuth":-35,"elevation":50,"intensity":1}},
+
+  {"op":"add","path":"ramp","shape":{"kind":"box","size":[0.6,0.02,0.16]},"position":[-0.62,0.12,0],"rotation":[0,0,-20],"material":"oak","check":false,"note":"the ball's run-up; held in the air on purpose"},
+  {"op":"add","path":"ball","shape":{"kind":"sphere","radius":0.03},"position":[-0.86,0.262,0],"material":"red","physics":{"mass":0.25,"bounce":0.3}},
+
+  {"op":"add","path":"domino","shape":{"kind":"box","size":[0.012,0.1,0.05],"radius":0.002},"position":[-0.2,0.05,0],"material":"ivory","physics":{"mass":0.03,"friction":0.6,"bounce":0.1}},
+  {"op":"copy","path":"domino","to":"domino.#","count":11,"step":[0.055,0,0]},
+
+  {"op":"add","path":"bell","shape":{"kind":"cylinder","radius":0.04,"height":0.06},"position":[0.5,0.03,0],"material":"red","physics":{"mass":0.2}},
+
+  {"op":"camera","name":"main","target":[0.05,0.05,0],"azimuth":25,"elevation":18,"distance":1.5,"fov":35},
+  {"op":"render","duration":4,"fps":30,"size":[1280,720]}
+]
