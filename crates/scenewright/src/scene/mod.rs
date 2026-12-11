@@ -513,6 +513,9 @@ pub enum Focus {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Camera {
+    /// Declared discontinuities in the camera signals, in seconds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cuts: Vec<f64>,
     /// Default: everything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<Target>,
@@ -1073,6 +1076,9 @@ impl Scene {
             Ok(())
         };
         camera::validate(cam, self.render.fps(), &what)?;
+        if cam.cuts.last().is_some_and(|&t| t >= self.render.duration()) {
+            return err(format!("{} must be inside render.duration", what("cuts")));
+        }
         if let Some(t) = &cam.target {
             check_target("target", t)?;
         }

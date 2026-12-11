@@ -118,6 +118,7 @@ camera    {"op":"camera", "name":"main", "target":"table", "azimuth":30, "elevat
           or {"op":"camera","name":"door","position":[2,1.6,3],"lookAt":"table"}
           fov: vertical degrees (35) · distance: meters · blur: background blur as a share of the frame height (0.01 subtle, 0.03 clear, 0.05 strong)
           aperture: f-number · apertureBlades · focus: path or meters (keyframes allowed)
+          cuts: [1,3.5] declares frame-aligned edits in the camera signals and resets tracking and light history
           sensorMm: [36,24] · focalLengthMm: 50 (or keys, replaces fov) · shutterSeconds: 0.01 · iso: 100 (optional relative exposure)
           rollingReadoutSeconds: top-to-bottom scan delay (0) · readoutBands: temporal resolution (32)
           target or lookAt: path, list of paths, point or keyed point · damping: seconds · targetOffset: [x,y,z] · travel: translation from position

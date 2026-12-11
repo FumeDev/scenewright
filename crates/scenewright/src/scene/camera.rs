@@ -16,6 +16,11 @@ fn positive(s: &Signal) -> bool {
 }
 
 pub(super) fn validate(c: &Camera, fps: f64, what: &impl Fn(&str) -> String) -> Result<()> {
+    if c.cuts.windows(2).any(|w| w[0] >= w[1]) || c.cuts.iter().any(|&t| {
+        t <= 0.0 || !t.is_finite() || (t * fps - (t * fps).round()).abs() > 1e-6
+    }) {
+        return err(format!("{} needs increasing, positive cut times on frame boundaries at {fps} fps", what("cuts")));
+    }
     if let Some(s) = &c.focal_length_mm {
         if c.fov.is_some() {
             return err(format!("{} and focalLengthMm are alternatives", what("fov")));
@@ -178,6 +183,9 @@ pub(super) fn lower(s: &Scene, r: &Resolved, c: &Camera, p: &Pose, aspect: f64, 
         "fov":signal(&c.fov,p.fov),
         "sensorHeightMm":c.gate_height(aspect)
     });
+    if count > 1 && !c.cuts.is_empty() {
+        camera["cuts"] = json!(c.cuts);
+    }
     if let Some(blades) = c.aperture_blades {
         camera["apertureBlades"] = json!(blades);
     }
@@ -228,6 +236,7 @@ pub(super) fn lower(s: &Scene, r: &Resolved, c: &Camera, p: &Pose, aspect: f64, 
         Some(dt) if dt > 0.0 => -(-1.0 / (rate * dt)).exp_m1(),
         _ => 1.0,
     };
+    let mut cuts = c.cuts.iter().copied().peekable();
     let mut points = Vec::with_capacity(3 * count);
     let mut az = vec![];
     let mut el = vec![];
@@ -246,7 +255,11 @@ pub(super) fn lower(s: &Scene, r: &Resolved, c: &Camera, p: &Pose, aspect: f64, 
                 .map(|v| c.offset_target(v))
                 .unwrap_or(p.target),
         };
-        target = [0, 1, 2].map(|i| target[i] + (desired[i] - target[i]) * alpha);
+        if cuts.next_if(|&cut| cut <= t + 1e-7).is_some() {
+            target = desired;
+        } else {
+            target = [0, 1, 2].map(|i| target[i] + (desired[i] - target[i]) * alpha);
+        }
         points.extend(target.map(|v| v as f32));
         if let Some(start) = c.position {
             let eye = c.eye_at(start, t);

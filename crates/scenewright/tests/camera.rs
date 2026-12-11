@@ -256,3 +256,18 @@ export default sceneFilm("./rig.scene.json", {});"#,
     let (_, moments) = motion_findings(&g);
     assert!(!moments.is_empty(), "a real intersection should still be flagged");
 }
+
+#[test]
+fn declared_edits_reset_tracking_and_reach_the_renderer() {
+    let scene = build(json!([
+        {"op":"render","duration":2,"fps":24,"camera":"cut"},
+        {"op":"camera","name":"cut","position":[0,1,5],"damping":1,"cuts":[1],
+         "lookAt":{"keys":[[0,[0,0,0]],[1,[10,0,0],"step"]]}}
+    ]));
+    let output = lower(&scene, &View::default()).unwrap();
+    assert_eq!(output["camera"]["cuts"], json!([1.0]));
+    close(at(&output["camera"]["target"], 1.0)[0], 10.);
+    for cuts in [json!([1,1]), json!([1.5,1]), json!([0]), json!([0.01]), json!([2])] {
+        assert!(apply(&scene, &[json!({"op":"camera","name":"cut","cuts":cuts})]).is_err());
+    }
+}

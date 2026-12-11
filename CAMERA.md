@@ -39,3 +39,7 @@ The native path tracer defaults to global shutter. To simulate rolling capture, 
 The corresponding TypeScript stage and image options take `rollingReadout` in frame intervals and `readoutBands` as a count. The real-time rasterizer and web player do not simulate this scan.
 
 Diffraction, calibrated sensor response and continuous evaluation of arbitrary hierarchical deformations remain open.
+
+## Cuts within a scene
+
+Set `"cuts":[2,4.5]` on an animated camera to declare two discontinuities in its signals. Supply increasing times in seconds at frame boundaries inside the scene duration. At each cut, tracking damping and the fast renderer's history reset. The motion checker treats the edit as a cut. The keyframes still supply the new view. To avoid seeing a move between viewpoints, keep the old pose through its last exposure and switch to the new one on the cut frame. For example, at 24 fps with four motion substeps and a half-frame shutter, supply the last old pose at 1.989583333 seconds and the new pose at 2.0. Keep readout plus exposure short enough to finish before the transition.
