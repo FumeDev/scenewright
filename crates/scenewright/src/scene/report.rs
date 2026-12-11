@@ -318,9 +318,10 @@ fn material_text(scene: &Scene, path: &str) -> String {
 fn facts(scene: &Scene, resolved: &Resolved, path: &str) -> (String, String, String, String) {
     let obj = &scene.objects[path];
     let node = &resolved.nodes[path];
-    let kind = obj.shape.as_ref().map(|s| s.kind()).unwrap_or("group").to_string();
+    let mut kind = obj.shape.as_ref().map(|s| s.kind()).unwrap_or("group").to_string();
+    if let Some(rows) = &obj.rows {kind = format!("{} × {kind}", rows.len());}
     // A shape's size is its own, however it is turned; a group's is the box around its parts.
-    let own = node.shape_size.filter(|_| scene.children(path).next().is_none()).map(|s| {
+    let own = node.shape_size.filter(|_| obj.rows.is_none() && scene.children(path).next().is_none()).map(|s| {
         let k = node.world.decompose().1;
         [s[0] * k[0].abs(), s[1] * k[1].abs(), s[2] * k[2].abs()]
     });
@@ -436,10 +437,11 @@ pub fn describe(scene: &Scene, resolved: &Resolved, name: &str, options: &Descri
             let looks = match cam.target.as_ref().or(cam.look_at.as_ref()) {
                 Some(super::Target::Path(t)) => format!("at {t}"),
                 Some(super::Target::Paths(ts)) => format!("at {}", ts.join(" + ")),
+                Some(super::Target::Animated(_)) => "at a keyed point".to_string(),
                 Some(super::Target::Point(pt)) => format!("at ({})", triple(*pt)),
                 None => "at everything".into(),
             };
-            let moving = [&cam.azimuth, &cam.elevation, &cam.distance, &cam.fov].iter().any(|s| s.as_ref().is_some_and(|s| s.is_animated()));
+            let moving = cam.moves(resolved);
             out.push_str(&format!(
                 "  {name}{}  looks {looks} · from azimuth {}° elevation {}° · {} away · fov {}° · stands at ({}){}\n",
                 if scene.active_camera() == Some(name.as_str()) { "*" } else { "" },

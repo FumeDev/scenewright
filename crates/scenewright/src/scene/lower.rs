@@ -4,12 +4,12 @@
 //! executor) draw flat lists of objects with a position, three angles and a size. This turns the
 //! document's hierarchy into that list: a still object gets its whole place in the world as one
 //! transform; an object that moves — or sits under something that does — gets its motion sampled
-//! once per frame, exactly, so parents can turn and children follow.
+//! through the shutter, so parents can turn and children follow.
 
 use serde_json::{json, Value};
 
 use super::eval::{pose, resolve, world_at, Affine, Resolved};
-use super::{Camera, Result, Scene, Target};
+use super::{Camera, Result, Scene};
 use crate::graph::Signal;
 
 /// What a view of the scene may override without changing the document.
@@ -26,11 +26,14 @@ pub struct View {
     /// Draw every object in a flat color of its own, unlit (for telling parts apart).
     #[serde(default)]
     pub clay: bool,
+    pub pass: Option<String>,
     /// Leave the background clear instead of filling it (for a scene used as a layer of a film).
     #[serde(default)]
     pub transparent: bool,
     /// Seconds, when the caller's film is longer than the scene's own duration.
     pub duration: Option<f64>,
+    /// Use the containing film's clock for subframe sampling and exposure.
+    pub fps: Option<f64>,
     /// Objects (and everything below them) left out of this picture: a ceiling, a near wall.
     #[serde(default)]
     pub hide: Vec<String>,
@@ -55,16 +58,44 @@ fn look_camera(look: &str) -> Option<Camera> {
     Some(Camera { azimuth: c(azimuth), elevation: c(elevation), fill: Some(0.8), ..Camera::default() })
 }
 
-fn sampled(values: &[f32], dims: usize, rate: f64) -> Value {
+pub(super) fn sampled(values: &[f32], dims: usize, rate: f64) -> Value {
     serde_json::to_value(Signal::Sampled { sampled: values.to_vec(), rate, start: 0.0, dims }).expect("serializable")
 }
 
 /// Angles that follow on from the last sample's: the same turn, without a jump of 360°.
-fn unwrap(prev: [f64; 3], mut now: [f64; 3]) -> [f64; 3] {
-    for k in 0..3 {
-        now[k] += ((prev[k] - now[k]) / 360.0).round() * 360.0;
+fn unwrap(prev: [f64; 3], now: [f64; 3]) -> [f64; 3] {
+    // Both triples describe the same Y·X·Z turn. Near ±90° pitch the principal
+    // angles alone can make a wheel flip yaw and roll by 180° across the shutter.
+    let near = |a: [f64; 3]| [0, 1, 2].map(|i| a[i] + 360.0 * ((prev[i] - a[i]) / 360.0).round());
+    let error = |a: [f64; 3]| (0..3).map(|i| (a[i] - prev[i]).powi(2)).sum::<f64>();
+    let mut primary = near(now);
+    if (now[0].abs() - 90.0).abs() < 1e-6 {
+        // At the singularity only yaw minus (signed) roll is determined.
+        primary[1] += prev[2] * now[0].signum();
+        primary[2] = prev[2];
+        return near(primary);
     }
-    now
+    let other = near([180.0 - now[0], now[1] + 180.0, now[2] + 180.0]);
+    if error(other) < error(primary) { other } else { primary }
+}
+
+/// Keep source keyframes for a root transform. In particular, do not reduce a
+/// complete spin to identical endpoints. Position becomes relative to frame 0.
+fn relative(position: &Signal, first: [f64; 3]) -> Signal {
+    let mut offset = position.clone();
+    let shift = |v: &mut crate::graph::Value| {
+        if let crate::graph::Value::Vec(v) = v {
+            for (x, start) in v.iter_mut().zip(first) { *x -= start; }
+        }
+    };
+    match &mut offset {
+        Signal::Const(v) => shift(v),
+        Signal::Keys { keys, .. } => keys.iter_mut().for_each(|k| shift(&mut k.1)),
+        Signal::Sampled { sampled, .. } => {
+            for (i, x) in sampled.iter_mut().enumerate() { *x -= first[i % 3] as f32; }
+        }
+    }
+    offset
 }
 
 /// The scene as a list of things to draw, a camera and a light.
@@ -76,7 +107,10 @@ pub fn lower(scene: &Scene, view: &View) -> Result<Value> {
 pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result<Value> {
     let render = &scene.render;
     let size = view.size.unwrap_or(render.size());
-    let fps = render.fps();
+    let fps = view.fps.unwrap_or_else(|| render.fps());
+    if !(fps > 0.0 && fps <= 240.0) {
+        return super::err(format!("film fps must be positive and at most 240, got {fps}"));
+    }
     let still = view.rest || (render.duration() <= 0.0 && view.duration.is_none());
     let duration = view.duration.unwrap_or(if still { 1.0 / fps } else { render.duration() });
     let frames = if still { 1 } else { (duration * fps).ceil() as usize + 1 };
@@ -94,7 +128,21 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
         (None, None) => scene.active_camera().and_then(|c| scene.cameras.get(c)).cloned(),
     };
     let detail_pose = pose(scene, resolved, detail_cam.as_ref(), aspect);
-    let moving_camera = detail_cam.as_ref().is_some_and(|c| [&c.azimuth, &c.elevation, &c.distance, &c.fov].iter().any(|s| s.as_ref().is_some_and(|s| s.is_animated())));
+    if let (Some(_), Some(c)) = (view.fps, &detail_cam) {
+        super::camera::validate(c, fps, &|field| format!("camera.{field} at {fps} fps"))?;
+    }
+    let moving_camera = detail_cam.as_ref().is_some_and(|c| c.moves(resolved));
+    let shutter = detail_cam.as_ref().and_then(|c| c.shutter_seconds).map(|dt| (dt * fps).min(1.0)).or(render.shutter);
+    let traced = view.engine.as_deref().or(render.engine.as_deref()) == Some("pathtrace");
+    let readout = detail_cam.as_ref().and_then(|c| c.rolling_readout_seconds).map_or(0.0, |dt| (dt * fps).min(1.0));
+    let span = shutter.unwrap_or(0.0) + readout;
+    let substeps = if traced && span > 0.0 { render.motion_substeps.unwrap_or(4) } else { 1 };
+    let rate = fps * substeps as f64;
+    // The last scanline can be exposed after the nominal end of this frame.
+    let extra = if traced && !still && span > 1.0 { ((span - 1.0) * substeps as f64).ceil() as usize } else { 0 };
+    let count = (frames - 1) * substeps as usize + 1 + extra;
+    // Each mesh payload crosses the script bridge once, followed by keyed references.
+    let mut payloads = std::collections::HashSet::new();
     let mut objects = Vec::new();
     for (path, obj) in &scene.objects {
         let Some(shape) = &obj.shape else { continue };
@@ -109,11 +157,27 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
             // The grid the document's own arithmetic measured the solid on, so both mesh it alike.
             super::Shape::Solid { tree, cell } => json!({ "kind": "solid", "tree": tree, "cell": super::eval::solid_size(&tree.to_string(), *cell).map(|s| s.1).unwrap_or(0.005) }),
             // Sheets and meshes are built here and handed over as triangles.
-            super::Shape::Sheet { .. } | super::Shape::Mesh { .. } | super::Shape::Tube { .. } => {
+            super::Shape::Sheet { .. } | super::Shape::Mesh { .. } | super::Shape::Tube { .. } | super::Shape::Isosurface { .. } | super::Shape::Loft { .. } | super::Shape::Sweep { .. } | super::Shape::Geometry { .. } => {
                 use base64::Engine as _;
-                let built = super::mesh::build(shape).map_err(super::SceneError)?.expect("a sheet or mesh");
+                let mut built = super::mesh::build(shape).map_err(super::SceneError)?.expect("a mesh shape");
+                // A moving view or object always uses one fixed, full-resolution mesh. Exports
+                // likewise stay independent of the active camera. Checks use full bounds.
+                if !view.rest && !moving_camera && !node.moves {
+                    if let (Some(b), super::Shape::Geometry { .. }) = (node.own, shape) {
+                        let c = b.center();
+                        let dist = (0..3).map(|k| (c[k] - detail_pose.eye[k]).powi(2)).sum::<f64>().sqrt();
+                        let diameter = b.size().into_iter().map(|s| s*s).sum::<f64>().sqrt();
+                        let near = (dist - diameter * 0.5).max(1e-6);
+                        let pixels = diameter * size[1] as f64 / (2.0 * near * (detail_pose.fov.to_radians() * 0.5).tan());
+                        built = super::mesh::for_view(shape, pixels, built);
+                    }
+                }
                 let b64 = |bytes: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(bytes);
-                json!({ "kind": "mesh", "key": built.key, "vertices": b64(built.vertices.iter().flat_map(|v| v.to_le_bytes()).collect()), "indices": b64(built.indices.iter().flat_map(|v| v.to_le_bytes()).collect()) })
+                if !payloads.insert(built.key.clone()) {
+                    json!({"kind":"mesh","key":built.key})
+                } else {
+                    json!({ "kind": "mesh", "key": built.key, "vertices": b64(built.vertices.iter().flat_map(|v| v.to_le_bytes()).collect()), "indices": b64(built.indices.iter().flat_map(|v| v.to_le_bytes()).collect()) })
+                }
             }
             other => serde_json::to_value(other).expect("serializable"),
         };
@@ -128,14 +192,16 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
                 json!({ "file": full.canonicalize().unwrap_or(full).to_string_lossy(), "size": [size[0], *size.last().unwrap_or(&1.0)], "map": m.image_map.as_deref().unwrap_or("box"), "bump": m.image_bump.unwrap_or(0.0) })
             }
         };
+        let (shader, sample_emission) = super::material_mix::compile(scene, &m)?;
         let mut out = json!({
             // Named by absolute path, as `sw inspect` and `sw probe` print it and `sw do` accepts it.
             "id": format!("/{path}"),
             "shape": shape_json,
             "size": node.shape_size,
             "material": {
-                "base": m.base, "color": m.color, "roughness": m.roughness, "metallic": m.metallic,
-                "emissive": m.emissive, "transmission": m.transmission, "translucency": m.translucency, "scatter": m.scatter, "ior": m.ior, "shader": m.shader, "image": image,
+                "base": m.base, "coat": m.coat.as_ref().filter(|_| m.mix.is_none()), "color": m.color,
+                "sampleEmission": sample_emission, "roughness": m.roughness, "metallic": m.metallic,
+                "emissive": m.emissive, "transmission": m.transmission, "translucency": m.translucency, "scatter": m.scatter, "ior": m.ior, "shader": shader, "image": image,
             },
         });
         if let (super::Shape::Sphere { .. }, Some(b)) = (shape, node.own) {
@@ -166,25 +232,46 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
         }
         if node.moves && !still {
             let first = world_at(scene, resolved, path, 0.0);
-            let (mut offset, mut rotate, mut scale) = (Vec::with_capacity(frames * 3), Vec::with_capacity(frames * 3), Vec::with_capacity(frames * 3));
-            let mut last = first.decompose().0;
-            for k in 0..frames {
-                let w = world_at(scene, resolved, path, k as f64 / fps);
-                let (angles, sizes, _) = w.decompose();
-                last = unwrap(last, angles);
-                for a in 0..3 {
-                    offset.push((w.t[a] - first.t[a]) as f32);
-                    rotate.push(last[a] as f32);
-                    scale.push(sizes[a] as f32);
+            if super::parent_of(path).is_none() && obj.physics.is_none() && obj.scale.as_ref().is_none_or(|s| s.arity() == 3) {
+                let offset = obj.position.as_ref().filter(|_| obj.place.is_none()).map(|pos| relative(pos, first.t));
+                out["motion"] = json!({
+                    "position": first.t,
+                    "offset": offset.map_or(json!([0,0,0]), |s| json!(s)),
+                    "rotate": obj.rotation.as_ref().map_or(json!([0,0,0]), |s| json!(s)),
+                    "scale": obj.scale.as_ref().map_or(json!([1,1,1]), |s| json!(s))
+                });
+            } else {
+                let (mut offset, mut rotate, mut scale) = (Vec::with_capacity(count * 3), Vec::with_capacity(count * 3), Vec::with_capacity(count * 3));
+                let mut last = first.decompose().0;
+                for k in 0..count {
+                    let w = world_at(scene, resolved, path, k as f64 / rate);
+                    let (angles, sizes, _) = w.decompose();
+                    last = unwrap(last, angles);
+                    for a in 0..3 {
+                        offset.push((w.t[a] - first.t[a]) as f32);
+                        rotate.push(last[a] as f32);
+                        scale.push(sizes[a] as f32);
+                    }
                 }
+                out["motion"] = json!({ "position": first.t, "offset": sampled(&offset, 3, rate), "rotate": sampled(&rotate, 3, rate), "scale": sampled(&scale, 3, rate) });
             }
-            out["motion"] = json!({ "position": first.t, "offset": sampled(&offset, 3, fps), "rotate": sampled(&rotate, 3, fps), "scale": sampled(&scale, 3, fps) });
-        } else if let (true, (angles, sizes, true)) = (m.shader.is_some() || m.image.is_some(), node.world.decompose()) {
+        } else if let (true, (angles, sizes, true)) = (!view.rest && (m.mix.is_some() || m.shader.is_some() || !m.channels.is_empty() || m.image.is_some()), node.world.decompose()) {
             // A pattern is written in the object's own space: keep that space, so it turns with the object.
             out["motion"] = json!({ "position": node.world.t, "offset": [0, 0, 0], "rotate": angles, "scale": sizes });
         } else {
             let w: Affine = node.world;
             out["matrix"] = json!([w.m[0][0], w.m[0][1], w.m[0][2], w.t[0], w.m[1][0], w.m[1][1], w.m[1][2], w.t[1], w.m[2][0], w.m[2][1], w.m[2][2], w.t[2]]);
+        }
+        if let Some(rows)=&obj.rows {
+            let w=&node.world;
+            let (rot,scale,_)=w.decompose();
+            out["instances"]=json!(rows.iter().map(|r| {
+                let mut row=r.clone();
+                row.pos=w.apply(r.pos);
+                row.yaw+=rot[1];
+                row
+            }).collect::<Vec<_>>());
+            out["instanceScale"]=json!(scale);
         }
         objects.push(out);
     }
@@ -197,44 +284,7 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
     };
     let p = pose(scene, resolved, cam.as_ref(), aspect);
     let c = cam.clone().unwrap_or_default();
-    let orbit = c.position.is_none();
-    let signal = |s: &Option<Signal>, rest: f64| -> Value {
-        match s {
-            Some(s) if orbit && s.is_animated() && !still => serde_json::to_value(s).expect("serializable"),
-            _ => json!(rest),
-        }
-    };
-    // A camera that looks at one moving object follows it.
-    let mut target = json!(p.target);
-    if let (Some(Target::Path(path)), false) = (c.target.as_ref().or(c.look_at.as_ref()), still) {
-        if resolved.nodes.get(path).is_some_and(|n| n.moves) && orbit {
-            if let (Some(b), Some(inv)) = (resolved.nodes[path].tree, resolved.nodes[path].world.inverse()) {
-                let local = inv.apply(b.center());
-                let points: Vec<f32> = (0..frames).flat_map(|k| world_at(scene, resolved, path, k as f64 / fps).apply(local).map(|v| v as f32)).collect();
-                target = sampled(&points, 3, fps);
-            }
-        }
-    }
-    let mut camera = json!({
-        "target": target,
-        "azimuth": signal(&c.azimuth, p.azimuth),
-        "elevation": signal(&c.elevation, p.elevation),
-        "distance": signal(&c.distance, p.distance),
-        "fov": signal(&c.fov, p.fov),
-    });
-    let focus = match &c.focus {
-        Some(super::Focus::Distance(d)) => Some(*d),
-        Some(super::Focus::Path(path)) => resolved.nodes.get(path).and_then(|n| n.tree).map(|b| {
-            let at = b.center();
-            ((at[0] - p.eye[0]).powi(2) + (at[1] - p.eye[1]).powi(2) + (at[2] - p.eye[2]).powi(2)).sqrt()
-        }),
-        None => None,
-    };
-    for (key, v) in [("blur", c.blur), ("aperture", c.aperture), ("focus", focus)] {
-        if let Some(v) = v {
-            camera[key] = json!(v);
-        }
-    }
+    let camera = super::camera::lower(scene, resolved, &c, &p, aspect, count, rate);
 
     let world = &scene.world;
     // Light must cross a glass and what is in it several times: the usual six bounces leave it dark.
@@ -267,18 +317,22 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
         "engine": view.engine.clone().or(render.engine.clone()).unwrap_or_else(|| "realtime".into()),
         "samples": view.samples.or(render.samples),
         "bounces": bounces,
-        "shutter": render.shutter,
-        "exposure": render.exposure,
+        "shutter": shutter,
+        "rollingReadout": readout,
+        "readoutBands": c.readout_bands,
+        "exposure": c.exposure(render.exposure),
         // The lens's marks belong to a finished picture, not to a layer or a diagnostic view.
-        "lens": if view.clay || view.transparent || view.look.is_some() { None } else { render.lens.clone() },
+        "lens": if view.pass.is_some() || view.clay || view.transparent || view.look.is_some() { None } else { render.lens.clone() },
         "clay": view.clay,
+        "pass": view.pass,
         "transparent": view.transparent,
         "background": world.background.clone().unwrap_or_else(|| "#b9b9b4".into()),
         "lighting": world.lighting,
         "sun": world.sun,
         "ambient": world.ambient,
         "ground": ground,
-        "fog": world.fog,
+        "fog": super::lighting::medium(scene)?,
+        "environment": super::lighting::environment(scene)?,
         "camera": camera,
         "eye": p.eye,
         "objects": objects,

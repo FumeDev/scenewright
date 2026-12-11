@@ -20,6 +20,16 @@ use crate::graph::Signal;
 pub const OPS_HELP: &str = r##"Operations change a scene. Each is one JSON object; a batch is a JSON array and applies whole or not at all.
 `null` as a value removes that field. Paths name objects: "table/leg.1" is a child of "table" and moves with it.
 
+Batch files use JSON or a TypeScript default export of operations (sw do FILE -f build.ops.ts).
+See LANGUAGE.md for the field reference, inspection commands and end-to-end examples.
+
+define    {"op":"define","name":"part","params":{"r":"length"},"shape":{"kind":"sphere","radius":"$r"}}
+          {"op":"add","path":"example","definition":"part","params":{"r":{"mm":40}}}
+          Definitions may include an objects map by relative path. Change params on the instance or redefine the source.
+field     {"op":"field","name":"grain","expr":{"noise":{"mul":["position",40]}}}
+          {"op":"material","name":"finish","channels":{"roughness":{"mix":[0.2,0.8,{"field":"grain"}]}}}
+          {"op":"remove","field":"grain"} or {"op":"remove","definition":"part"} when unused.
+
 add       {"op":"add", "path":"table/top", "shape":{"kind":"box","size":[1.6,0.05,0.8]}, "material":"oak", "position":[0,0.725,0]}
           A new object. Fails if the path is taken. Missing parents are made as groups. Fields:
             shape      box{size,radius,soft} · sphere{radius} · cylinder{radius,height,topRadius} · cone{radius,height}
@@ -35,7 +45,17 @@ add       {"op":"add", "path":"table/top", "shape":{"kind":"box","size":[1.6,0.0
                        tube{path:[[x,y,z],…],radius}: a round tube curving through the points — stems, cables, handles;
                          radius one number or one per point (tapering); straight:true for straight runs
                        mesh{positions:[[x,y,z],…],triangles:[[a,b,c],…],flat,uvs}: your own triangles
+                       isosurface{field,size,cells,level}: sample a scalar on a centered grid, values below level are inside
+                       loft{sections:[{z,width,height,x?,y?,twist?},…],sides,profile,interpolation,steps,caps}
+                       sweep{path:[[x,y,z],…],profile:[[x,y],…],up,caps}: carry a closed profile along a curve
+                       geometry{source,modifiers}: e.g. {"kind":"geometry","source":{"kind":"plane","size":[2,2]},"modifiers":[{"op":"subdivide","levels":3},{"op":"displace","field":0.01}]}
+                         select{name,field} · selectEdges{name,minAngle,boundary} · translate{by,selection}
+                         subdivide{levels,smooth,pixelSize} · smooth{iterations,amount,selection} · displace{field,amount,direction,selection}
+                         extrude{by,field,cap} · bevel{width,minAngle,selection} (closed convex meshes only)
                        No shape: a group.
+            instances  [{"pos":[0,0,0],"scale":1,"yaw":30,"tint":[1,0.8,0.6]}] or
+                       {"surface":{"kind":"plane","size":[10,10]},"count":1000,"seed":42,"spacing":0.1,"scale":[0.8,1.2]}
+            drivers    {"rotation":[0,{"mul":["time",180]},0]} · position, rotation, scale, visible over render.duration
             position   [x,y,z] of its origin (the center of its box) in its parent's space
             place      {"on":"table"} · {"on":"ground","at":[x,z]} · {"beside":"sofa","side":"left","gap":0.3}
                        Instead of position. A top-level object with neither rests on the ground at [0,0].
@@ -91,21 +111,30 @@ bake      {"op":"bake", "at":3}        ("path"/"paths" for some bodies only)
           `physics`: for a still of things that fell where they fell (a spilled box, a pile), or to carry on by hand.
 
 material  {"op":"material", "name":"oak", "base":"matte", "color":"#8a5a2b", "roughness":0.6}      make or change
+          channels: {"height":{"mul":[0.0002,{"noise":{"mul":["position",400]}}]}} · local relief in meters, heightStep defaults to 0.0001
+          mix: {a:"name", b:"name", weight:scalar field} · blend opaque parameters, then apply overrides
+          coat: {weight, roughness, ior} · a dielectric layer with its own roughness above an opaque base
 camera    {"op":"camera", "name":"main", "target":"table", "azimuth":30, "elevation":20, "fill":0.7}
           or {"op":"camera","name":"door","position":[2,1.6,3],"lookAt":"table"}
           fov: vertical degrees (35) · distance: meters · blur: background blur as a share of the frame height (0.01 subtle, 0.03 clear, 0.05 strong)
-          aperture: f-number, instead of blur · focus: an object's path or meters (default: the target)
+          aperture: f-number · apertureBlades · focus: path or meters (keyframes allowed)
+          sensorMm: [36,24] · focalLengthMm: 50 (or keys, replaces fov) · shutterSeconds: 0.01 · iso: 100 (optional relative exposure)
+          rollingReadoutSeconds: top-to-bottom scan delay (0) · readoutBands: temporal resolution (32)
+          target or lookAt: path, list of paths, point or keyed point · damping: seconds · targetOffset: [x,y,z] · travel: translation from position
 world     {"op":"world", "lighting":"soft", "sun":{"azimuth":-40,"elevation":50,"intensity":1}, "ground":{"color":"#888888"}, "background":"#101418"}
           lighting: studio soft sunset night · sun{azimuth,elevation,intensity,color,size}: where the light comes FROM (azimuth as for cameras:
           0 front, 90 right); size in degrees softens shadows (path tracer) · ambient{sky,ground,intensity}: light from everywhere else
+          environment: {field or shader or image, intensity, rotation, width, backdrop} · world-space incoming radiance
+          volume: {scattering, absorption, radius, center, anisotropy, field or shader} · inverse metres, path tracer
           ground: true (shadows only) | false | {color,roughness,material} (a preset or a scene material) · fog{density,color} (path tracer)
 render    {"op":"render", "size":[1920,1080], "engine":"pathtrace", "samples":64, "duration":4, "fps":30, "camera":"main"}
           samples: light paths per pixel (64; 256–1024 for a clean final) · bounces (6; 16 by itself when the scene has glass)
           exposure: brightness multiplier (1) · shutter: motion blur, share of a frame (0)
+          motionSubsteps: 1–32 · lens also accepts distortion, dispersion and balance [r,g,b]
           lens: {"vignette":0.3,"grain":0.1,"bloom":0.2} — darker corners, sensor grain, light bleeding round bright things (each 0–1)
 "##;
 
-const OP_NAMES: &[&str] = &["add", "set", "remove", "move", "copy", "fill", "settle", "bake", "material", "camera", "world", "render"];
+const OP_NAMES: &[&str] = &["define", "field", "add", "set", "remove", "move", "copy", "fill", "settle", "bake", "material", "camera", "world", "render"];
 
 /// The liquid that fills a vessel made by turning a profile, up to `level` (0–1 of its inside
 /// height): the vessel's own inner wall, a hair smaller, with the surface climbing the glass at
@@ -194,6 +223,14 @@ fn patched<T: Serialize + DeserializeOwned>(old: &T, patch: Map<String, Value>) 
 }
 
 fn patch_object(old: &Object, mut patch: Map<String, Value>) -> Result<Object> {
+    let mut original;
+    let old=if old.driven || old.shape_source.is_some() || old.definition.is_some() {
+        original=old.clone();
+        original.clear_samples();
+        if let Some(s)=original.shape_source.take(){original.shape=Some(s);}
+        if original.defined_shape{original.shape=None;}
+        &original
+    }else{old};
     // A shape given without its kind changes the shape that is there.
     if let Some(Value::Object(new_shape)) = patch.get("shape") {
         if !new_shape.contains_key("kind") {
@@ -275,11 +312,12 @@ impl Batch {
             }
         }
         for cam in self.scene.cameras.values_mut() {
+            if let Some(super::Focus::Path(path)) = &mut cam.focus { fix(path); }
             for t in [&mut cam.target, &mut cam.look_at].into_iter().flatten() {
                 match t {
                     Target::Path(p) => fix(p),
                     Target::Paths(ps) => ps.iter_mut().for_each(&fix),
-                    Target::Point(_) => {}
+                    Target::Point(_) | Target::Animated(_) => {}
                 }
             }
         }
@@ -294,7 +332,37 @@ impl Batch {
             Some(Value::String(s)) => s,
             _ => return err(format!("the operation has no \"op\": one of {}", OP_NAMES.join(", "))),
         };
+        // Some operations resolve the intermediate scene. A freshly added or patched
+        // instance set needs its generated rows even if there are no named definitions.
+        if matches!(name.as_str(), "move" | "copy" | "remove" | "settle" | "bake" | "fill")
+            && (!self.scene.definitions.is_empty() || !self.scene.fields.is_empty()
+                || self.scene.objects.values().any(|o| !o.drivers.is_empty() || (o.instances.is_some() && o.rows.is_none())))
+        {
+            super::program::compile(&mut self.scene)?;
+        }
+        if matches!(name.as_str(),"set"|"remove"|"move"|"settle"|"bake"|"copy"){
+            for key in map.get("path").into_iter().chain(map.get("paths").and_then(|v|v.as_array()).into_iter().flatten()){
+                if let Some(p)=key.as_str().and_then(|v|clean_path(v).ok()) {
+                    if self.scene.objects.get(&p).is_some_and(|o|o.generated){
+                        return err(format!("{p} is generated. Change the definition or its instance parameters"));
+                    }
+                }
+            }
+        }
         match name.as_str() {
+            "define" | "field" => {
+                let key=take_str(&mut map, "name", &name)?;
+                if key.trim().is_empty(){return err("a name cannot be blank");}
+                if name=="field" {
+                    let expr=map.remove("expr").ok_or_else(||SceneError("field needs expr".into()))?;
+                    if !map.is_empty(){return err("field expects name and expr");}
+                    self.scene.fields.insert(key.clone(),expr);
+                } else {
+                    let def=serde_json::from_value(Value::Object(map)).map_err(|e|SceneError(format!("definition {key}: {e}")))?;
+                    self.scene.definitions.insert(key.clone(),def);
+                }
+                self.notes.push(format!("{name} {key}"));
+            }
             "add" => {
                 let path = clean_path(&take_str(&mut map, "path", "add")?)?;
                 self.free(&path, "add it")?;
@@ -318,6 +386,14 @@ impl Batch {
                 self.touch(&path);
             }
             "remove" => {
+                for key in ["definition","field"]{
+                    if let Some(v)=map.get(key).and_then(Value::as_str){
+                        if map.len()!=1{return err("remove one thing at a time");}
+                        let gone=if key=="definition"{self.scene.definitions.remove(v).is_some()}else{self.scene.fields.remove(v).is_some()};
+                        if !gone{return err(format!("no {key} named {v:?}"));}
+                        return Ok(());
+                    }
+                }
                 if let Some(Value::String(m)) = map.get("material") {
                     if self.scene.materials.remove(m).is_none() {
                         return err(format!("remove: no material \"{m}\"{}", hint(m, self.scene.materials.keys().map(String::as_str))));
@@ -358,6 +434,7 @@ impl Batch {
                     self.touch(&p);
                 }
                 for cam in self.scene.cameras.values_mut() {
+                    if matches!(&cam.focus, Some(super::Focus::Path(p)) if within(p, &path)) { cam.focus = None; }
                     for t in [&mut cam.target, &mut cam.look_at].into_iter().flatten() {
                         let gone = match t {
                             Target::Path(p) => within(p, &path),
@@ -365,7 +442,7 @@ impl Batch {
                                 ps.retain(|p| !within(p, &path));
                                 ps.is_empty()
                             }
-                            Target::Point(_) => false,
+                            Target::Point(_) | Target::Animated(_) => false,
                         };
                         if gone {
                             let c = resolved.nodes.get(&path).and_then(|n| n.tree).map(|b| b.center()).unwrap_or([0.0; 3]);
@@ -500,6 +577,10 @@ impl Batch {
                 }
             }
             "settle" => {
+                if let Some((p,_)) = self.scene.objects.iter().find(|(_,o)| o.rows.is_some()
+                    && !o.visible.as_ref().is_some_and(|v| v.scalar(0.) <= 0.)) {
+                    return err(format!("settle cannot use instance set {p} as a collider. Use explicit copies or settle before adding the set"));
+                }
                 let mut paths: Vec<String> = match (map.remove("path"), map.remove("paths")) {
                     (Some(Value::String(p)), None) => vec![p],
                     (None, Some(Value::Array(a))) if !a.is_empty() && a.iter().all(|v| v.is_string()) => a.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect(),
@@ -665,10 +746,12 @@ impl Batch {
                         map.entry(k).or_insert(Value::Null);
                     }
                 } else if ["target", "azimuth", "elevation", "distance", "fill"].iter().any(|k| gives(k)) {
-                    for k in ["position", "lookAt"] {
+                    for k in ["position", "lookAt", "travel"] {
                         map.entry(k).or_insert(Value::Null);
                     }
                 }
+                if map.get("fov").is_some_and(|v| !v.is_null()) { map.entry("focalLengthMm").or_insert(Value::Null); }
+                if map.get("focalLengthMm").is_some_and(|v| !v.is_null()) { map.entry("fov").or_insert(Value::Null); }
                 let cam: Camera = patched(&old, map).map_err(|e| SceneError(format!("camera \"{name}\": {}", e.0)))?;
                 self.scene.cameras.insert(name, cam);
             }
@@ -714,6 +797,7 @@ pub fn apply(scene: &Scene, ops: &[Value]) -> Result<Applied> {
     for (i, op) in ops.iter().enumerate() {
         batch.apply(op).map_err(|e| if ops.len() > 1 { SceneError(format!("operation {} of {}: {} — nothing was changed", i + 1, ops.len(), e.0)) } else { e })?;
     }
+    super::program::compile(&mut batch.scene)?;
     // References are paths like any other: "/table/top" and "table/top" are the same object.
     let tidy = |name: &mut String| {
         if name != "ground" {
@@ -729,11 +813,12 @@ pub fn apply(scene: &Scene, ops: &[Value]) -> Result<Applied> {
         }
     }
     for cam in batch.scene.cameras.values_mut() {
+        if let Some(super::Focus::Path(path)) = &mut cam.focus { tidy(path); }
         for t in [&mut cam.target, &mut cam.look_at].into_iter().flatten() {
             match t {
                 Target::Path(p) => tidy(p),
                 Target::Paths(ps) => ps.iter_mut().for_each(tidy),
-                Target::Point(_) => {}
+                Target::Point(_) | Target::Animated(_) => {}
             }
         }
     }
@@ -789,7 +874,9 @@ fn read_history(file: &Path) -> Vec<Step> {
 pub fn record(scene_file: &Path, before: &Scene, ops: &[Value]) -> Result<()> {
     let file = history_file(scene_file);
     let mut steps = read_history(&file);
-    steps.push(Step { ops: ops.to_vec(), before: serde_json::to_value(before).expect("serializable") });
+    let mut source=before.clone();
+    super::program::source(&mut source);
+    steps.push(Step { ops: ops.to_vec(), before: serde_json::to_value(source).expect("serializable") });
     let excess = steps.len().saturating_sub(HISTORY_STEPS);
     steps.drain(..excess);
     std::fs::write(&file, serde_json::to_string(&steps).expect("serializable")).map_err(|e| SceneError(format!("cannot write {}: {e}", file.display())))
@@ -803,6 +890,7 @@ pub fn undo(scene_file: &Path) -> Result<(Scene, Vec<Value>, usize)> {
         return err(format!("nothing to undo: {} has no recorded steps", scene_file.display()));
     };
     let mut scene: Scene = serde_json::from_value(step.before).map_err(|e| SceneError(format!("the history file is damaged: {e}")))?;
+    super::program::compile(&mut scene)?;
     scene.dir = scene_file.parent().map(Path::to_path_buf).unwrap_or_default();
     std::fs::write(&file, serde_json::to_string(&steps).expect("serializable")).map_err(|e| SceneError(format!("cannot write {}: {e}", file.display())))?;
     Ok((scene, step.ops, steps.len()))

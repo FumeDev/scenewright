@@ -13,8 +13,15 @@
 //! meters · Y up · +Z toward the default camera · degrees · rotation applied as Y·X·Z ·
 //! colors as sRGB "#rrggbb" · an object's origin is the center of its shape's box.
 
+mod camera;
+mod drivers;
 pub mod eval;
+pub mod field;
+pub mod program;
+pub mod instances;
 pub mod export;
+pub mod lighting;
+pub mod material_mix;
 pub mod lower;
 pub mod mesh;
 pub mod ops;
@@ -91,6 +98,10 @@ pub struct Scene {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub objects: BTreeMap<String, Object>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub definitions: BTreeMap<String, program::Definition>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub materials: BTreeMap<String, Material>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cameras: BTreeMap<String, Camera>,
@@ -109,7 +120,7 @@ fn conventions() -> String {
 
 impl Default for Scene {
     fn default() -> Self {
-        Scene { scenewright: VERSION, conventions: conventions(), objects: BTreeMap::new(), materials: BTreeMap::new(), cameras: BTreeMap::new(), world: World::default(), render: Render::default(), dir: PathBuf::new() }
+        Scene { definitions: BTreeMap::new(), fields: BTreeMap::new(), scenewright: VERSION, conventions: conventions(), objects: BTreeMap::new(), materials: BTreeMap::new(), cameras: BTreeMap::new(), world: World::default(), render: Render::default(), dir: PathBuf::new() }
     }
 }
 
@@ -118,6 +129,24 @@ impl Default for Scene {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Object {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub drivers: BTreeMap<String, serde_json::Value>,
+    #[serde(skip)]
+    pub driven: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, serde_json::Value>,
+    #[serde(skip)]
+    pub generated: bool,
+    #[serde(skip)]
+    pub defined_shape: bool,
+    #[serde(skip)]
+    pub shape_source: Option<Shape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<instances::Instances>,
+    #[serde(skip)]
+    pub rows: Option<std::sync::Arc<Vec<instances::Row>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<Shape>,
     /// Where the origin is, in the parent's space (the world's, for a top-level object). May be keyframed.
@@ -280,6 +309,42 @@ pub enum Shape {
         #[serde(default, skip_serializing_if = "is_false")]
         flat: bool,
     },
+    /// The level set of a scalar field sampled on a centered grid. Smaller values are inside.
+    Isosurface {
+        field: serde_json::Value,
+        size: V3,
+        cells: u32,
+        #[serde(default)]
+        level: f64,
+    },
+    /// Sections normal to Z, optionally interpolated. A custom profile spans [-0.5,0.5].
+    Loft {
+        sections: Vec<mesh::Section>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<Vec<[f64; 2]>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sides: Option<u32>,
+        #[serde(default)]
+        interpolation: mesh::Interpolation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steps: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caps: Option<bool>,
+    },
+    /// A closed XY profile in meters transported along a three-dimensional path.
+    Sweep {
+        path: Vec<V3>,
+        profile: Vec<[f64; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        up: Option<V3>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caps: Option<bool>,
+    },
+    /// An ordered pipeline of typed operations applied to the source mesh.
+    Geometry {
+        source: Box<Shape>,
+        modifiers: Vec<mesh::Modifier>,
+    },
     /// Solids combined: `{ "op": "subtract", "from": {...}, "items": [...] }` with sphere, box,
     /// capsule, ellipsoid, union, intersect, subtract, offset, shell (`blend` rounds the joins).
     /// `cell` is the meshing grid in meters (default: 1/120 of its largest side).
@@ -321,6 +386,10 @@ impl Shape {
             Shape::Sheet { .. } => "sheet",
             Shape::Mesh { .. } => "mesh",
             Shape::Tube { .. } => "tube",
+            Shape::Isosurface { .. } => "isosurface",
+            Shape::Loft { .. } => "loft",
+            Shape::Sweep { .. } => "sweep",
+            Shape::Geometry { .. } => "geometry",
         }
     }
 }
@@ -357,6 +426,20 @@ pub enum MaterialRef {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Material {
+    /// Field-driven blend of two named opaque material parameter sets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix: Option<material_mix::Mix>,
+    /// An independent dielectric coat, over an opaque base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coat: Option<lighting::Coat>,
+    /// Include this shape when sampling emitters even when only a shader emits.
+    #[serde(default, rename = "sampleEmission", skip_serializing_if = "Option::is_none")]
+    pub sample_emission: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub channels: BTreeMap<String, serde_json::Value>,
+    /// Half the separation of the two height samples, in local meters.
+    #[serde(default, rename = "heightStep", skip_serializing_if = "Option::is_none")]
+    pub height_step: Option<f64>,
     /// A preset to start from: plastic, matte, metal, chrome, rubber, glossy, glass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
@@ -413,6 +496,7 @@ pub enum Target {
     Path(String),
     Point(V3),
     Paths(Vec<String>),
+    Animated(Signal),
 }
 
 /// What a camera keeps sharp.
@@ -421,6 +505,7 @@ pub enum Target {
 pub enum Focus {
     Distance(f64),
     Path(String),
+    Pull(Signal),
 }
 
 /// An orbit camera: a target, two angles and a distance — or how much of the frame the target fills.
@@ -446,6 +531,36 @@ pub struct Camera {
     /// Vertical field of view, degrees. Default 35.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fov: Option<Signal>,
+    /// Active sensor width and height in millimeters. Center cropped to output aspect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_mm: Option<[f64; 2]>,
+    /// Focal length in millimeters instead of vertical fov. May zoom over time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focal_length_mm: Option<Signal>,
+    /// Iris blade count. Omit for a circular aperture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aperture_blades: Option<u32>,
+    /// Exposure time, in seconds. Overrides render.shutter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shutter_seconds: Option<f64>,
+    /// Delay between the start of exposure at the sensor's top and bottom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling_readout_seconds: Option<f64>,
+    /// Horizontal scan groups. More groups reduce timing quantization at the cost of more ray acceleration updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readout_bands: Option<u32>,
+    /// Enable relative exposure from ISO, shutterSeconds and aperture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iso: Option<f64>,
+    /// Tracking time constant in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damping: Option<f64>,
+    /// World-space framing offset in meters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_offset: Option<V3>,
+    /// Translation of the camera stand over time, in meters. Used with position and lookAt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub travel: Option<Signal>,
     /// Instead of the angles: where the camera stands…
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<V3>,
@@ -467,6 +582,12 @@ pub struct Camera {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct World {
+    /// Incoming radiance over the sphere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<lighting::Environment>,
+    /// Spatially varying participating medium with inverse-metre coefficients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<lighting::Volume>,
     /// studio (default), soft, sunset, night.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lighting: Option<String>,
@@ -550,6 +671,9 @@ pub struct Render {
     /// Path tracer: motion blur, the share of a frame the shutter is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutter: Option<f64>,
+    /// Sampling intervals per video frame when flattening nested transforms.
+    #[serde(default, rename = "motionSubsteps", skip_serializing_if = "Option::is_none")]
+    pub motion_substeps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure: Option<f64>,
     /// What a real lens and sensor add: `{ vignette, grain, bloom }`, each 0–1.
@@ -570,6 +694,15 @@ pub struct Lens {
     /// Light bleeding around the brightest things. 0.3 is gentle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bloom: Option<f64>,
+    /// Radial distortion coefficient in screen coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distortion: Option<f64>,
+    /// Red/blue radial shift at unit radius.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispersion: Option<f64>,
+    /// Per-channel linear sensor gains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<[f64; 3]>,
 }
 
 impl Render {
@@ -630,16 +763,18 @@ impl Scene {
     }
 
     pub fn parse(text: &str) -> Result<Scene> {
-        let scene: Scene = serde_json::from_str(text).map_err(|e| SceneError(explain_serde(&e.to_string())))?;
+        let mut scene: Scene = serde_json::from_str(text).map_err(|e| SceneError(explain_serde(&e.to_string())))?;
         if scene.scenewright != VERSION {
             return err(format!("this is scene format {} and this engine reads format {VERSION}", scene.scenewright));
         }
+        program::compile(&mut scene)?;
         Ok(scene)
     }
 
     /// The file's text: keys sorted, one value per line, stable — so two versions diff cleanly.
     pub fn to_text(&self) -> String {
         let mut s = self.clone();
+        program::source(&mut s);
         s.conventions = conventions();
         let mut text = String::new();
         write_value(&serde_json::to_value(&s).expect("a scene is always serializable"), 0, &mut text);
@@ -726,6 +861,8 @@ impl Scene {
                 }
             }
         }
+        lighting::environment(self)?;
+        lighting::medium(self)?;
         if let Some(l) = &self.world.lighting {
             if !LIGHTING_PRESETS.contains(&l.as_str()) {
                 return err(format!("world.lighting: unknown preset \"{l}\"{}", hint(l, LIGHTING_PRESETS.iter().copied())));
@@ -785,7 +922,19 @@ impl Scene {
         if !(r.duration() >= 0.0 && r.duration() <= 3600.0) {
             return err(format!("render.duration is seconds, 0 (a still) to 3600, got {}", r.duration()));
         }
+        if r.shutter.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
+            return err("render.shutter is the open fraction of one frame, from 0 to 1");
+        }
+        if r.motion_substeps.is_some_and(|v| !(1..=32).contains(&v)) {
+            return err("render.motionSubsteps must be 1 to 32");
+        }
         if let Some(l) = &r.lens {
+            if l.distortion.is_some_and(|v| v.abs() > 0.5) || l.dispersion.is_some_and(|v| v.abs() > 0.1) {
+                return err("render.lens.distortion must be within ±0.5 and dispersion within ±0.1");
+            }
+            if l.balance.is_some_and(|v| v.iter().any(|&x| !(0.0..=16.0).contains(&x))) {
+                return err("render.lens.balance requires three gains from 0 to 16");
+            }
             for (name, v) in [("vignette", l.vignette), ("grain", l.grain), ("bloom", l.bloom)] {
                 if v.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
                     return err(format!("render.lens.{name} is 0 to 1, got {}", v.unwrap_or(0.0)));
@@ -908,6 +1057,10 @@ impl Scene {
                 Target::Path(p) => vec![p],
                 Target::Paths(ps) => ps.iter().collect(),
                 Target::Point(_) => vec![],
+                Target::Animated(s) => {
+                    check_signal(&what(field), s, &[3])?;
+                    vec![]
+                }
             };
             if matches!(t, Target::Paths(ps) if ps.is_empty()) {
                 return err(format!("{}: an empty list; leave it out to frame everything", what(field)));
@@ -919,6 +1072,7 @@ impl Scene {
             }
             Ok(())
         };
+        camera::validate(cam, self.render.fps(), &what)?;
         if let Some(t) = &cam.target {
             check_target("target", t)?;
         }
@@ -1031,7 +1185,7 @@ fn validate_shape(path: &str, shape: &Shape) -> Result<()> {
                 positive("height", *h)?;
             }
         }
-        Shape::Sheet { .. } | Shape::Mesh { .. } | Shape::Tube { .. } => {
+        Shape::Sheet { .. } | Shape::Mesh { .. } | Shape::Tube { .. } | Shape::Isosurface { .. } | Shape::Loft { .. } | Shape::Sweep { .. } | Shape::Geometry { .. } => {
             mesh::build(shape).map_err(|e| SceneError(format!("\"{path}\".shape ({}): {e}", shape.kind())))?;
         }
         Shape::Solid { tree, cell } => {
@@ -1045,6 +1199,15 @@ fn validate_shape(path: &str, shape: &Shape) -> Result<()> {
 }
 
 fn validate_material(what: &str, m: &Material) -> Result<()> {
+    if m.height_step.is_some() && !m.channels.contains_key("height") {
+        return err(format!("{what}.heightStep needs channels.height"));
+    }
+    if let Some(coat) = &m.coat {
+        coat.validate(what)?;
+        if m.channels.contains_key("transmission") || m.transmission.as_ref().map(|s| s.is_animated() || s.scalar(0.0) > 0.).unwrap_or(m.base.as_deref() == Some("glass")) || m.scatter.unwrap_or_default() > 0. {
+            return err(format!("{what}.coat requires an opaque base without volume scattering"));
+        }
+    }
     if let Some(b) = &m.base {
         if !MATERIAL_PRESETS.contains(&b.as_str()) {
             return err(format!("{what}.base: unknown preset \"{b}\"{}", hint(b, MATERIAL_PRESETS.iter().copied())));
@@ -1191,19 +1354,18 @@ pub fn explain_serde(msg: &str) -> String {
     msg.replace("data did not match any variant of untagged enum Signal", "expected a number, [x, y, z], or keyframes { \"keys\": [[time, value, \"ease\"], …] }")
         .replace("data did not match any variant of untagged enum MaterialRef", "a material is a name (\"oak\", \"chrome\") or { base, color, roughness, metallic, emissive, transmission, ior }")
         .replace("data did not match any variant of untagged enum Radius", "radius is one number (meters), or a list with one per point of the path")
-        .replace("data did not match any variant of untagged enum Focus", "focus is an object's path (\"mug\") or meters from the camera")
+        .replace("data did not match any variant of untagged enum Focus", "focus is an object's path (\"mug\") or a distance in meters (may be keyframed)")
         .replace("data did not match any variant of untagged enum Target", "expected an object path (\"table\"), a list of paths, or a point [x, y, z]")
 }
 
-/// A number as short as it can be said: 2 not 2.0, 0.725 not 0.7250000000000001.
+/// Keep enough precision to recover procedural inputs, even at sub-nanometer scales.
 fn number(n: &serde_json::Number) -> String {
-    match n.as_f64() {
-        Some(f) if n.is_f64() => {
-            let r = (f * 1e9).round() / 1e9;
-            if r.fract() == 0.0 && r.abs() < 1e15 { format!("{}", r as i64) } else { format!("{r}") }
+    if n.is_f64() {
+        if let Some(f) = n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 1e15) {
+            return (f as i64).to_string();
         }
-        _ => n.to_string(),
     }
+    n.to_string()
 }
 
 /// Fields in the order a reader wants them: what a thing is, then where, then how it looks.

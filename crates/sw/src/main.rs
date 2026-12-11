@@ -42,6 +42,8 @@ use scenewright::script::{run_script, ScriptOutput};
 use scenewright::sink::{Present, Quality, VideoSink};
 
 mod scene_cmd;
+mod query;
+mod explain;
 mod serve;
 
 #[derive(Parser)]
@@ -85,6 +87,9 @@ struct Common {
     /// Scene files: every object in a flat color of its own (to tell parts apart)
     #[arg(long)]
     clay: bool,
+    /// Show an unlit scene surface diagnostic
+    #[arg(long, value_parser=["normals","albedo","roughness","metallic","depth","uv","curvature","emission"], conflicts_with_all=["clay","pathtrace"])]
+    pass: Option<String>,
     /// Scene files: picture size, WIDTHxHEIGHT, instead of the scene's render.size
     #[arg(long)]
     size: Option<String>,
@@ -100,14 +105,14 @@ impl Common {
     /// A scene file is drawn by a small film made for it (see `scene_cmd::scene_film`): from here on, that film is the script.
     fn prepare(&mut self, looks: Option<&[String]>) -> Result<()> {
         if !scene_cmd::is_scene(&self.script) {
-            let flag = [("--camera", self.camera.is_some()), ("--look", self.look.is_some()), ("--pathtrace", self.pathtrace), ("--clay", self.clay), ("--size", self.size.is_some()), ("--hide", !self.hide.is_empty())].into_iter().find(|f| f.1);
+            let flag = [("--camera", self.camera.is_some()), ("--look", self.look.is_some()), ("--pathtrace", self.pathtrace), ("--clay", self.clay), ("--pass", self.pass.is_some()), ("--size", self.size.is_some()), ("--hide", !self.hide.is_empty())].into_iter().find(|f| f.1);
             if let Some((name, _)) = flag {
                 anyhow::bail!("{name} is for scene files (NAME.scene.json); {} is a script, which chooses these itself", self.script.display());
             }
             anyhow::ensure!(looks.is_none(), "`sw view` shows scene files (NAME.scene.json); for a script use `sw frame` or `sw sheet`");
             return Ok(());
         }
-        let flags = scene_cmd::ViewFlags { camera: self.camera.clone(), look: self.look.clone(), pathtrace: self.pathtrace, realtime: self.realtime, clay: self.clay, size: self.size.clone(), samples: None, hide: self.hide.clone() };
+        let flags = scene_cmd::ViewFlags { camera: self.camera.clone(), look: self.look.clone(), pathtrace: self.pathtrace, realtime: self.realtime, clay: self.clay, pass:self.pass.clone(), size: self.size.clone(), samples: None, hide: self.hide.clone() };
         let film = scene_cmd::scene_film(&self.script, &flags, looks)?;
         self.scene = Some(std::mem::replace(&mut self.script, film));
         Ok(())
@@ -207,6 +212,38 @@ enum Cmd {
     },
     /// List the operations `sw do` takes, with an example of each
     Ops,
+    /// Explain a pixel using actual rasterized material properties before lens effects
+    Explain {
+        file:PathBuf,
+        #[arg(long)] pixel:String,
+        #[arg(long)] camera:Option<String>,
+        #[arg(long,default_value_t=0.0)] at:f64,
+    },
+    /// Query the closest point of a scene object at rest (world metres)
+    Query {
+        file:PathBuf,
+        path:String,
+        #[arg(long, allow_hyphen_values=true)] at:String,
+    },
+    /// Evaluate a named scene field at a local X,Y,Z coordinate
+    Evaluate {
+        file: PathBuf, field: String,
+        #[arg(long, allow_hyphen_values=true)] at:String,
+        #[arg(long, default_value="0,1,0", allow_hyphen_values=true)] normal:String,
+        #[arg(long, default_value="0,0", allow_hyphen_values=true)] uv:String,
+        #[arg(long, default_value_t=0.0)] time:f64,
+    },
+    /// Seeded, area-weighted local samples with normals and UV coordinates
+    Sample {
+        file: PathBuf, path:String,
+        #[arg(long, default_value_t=10)] points:usize,
+        #[arg(long, default_value_t=0)] seed:u64,
+    },
+    /// Report the compiled geometry, material bindings and field dependencies
+    Analyze {
+        file:PathBuf,
+        path:Option<String>,
+    },
     /// A picture of a scene: from its camera, another (--camera), a fixed look (--look top), or
     /// several looks in one captioned picture (--looks front,right,top,persp)
     View {
@@ -1420,7 +1457,19 @@ fn audio(common: &Common, out: Option<&str>) -> Result<()> {
 }
 
 fn lib_dir() -> PathBuf {
-    std::env::var_os("SW_LIB").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lib"))
+    if let Some(lib) = std::env::var_os("SW_LIB") {
+        return PathBuf::from(lib);
+    }
+    // Keep a checkout portable when its release binary moves with the source.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(target) = exe.ancestors().nth(2).filter(|p| p.ends_with("target")) {
+            let lib = target.join("../lib");
+            if lib.join("scenewright/index.ts").is_file() {
+                return lib;
+            }
+        }
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lib")
 }
 
 /// Find a TypeScript checker: node_modules/.bin above the script or the library, then PATH.
@@ -1650,6 +1699,16 @@ fn check(common: &Common, no_types: bool, strict: bool) -> Result<()> {
             }
             None => println!("types     skipped (no tsgo/tsc found; `npm i -D @typescript/native-preview` enables it)"),
         }
+    }
+
+    if common.scene.is_none() && common.script.to_string_lossy().ends_with(".ops.ts") {
+        anyhow::ensure!(!failed, "scene program has {type_errors} type error(s)");
+        let ops = scenewright::script::run_operations(&common.script)?;
+        let batch = ops.as_array().context("expected a scene operation array")?;
+        let built = scenewright::scene::ops::apply(&Default::default(), batch)
+            .context("checking a complete build against an empty scene. For a partial batch use sw do FILE --dry-run -f BATCH")?;
+        println!("program   ok — {} operations, {} resolved objects. Use sw check on the saved scene to check rendering.", batch.len(), built.scene.objects.len());
+        return Ok(());
     }
 
     let mut engine = engine_for(common, Some(4))?;
@@ -2097,7 +2156,7 @@ fn export_cmd(element: &Path, out: &Path) -> Result<()> {
 /// compare outlines.
 fn shape_cmd(element: &Path, out: &str, reference: Option<&Path>, view: &str, facet: f64, no_check: bool) -> Result<()> {
     let temp = element_film(element, &format!("shapeSheet(make as any, {{ silhouette: {view:?}, facet: {facet}, check: {} }})", !no_check))?;
-    let common = Common { script: temp.clone(), scale: 1.0, samples: None, realtime: true, no_overrides: true, fast: false, software_rays: false, camera: None, look: None, pathtrace: false, clay: false, size: None, hide: vec![], scene: None };
+    let common = Common { script: temp.clone(), scale: 1.0, samples: None, realtime: true, no_overrides: true, fast: false, software_rays: false, camera: None, look: None, pathtrace: false, clay: false, pass:None, size: None, hide: vec![], scene: None };
     let result = (|| -> Result<()> {
         let t = Instant::now();
         let mut s = open(&common)?;
@@ -2265,6 +2324,11 @@ fn main() -> ExitCode {
         Cmd::Measure { file, a, b, json } => scene_cmd::measure_cmd(file, a, b, *json),
         Cmd::Undo { file } => scene_cmd::undo_cmd(file),
         Cmd::Log { file, json } => scene_cmd::log_cmd(file, *json),
+        Cmd::Explain{file,pixel,camera,at}=>explain::run(file,pixel,camera,*at),
+        Cmd::Query{file,path,at}=>query::query_cmd(file,path,at),
+        Cmd::Evaluate{file,field,at,normal,uv,time}=>scene_cmd::evaluate_cmd(file,field,at,normal,uv,*time),
+        Cmd::Sample{file,path,points,seed}=>scene_cmd::sample_cmd(file,path,*points,*seed),
+        Cmd::Analyze{file,path}=>scene_cmd::analyze_cmd(file,path.as_deref()),
         Cmd::Ops => {
             scene_cmd::ops_cmd();
             Ok(())

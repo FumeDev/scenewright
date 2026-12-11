@@ -8,6 +8,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{Shape, V3};
+mod pipeline;
+mod query;
+pub use query::{closest, SurfaceQuery};
+pub use pipeline::{sample_shape, Interpolation, Modifier, Section, SurfaceSample};
 
 /// Triangles as the renderers take them: 8 numbers per vertex (x, y, z, u, nx, ny, nz, v), centered on the middle of their box.
 pub struct Built {
@@ -263,7 +267,7 @@ fn tube(path: &[V3], radii: &[f64], smooth: bool, sides: usize, key: String) -> 
 
 /// The triangles of a sheet or mesh shape (`None` for every other kind). Built once per description.
 pub fn build(shape: &Shape) -> Result<Option<Arc<Built>>, String> {
-    if !matches!(shape, Shape::Sheet { .. } | Shape::Mesh { .. } | Shape::Tube { .. }) {
+    if !matches!(shape, Shape::Sheet { .. } | Shape::Mesh { .. } | Shape::Tube { .. } | Shape::Isosurface { .. } | Shape::Loft { .. } | Shape::Sweep { .. } | Shape::Geometry { .. }) {
         return Ok(None);
     }
     use std::hash::{Hash, Hasher};
@@ -345,9 +349,30 @@ pub fn build(shape: &Shape) -> Result<Option<Arc<Built>>, String> {
                 finish(positions.clone(), n, (0..positions.len()).map(uv).collect(), triangles.clone(), key)?
             }
         }
+        Shape::Isosurface { .. } | Shape::Loft { .. } | Shape::Sweep { .. } | Shape::Geometry { .. } => pipeline::compile(shape, key)?,
         _ => unreachable!(),
     };
     let built = Arc::new(built);
     BUILT.with(|m| m.borrow_mut().insert(text, built.clone()));
     Ok(Some(built))
+}
+
+/// A subdivision level halves the maximum edge length of a linear triangle.
+/// Use the projected diameter as a conservative initial edge estimate. Fall back
+/// to the full mesh if fewer samples miss a feature entirely or change bounds.
+pub(super) fn for_view(shape: &Shape, pixels: f64, full: Arc<Built>) -> Arc<Built> {
+    let Shape::Geometry { modifiers, source } = shape else { return full };
+    let mut coarse = modifiers.clone();
+    for m in &mut coarse {
+        if let Modifier::Subdivide { levels, pixel_size: Some(size), .. } = m {
+            *levels = (*levels).min((pixels / *size).log2().ceil().max(1.) as u32);
+        }
+    }
+    if &coarse == modifiers { return full; }
+    let shape = Shape::Geometry { modifiers: coarse, source: source.clone() };
+    let Ok(Some(reduced)) = build(&shape) else { return full };
+    if (0..3).any(|i| (full.size[i] - reduced.size[i]).abs() > full.size[i] * 1e-6 + 1e-7) {
+        return full;
+    }
+    reduced
 }

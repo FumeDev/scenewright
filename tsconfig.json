@@ -11,6 +11,7 @@
     "allowImportingTsExtensions": true,
     "paths": {
       "scenewright": ["./lib/scenewright/index.ts"],
+      "scenewright/scene": ["./lib/scenewright/scene.ts"],
       "scenewright/std": ["./lib/scenewright/std.ts"],
       "scenewright/stage": ["./lib/scenewright/stage.ts"],
       "scenewright/trace": ["./lib/scenewright/trace.ts"],

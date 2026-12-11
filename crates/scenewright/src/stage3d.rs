@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::diag::{Diagnostic, Site};
 use crate::exec::{Engine, Program};
-use crate::graph::{ObjectMeta, Signal, StageMeta};
+use crate::graph::{ObjectMeta, RoundBound, Signal, StageMeta};
 use crate::perceive::capture;
 
 type V3 = [f64; 3];
@@ -542,6 +542,30 @@ struct Obb {
     c: V3,
     axes: [V3; 3],
     half: V3,
+    round: RoundBound,
+}
+
+impl Obb {
+    // Projection onto an arbitrary axis. Rotation around the axis of a round
+    // object must not turn its box corners into a collision.
+    fn extent(&self, axis: V3) -> f64 {
+        let [x,y,z] = [0,1,2].map(|k| self.half[k] * dot(self.axes[k], axis));
+        match self.round {
+            RoundBound::Box => x.abs() + y.abs() + z.abs(),
+            RoundBound::Cylinder => (x*x + z*z).sqrt() + y.abs(),
+            RoundBound::Sphere => (x*x + y*y + z*z).sqrt(),
+        }
+    }
+    fn contains(&self, p: V3) -> bool {
+        if self.half.iter().any(|v| *v <= 0.0) { return false; }
+        let d = sub(p,self.c);
+        let [x,y,z] = [0,1,2].map(|k| dot(d,self.axes[k]) / self.half[k]);
+        match self.round {
+            RoundBound::Box => x.abs() < 1.0 && y.abs() < 1.0 && z.abs() < 1.0,
+            RoundBound::Cylinder => x*x + z*z < 1.0 && y.abs() < 1.0,
+            RoundBound::Sphere => x*x + y*y + z*z < 1.0,
+        }
+    }
 }
 
 fn obb_of(o: &ObjectMeta, t: f64) -> Obb {
@@ -550,6 +574,7 @@ fn obb_of(o: &ObjectMeta, t: f64) -> Obb {
     let mid = [(lo[0] + hi[0]) / 2.0 * scale[0], (lo[1] + hi[1]) / 2.0 * scale[1], (lo[2] + hi[2]) / 2.0 * scale[2]];
     let r = rotate(mid, rot);
     Obb {
+        round: o.round,
         c: [r[0] + o.position[0] + offset[0], r[1] + o.position[1] + offset[1], r[2] + o.position[2] + offset[2]],
         axes: [rotate([1.0, 0.0, 0.0], rot), rotate([0.0, 1.0, 0.0], rot), rotate([0.0, 0.0, 1.0], rot)],
         half: [(hi[0] - lo[0]) / 2.0 * scale[0].abs(), (hi[1] - lo[1]) / 2.0 * scale[1].abs(), (hi[2] - lo[2]) / 2.0 * scale[2].abs()],
@@ -573,8 +598,8 @@ fn penetration(a: &Obb, b: &Obb) -> f64 {
     }
     let mut least = f64::MAX;
     for ax in axes {
-        let ra: f64 = (0..3).map(|k| a.half[k] * dot(a.axes[k], ax).abs()).sum();
-        let rb: f64 = (0..3).map(|k| b.half[k] * dot(b.axes[k], ax).abs()).sum();
+        let ra = a.extent(ax);
+        let rb = b.extent(ax);
         let overlap = ra + rb - dot(d, ax).abs();
         if overlap <= 0.0 {
             return 0.0;
@@ -586,7 +611,7 @@ fn penetration(a: &Obb, b: &Obb) -> f64 {
 
 /// The world box around an oriented box.
 fn aabb(b: &Obb) -> (V3, V3) {
-    let e: V3 = std::array::from_fn(|a| (0..3).map(|k| (b.axes[k][a] * b.half[k]).abs()).sum::<f64>());
+    let e = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]].map(|axis| b.extent(axis));
     ([b.c[0] - e[0], b.c[1] - e[1], b.c[2] - e[2]], [b.c[0] + e[0], b.c[1] + e[1], b.c[2] + e[2]])
 }
 
@@ -705,10 +730,7 @@ pub fn motion_findings(graph: &crate::graph::Graph) -> (Vec<Diagnostic>, Vec<Mom
                     s.rides && t >= s.start - 1e-9 && t < end && s.subject.as_deref().is_some_and(|sub| o.id.split('.').next() == Some(sub))
                 });
                 let (c, _, _) = Cam::new(stage, t);
-                let inside = !riding && boxes[f][k].as_ref().is_some_and(|b| {
-                    let d = sub(c.eye, b.c);
-                    (0..3).all(|a| dot(d, b.axes[a]).abs() < b.half[a])
-                });
+                let inside = !riding && boxes[f][k].as_ref().is_some_and(|b| b.contains(c.eye));
                 match (inside, &mut run) {
                     (true, Some((_, b))) => *b = f,
                     (true, None) => run = Some((f, f)),

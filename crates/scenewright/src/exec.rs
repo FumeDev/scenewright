@@ -62,10 +62,49 @@ struct Live {
 /// or 1% of a color — nothing a viewer could see as blur.
 const STILL: f64 = 0.01;
 
-/// Whether a signal changes by more than STILL between `t0` and `t1` (looked at the ends and middle).
+/// Test the ends, middle and interior knots. A point on a spinning object
+/// may return to the same place at all three regular probe times.
 fn moves(sig: &Signal, t0: f64, t1: f64) -> bool {
+    if matches!(sig, Signal::Const(_)) {
+        return false;
+    }
     let (a, m, b) = (sig.eval(t0), sig.eval((t0 + t1) / 2.0), sig.eval(t1));
-    a.iter().zip(&m).chain(a.iter().zip(&b)).any(|(x, y)| (x - y).abs() > STILL)
+    if a.iter().zip(&m).chain(a.iter().zip(&b)).any(|(x, y)| (x - y).abs() > STILL) {
+        return true;
+    }
+    match sig {
+        Signal::Sampled { sampled, rate, start, dims } => {
+            // Only look within this shutter, regardless of the film's length.
+            let d = (*dims).max(1);
+            let first = ((t0 - start) * rate).ceil() as usize;
+            let end = (((t1 - start) * rate).ceil() as usize).min(sampled.len() / d);
+            (first..end).any(|i| a.iter().zip(&sampled[i * d..]).any(|(x, y)| (*x - *y as f64).abs() > STILL))
+        }
+        Signal::Keys { keys, r#loop } => {
+            // Once a loop wraps, original key times no longer bound the interval.
+            if *r#loop != crate::graph::Loop::None && keys.last().is_some_and(|last| t1 > last.0) {
+                return true;
+            }
+            let first = keys.partition_point(|k| k.0 <= t0);
+            keys[first..].iter().take_while(|k| k.0 < t1)
+                .any(|k| (0..a.len().min(k.1.len())).any(|i| (a[i] - k.1.get(i)).abs() > STILL))
+        }
+        Signal::Const(_) => false,
+    }
+}
+
+#[test]
+fn shutter_detects_motion_between_coincident_probes() {
+    let orbit = Signal::Sampled {
+        sampled: vec![0., 0., 1., 0., 0., 0., -1., 0., 0., 0.],
+        start: 2.0, rate: 240.0, dims: 2,
+    };
+    assert!(moves(&orbit, 2.0, 2.0 + 1.0 / 60.0));
+    assert!(!moves(&orbit, 1.0, 2.0));
+    assert!(!moves(&orbit, 2.1, 2.2));
+    let pulse: Signal = serde_json::from_str(r#"{"keys":[[0,0],[0.001,1],[0.002,0]]}"#).unwrap();
+    assert!(moves(&pulse, 0.0, 1.0 / 60.0));
+    assert!(!moves(&pulse, 1.0, 2.0));
 }
 
 impl Live {
@@ -245,6 +284,9 @@ impl World {
         self.update(gpu, (t0 + t1) / 2.0);
         let moving = (0..self.rows.len())
             .filter(|&k| {
+                // Several revolutions may put the matrix at the same angle at
+                // all three probe times. Keep it in sync with the live ray buffer.
+                if self.rows[k].2.iter().any(|sig| moves(sig, t0, t1)) { return true; }
                 let (a, m, b) = (self.instance(k, t0), self.instance(k, (t0 + t1) / 2.0), self.instance(k, t1));
                 a.iter().zip(&m).chain(a.iter().zip(&b)).any(|(x, y)| ((x - y).abs() as f64) > STILL || (x.is_nan() != y.is_nan()))
             })
@@ -268,6 +310,8 @@ struct Accum {
     copy_bind: wgpu::BindGroup,
     samples: u32,
     shutter: f64,
+    rolling_readout: f64,
+    readout_bands: u32,
     /// Live buffers this node reads: (node index, buffer handle).
     live: Vec<(usize, wgpu::Buffer)>,
     /// How many horizontal bands each pass is drawn in. A pass that keeps the GPU busy for long
@@ -277,7 +321,19 @@ struct Accum {
     pass_seconds: f64,
 }
 
+/// Per-device cache. Both keys use full content equality. A live row or a writable
+/// storage binding must always have its own allocation, including across reloads.
+#[derive(Default)]
+struct Reuse {
+    kernels: HashMap<(KernelKind,String),CompiledKernel>,
+    buffers: HashMap<Vec<u8>,wgpu::Buffer>,
+    bytes: usize,
+    kernel_hits: usize,
+    buffer_hits: usize,
+}
+
 pub struct Engine {
+    reuse: Reuse,
     pub gpu: Gpu,
     /// Upper limit on `samples` of multi-sample kernels (previews and checks lower it).
     pub max_samples: Option<u32>,
@@ -298,6 +354,11 @@ impl Engine {
     pub fn new() -> Result<Self> {
         let gpu = Gpu::new()?;
         Ok(Self::with_gpu(gpu, Fonts::new()))
+    }
+
+    /// Cumulative kernel cache hits, immutable buffer hits and retained upload bytes.
+    pub fn reuse_stats(&self) -> (usize,usize,usize) {
+        (self.reuse.kernel_hits,self.reuse.buffer_hits,self.reuse.bytes)
     }
 
     pub fn with_gpu(gpu: Gpu, fonts: Fonts) -> Self {
@@ -328,7 +389,7 @@ impl Engine {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Self { gpu, max_samples: None, sample_one_pixel: false, describe: false, fonts, vello: None, linear, nearest, shadow, repeat }
+        Self { reuse:Reuse::default(), gpu, max_samples: None, sample_one_pixel: false, describe: false, fonts, vello: None, linear, nearest, shadow, repeat }
     }
 
     /// Rasterize a vector scene to straight-alpha sRGB RGBA8 bytes (used for contact sheets).
@@ -452,7 +513,7 @@ impl Rt {
 /// Things loaded from disk before any GPU resource is made, so failures become diagnostics.
 enum Loaded {
     Clip(Box<ClipDecoder>),
-    Picture(u32, u32, Vec<u8>),
+    Picture(crate::media::PictureTexture),
     Vector(Vec<Prepared>),
 }
 
@@ -671,8 +732,20 @@ impl Program {
                 _ => continue,
             };
             let t = Instant::now();
-            match compile_kernel(&kind, node.kind.kernel().unwrap()) {
-                Ok(k) => kernels[i] = Some(k),
+            let source = node.kind.kernel().unwrap();
+            let key = (kind.clone(), source.code.clone());
+            if let Some(hit) = engine.reuse.kernels.get(&key) {
+                engine.reuse.kernel_hits += 1;
+                kernels[i] = Some(hit.clone());
+                build_ms[i] += t.elapsed().as_secs_f64() * 1e3;
+                continue;
+            }
+            match compile_kernel(&kind, source) {
+                Ok(k) => {
+                    if engine.reuse.kernels.len() >= 128 { engine.reuse.kernels.clear(); }
+                    if source.code.len() < 256 * 1024 { engine.reuse.kernels.insert(key, k.clone()); }
+                    kernels[i] = Some(k);
+                },
                 Err(ds) => diags.extend(ds.into_iter().map(|d| {
                     let d = d.note(format!("in {} node {:?}", node.kind.name(), node.id));
                     Diagnostic { stack: node.stack.clone(), ..d }
@@ -894,8 +967,8 @@ impl Program {
                     Ok(d) => loaded[i] = Some(Loaded::Clip(Box::new(d))),
                     Err(e) => diags.push(node_err(node, format!("{e:#}"))),
                 },
-                NodeKind::Picture(p) => match crate::media::load_picture(std::path::Path::new(&p.src)) {
-                    Ok((w, h, data)) => loaded[i] = Some(Loaded::Picture(w, h, data)),
+                NodeKind::Picture(p) => match crate::media::load_picture_texture(std::path::Path::new(&p.src)) {
+                    Ok(tex) => loaded[i] = Some(Loaded::Picture(tex)),
                     Err(e) => diags.push(node_err(node, format!("{e:#}"))),
                 },
                 NodeKind::Vector(v) => {
@@ -1025,17 +1098,31 @@ impl Program {
                 NodeKind::Buffer(b) => {
                     let (stride, runtime_array, _) = &strides[&i];
                     let bytes = if *runtime_array { b.count * *stride as u64 } else { *stride as u64 };
-                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some(&node.id),
-                        size: bytes.max(4).div_ceil(4) * 4,
-                        // (Any buffer may hold a moving mesh's corners for the ray-tracing hardware.)
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST | if engine.gpu.ray_query { wgpu::BufferUsages::BLAS_INPUT } else { wgpu::BufferUsages::empty() },
-                        mapped_at_creation: false,
-                    });
                     let init = buffer_bytes.remove(&i);
-                    if let Some(data) = &init {
-                        engine.gpu.queue.write_buffer(&buffer, 0, data);
-                    }
+                    let immutable = init.as_ref().filter(|data| !written[i] && live[i].is_none()
+                        && b.rays.is_none() && data.len() >= 64 && data.len() <= 32 << 20);
+                    let buffer = if let Some(hit) = immutable.and_then(|v|engine.reuse.buffers.get(v)) {
+                        engine.reuse.buffer_hits += 1;
+                        hit.clone()
+                    } else {
+                        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some(&node.id),
+                            size: bytes.max(4).div_ceil(4) * 4,
+                            // (Any buffer may hold a moving mesh's corners for the ray-tracing hardware.)
+                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST | if engine.gpu.ray_query { wgpu::BufferUsages::BLAS_INPUT } else { wgpu::BufferUsages::empty() },
+                            mapped_at_creation: false,
+                        });
+                        if let Some(data) = &init { engine.gpu.queue.write_buffer(&buffer, 0, data); }
+                        if let Some(data) = immutable {
+                            if engine.reuse.bytes + data.len() > 128 << 20 || engine.reuse.buffers.len() >= 4096 {
+                                engine.reuse.buffers.clear();
+                                engine.reuse.bytes = 0;
+                            }
+                            engine.reuse.bytes += data.len();
+                            engine.reuse.buffers.insert(data.clone(), buffer.clone());
+                        }
+                        buffer
+                    };
                     if let Some(l) = &mut live[i] {
                         l.write(&engine.gpu, &buffer, 0.0);
                     }
@@ -1116,8 +1203,9 @@ impl Program {
                     Rt::Clip { tex: Tex { texture, view, logical, format }, planes, convert, convert_bind, decoder, at: c.at.clone() }
                 }
                 NodeKind::Picture(_) => {
-                    let Some(Loaded::Picture(w, h, data)) = loaded[i].take() else { unreachable!() };
-                    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+                    let Some(Loaded::Picture(tex)) = loaded[i].take() else { unreachable!() };
+                    let (w, h, data) = (tex.width, tex.height, tex.bytes);
+                    let format = if tex.hdr { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba8UnormSrgb };
                     let texture = device.create_texture(&wgpu::TextureDescriptor {
                         label: Some(&node.id),
                         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -1131,7 +1219,7 @@ impl Program {
                     engine.gpu.queue.write_texture(
                         texture.as_image_copy(),
                         &data,
-                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * if tex.hdr { 8 } else { 4 }), rows_per_image: Some(h) },
                         texture.size(),
                     );
                     let view = texture.create_view(&Default::default());
@@ -1448,7 +1536,7 @@ impl Program {
                             let tex = tex.unwrap();
                             let layers: Vec<(String, Tex)> = k.outputs.iter().skip(1).map(|name| (name.clone(), make_tex(&im.target, &format!("{}#{name}", node.id)))).collect();
                             let pipeline = render_pipeline(None, wgpu::PrimitiveTopology::TriangleList, Some(tex.format), None, None, 1);
-                            let acc = (im.samples > 1).then(|| {
+                            let acc = (im.samples > 1 || im.rolling_readout > 0.0).then(|| {
                                 // Samples add up in a float target: 32-bit where the GPU can blend it.
                                 let format = if engine.gpu.float32_blend { wgpu::TextureFormat::Rgba32Float } else { wgpu::TextureFormat::Rgba16Float };
                                 let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1512,7 +1600,9 @@ impl Program {
                                         live_inputs.push((j, buffer.clone()));
                                     }
                                 }
-                                Accum { view, layer_views, layer_copies, pipeline, copy, copy_bind, samples: im.samples, shutter: im.shutter, live: live_inputs, bands: 1, pass_seconds: 0.0 }
+                                Accum { view, layer_views, layer_copies, pipeline, copy, copy_bind, samples: im.samples, shutter: im.shutter,
+                                    rolling_readout: im.rolling_readout, readout_bands: im.readout_bands.unwrap_or(32).clamp(2,8192),
+                                    live: live_inputs, bands: 1, pass_seconds: 0.0 }
                             });
                             Rt::Image { k: krt, pipeline, tex, layers, prev, acc }
                         }
@@ -2217,8 +2307,9 @@ impl Program {
                     let n = acc.samples.min(engine.max_samples.unwrap_or(u32::MAX)).max(1);
                     let (mut queued, mut since) = (0u32, Instant::now());
                     // Once per frame, find what moves across the shutter; only that is updated per sample.
-                    if acc.shutter != 0.0 {
-                        let (t0, t1) = (time, time + acc.shutter / fps);
+                    let timed = acc.shutter != 0.0 || acc.rolling_readout != 0.0;
+                    if timed {
+                        let (t0, t1) = (time, time + (acc.shutter + acc.rolling_readout) / fps);
                         for (j, buffer) in &acc.live {
                             if let Some(l) = &mut self.live[*j] {
                                 l.begin_shutter(&engine.gpu, buffer, t0, t1);
@@ -2228,23 +2319,35 @@ impl Program {
                             }
                         }
                     }
+                    let (width, height) = (tex.texture.width(), tex.texture.height());
+                    // Scan timing must not depend on dynamic GPU load balancing.
+                    // Each scan has one moment, even if it needs several draws.
+                    let scans = if acc.rolling_readout > 0.0 { acc.readout_bands.min(height) } else { 1 };
                     for s in 0..n {
-                        let at = time + (s as f64 + 0.5) / n as f64 * acc.shutter / fps;
-                        if acc.shutter != 0.0 {
-                            for (j, buffer) in &acc.live {
-                                if let Some(l) = &mut self.live[*j] {
-                                    l.write(&engine.gpu, buffer, at);
-                                }
-                                if let Some(w) = &mut self.worlds[*j] {
-                                    w.update(&engine.gpu, at);
-                                }
-                            }
-                        }
-                        write_uniforms(&engine.gpu, k, at - t0, at, 1.0 / fps, local_frame.max(0) as u32, 0, tex, 0, (s, n));
-                        let (width, height) = (tex.texture.width(), tex.texture.height());
-                        let bands = acc.bands.min(height).max(1);
+                        let slices = acc.bands.div_ceil(scans).clamp(1, height / scans);
+                        let bands = scans * slices;
                         for band in 0..bands {
-                            let (y0, y1) = (height * band / bands, height * (band + 1) / bands);
+                            let scan = band / slices;
+                            let stripe = band % slices;
+                            let start = height * scan / scans;
+                            let end = height * (scan + 1) / scans;
+                            let y0 = start + (end - start) * stripe / slices;
+                            let y1 = start + (end - start) * (stripe + 1) / slices;
+                            if stripe == 0 {
+                                let delay = (scan as f64 + 0.5) / scans as f64 * acc.rolling_readout;
+                                let at = time + ((s as f64 + 0.5) / n as f64 * acc.shutter + delay) / fps;
+                                if timed {
+                                    for (j, buffer) in &acc.live {
+                                        if let Some(l) = &mut self.live[*j] {
+                                            l.write(&engine.gpu, buffer, at);
+                                        }
+                                        if let Some(w) = &mut self.worlds[*j] {
+                                            w.update(&engine.gpu, at);
+                                        }
+                                    }
+                                }
+                                write_uniforms(&engine.gpu, k, at - t0, at, 1.0 / fps, local_frame.max(0) as u32, 0, tex, 0, (s, n));
+                            }
                             let mut one = engine.gpu.device.create_command_encoder(&Default::default());
                             {
                                 let load = if s == 0 && band == 0 { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
@@ -2294,7 +2397,7 @@ impl Program {
                             since = Instant::now();
                         }
                     }
-                    if acc.shutter != 0.0 {
+                    if timed {
                         for (j, buffer) in &acc.live {
                             if let Some(l) = &mut self.live[*j] {
                                 l.end_shutter();

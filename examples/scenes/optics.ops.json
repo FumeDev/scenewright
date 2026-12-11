@@ -1,0 +1,7 @@
+[
+  {"op":"add","path":"left","shape":{"kind":"sphere","radius":0.2},"color":"#bd4d30","material":"glossy","position":{"keys":[[0,[-1,0.2,0.45]],[2,[0.4,0.2,0.45],"inOutSine"]]}},
+  {"op":"add","path":"right","shape":{"kind":"sphere","radius":0.2},"color":"#377a84","material":"glossy","position":{"keys":[[0,[-0.25,0.2,-0.45]],[2,[1.05,0.2,-0.45],"inOutSine"]]}},
+  {"op":"world","ground":{"color":"#797471","roughness":0.58},"background":"#c6cdd8"},
+  {"op":"camera","name":"main","position":[0,0.68,3.6],"lookAt":["left","right"],"damping":0.08,"travel":{"keys":[[0,[0,0,0]],[2,[0.35,0.05,-0.12]]]},"sensorMm":[36,24],"focalLengthMm":{"keys":[[0,62],[2,74]]},"focus":"left","aperture":2.8,"apertureBlades":7,"shutterSeconds":0.008,"iso":100},
+  {"op":"render","engine":"pathtrace","duration":2,"fps":24,"samples":32,"camera":"main","motionSubsteps":4,"lens":{"vignette":0.16,"grain":0.06,"dispersion":0.001,"distortion":0.02,"balance":[1.03,1,0.97]}}
+]

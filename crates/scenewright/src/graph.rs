@@ -462,6 +462,11 @@ pub struct ImageNode {
     /// what makes motion blur.
     #[serde(default)]
     pub shutter: f64,
+    /// Time from top to bottom of a rolling scan in frame intervals.
+    #[serde(default, rename = "rollingReadout")]
+    pub rolling_readout: f64,
+    #[serde(default, rename = "readoutBands")]
+    pub readout_bands: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -599,6 +604,17 @@ pub struct ShotMeta {
     pub rides: bool,
 }
 
+/// Local-space support for objects with round cross-sections. A body of
+/// revolution is bounded conservatively by the cylinder around its profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoundBound {
+    #[default]
+    Box,
+    Cylinder,
+    Sphere,
+}
+
 /// One object of a 3D stage: enough to know where it is at any time.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ObjectMeta {
@@ -607,6 +623,8 @@ pub struct ObjectMeta {
     pub index: u32,
     /// Local bounding box [min, max] in meters, before the object's transform.
     pub bounds: [[f64; 3]; 2],
+    #[serde(default)]
+    pub round: RoundBound,
     /// Rest position of the mesh origin, meters.
     pub position: [f64; 3],
     pub offset: Signal,

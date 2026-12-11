@@ -197,7 +197,7 @@ pub fn shape_size(scene: &Scene, path: &str, shape: &Shape) -> Result<V3> {
             let k = height.map(|h| h / size[1].max(1e-9)).unwrap_or(1.0);
             [size[0] * k, size[1] * k, size[2] * k]
         }
-        Shape::Sheet { .. } | Shape::Mesh { .. } | Shape::Tube { .. } => super::mesh::build(shape).map_err(|e| SceneError(format!("\"{path}\".shape ({}): {e}", shape.kind())))?.expect("a sheet or mesh").size,
+        Shape::Sheet { .. } | Shape::Mesh { .. } | Shape::Tube { .. } | Shape::Isosurface { .. } | Shape::Loft { .. } | Shape::Sweep { .. } | Shape::Geometry { .. } => super::mesh::build(shape).map_err(|e| SceneError(format!("\"{path}\".shape ({}): {e}", shape.kind())))?.expect("a sheet or mesh").size,
         Shape::Solid { tree, cell } => solid_size(&tree.to_string(), *cell).map_err(|e| SceneError(format!("\"{path}\".shape (solid): {e}")))?.0,
     })
 }
@@ -287,7 +287,7 @@ impl<'a> Solver<'a> {
     /// The box of `path` and what is below it, if `path`'s space were `space`. Descendants placed
     /// by relation are left out: they are put down after their parent.
     fn loose_box(&mut self, path: &'a str, space: &Affine) -> Result<Option<Aabb>> {
-        let mut out = self.size(path)?.map(|s| shape_box(self.scene.objects[path].shape.as_ref().expect("sized"), s, space));
+        let mut out = self.size(path)?.map(|s| super::instances::bounds(&self.scene.objects[path], s, space));
         let scene = self.scene;
         for child in scene.children(path) {
             let c = &scene.objects[child];
@@ -309,7 +309,7 @@ impl<'a> Solver<'a> {
     /// The world box of `path` and everything below it, placed — except what is inside `except`.
     fn tree_box(&mut self, path: &'a str, except: &str) -> Result<Option<Aabb>> {
         let space = self.place(path)?.0;
-        let mut out = self.size(path)?.map(|s| shape_box(self.scene.objects[path].shape.as_ref().expect("sized"), s, &space));
+        let mut out = self.size(path)?.map(|s| super::instances::bounds(&self.scene.objects[path], s, &space));
         let scene = self.scene;
         for child in scene.children(path) {
             if within(child, except) {
@@ -326,7 +326,17 @@ impl<'a> Solver<'a> {
     fn leaves(&mut self, path: &'a str, except: &str, out: &mut Vec<Aabb>) -> Result<()> {
         let space = self.place(path)?.0;
         if let Some(s) = self.size(path)? {
-            out.push(shape_box(self.scene.objects[path].shape.as_ref().expect("sized"), s, &space));
+            let obj = &self.scene.objects[path];
+            if let (Some(rows), Some(shape)) = (&obj.rows, &obj.shape) {
+                // A short copy supports objects at its own height, even if a taller
+                // instance contributes to the aggregate bounds somewhere else.
+                out.extend(rows.iter().map(|r| {
+                    let local = Affine::trs(r.pos, [0., r.yaw, 0.], [r.scale; 3]);
+                    shape_box(shape, s, &space.then(&local))
+                }));
+            } else {
+                out.push(super::instances::bounds(obj, s, &space));
+            }
         }
         let scene = self.scene;
         for child in scene.children(path) {
@@ -351,7 +361,10 @@ impl<'a> Solver<'a> {
         let scene = self.scene;
         let obj = &scene.objects[path];
         let parent = match parent_of(path) {
-            Some(p) => self.place(scene.objects.get_key_value(p).map(|(k, _)| k.as_str()).expect("validated: parents exist"))?.0,
+            Some(p) => {
+                let (key, _) = scene.objects.get_key_value(p).ok_or_else(|| SceneError(format!("{path}: missing parent {p}")))?;
+                self.place(key)?.0
+            }
             None => Affine::IDENTITY,
         };
         let (rot, scale) = rest(obj);
@@ -373,14 +386,18 @@ impl<'a> Solver<'a> {
                 // Where it would be with its origin on its parent's.
                 let space = parent.then(&Affine::trs([0.0; 3], rot, scale));
                 let me = self.loose_box(path, &space)?.ok_or_else(|| SceneError(format!("\"{path}\" has no shape, and neither has anything below it, so it has no size to place. Add its parts first, or give it a `position`")))?;
-                let target_name = rel.on.as_deref().or(rel.beside.as_deref()).expect("validated: one of on/beside");
+                let target_name = match (&rel.on, &rel.beside) {
+                    (Some(t), None) if rel.at.as_ref().is_none_or(|a| a.len() == 2) => t.as_str(),
+                    (None, Some(t)) if t != "ground" && rel.at.as_ref().is_none_or(|a| a.len() == 1) => t.as_str(),
+                    _ => return err(format!("{path}: placement needs on with optional [dx,dz] or beside with optional [d]")),
+                };
                 let gap = rel.gap.unwrap_or(0.0);
                 let by: V3 = if target_name == "ground" {
                     let at = rel.at.clone().unwrap_or(vec![0.0, 0.0]);
                     let c = me.center();
                     [at[0] - c[0], gap - me.min[1], at[1] - c[2]]
                 } else {
-                    let key = scene.objects.get_key_value(target_name).map(|(k, _)| k.as_str()).expect("validated: targets exist");
+                    let (key, _) = scene.objects.get_key_value(target_name).ok_or_else(|| SceneError(format!("{path}: missing placement target {target_name}")))?;
                     let target = self.tree_box(key, path)?.ok_or_else(|| SceneError(format!("\"{path}\" is placed against \"{target_name}\", which has no shape and nothing below it")))?;
                     let (c, tc) = (me.center(), target.center());
                     if rel.on.is_some() {
@@ -426,11 +443,23 @@ pub fn resolve(scene: &Scene) -> Result<Resolved> {
         solver.size(path)?;
     }
     let mut out = Resolved::default();
+    let bodies = super::physics::has_bodies(scene);
     for (path, obj) in &scene.objects {
         let (world, position, rests_on) = solver.world[path.as_str()].clone();
         let shape_size = solver.sizes.get(path.as_str()).copied().flatten();
-        let own = shape_size.map(|s| shape_box(obj.shape.as_ref().expect("sized"), s, &world));
+        let own = shape_size.map(|s| super::instances::bounds(obj, s, &world));
         let moves = scene.objects.iter().any(|(p, o)| within(path, p) && animated(o)) || animated(obj);
+        if obj.rows.is_some() {
+            // A fixed collider would otherwise use just the prototype at the set's origin.
+            if bodies && !obj.visible.as_ref().is_some_and(|v| !v.is_animated() && v.scalar(0.) <= 0.)
+                && !scene.objects.iter().any(|(p,o)| within(path,p) && o.physics.as_ref().is_some_and(|ph| ph.body.as_deref() == Some("none"))) {
+                return err(format!("{path}: physics cannot collide with an instance set. Use explicit copies, or set physics.body to 'none' for scenery"));
+            }
+            let (rot,scale,exact)=world.decompose();
+            if moves || !exact || rot[0].abs()>1e-6 || rot[2].abs()>1e-6 || (scale[0]-scale[2]).abs()>1e-6 || scale.iter().any(|v|*v<=0.) {
+                return err(format!("{path}: instance sets require static, upright transforms with equal positive X/Z scale"));
+            }
+        }
         if let Some(b) = &own {
             out.extent = Some(out.extent.map(|e| e.join(b)).unwrap_or(*b));
         }
@@ -441,7 +470,7 @@ pub fn resolve(scene: &Scene) -> Result<Resolved> {
     paths.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
     for path in paths {
         if let (Some(parent), Some(b)) = (parent_of(path), out.nodes[path].tree) {
-            let p = out.nodes.get_mut(parent).expect("validated: parents exist");
+            let p = out.nodes.get_mut(parent).ok_or_else(|| SceneError(format!("{path}: missing parent {parent}")))?;
             p.tree = Some(p.tree.map(|t| t.join(&b)).unwrap_or(b));
         }
     }
@@ -486,6 +515,7 @@ fn target_box(resolved: &Resolved, target: &Target) -> (V3, Option<Aabb>) {
     let boxes = |paths: &[&String]| -> Option<Aabb> { paths.iter().filter_map(|p| resolved.nodes.get(p.as_str()).and_then(|n| n.tree)).reduce(|a, b| a.join(&b)) };
     match target {
         Target::Point(p) => (*p, None),
+        Target::Animated(signal) => (vec3(&signal.eval(0.0), 0.0), None),
         Target::Path(p) => {
             let b = boxes(&[p]);
             (b.map(|b| b.center()).unwrap_or(resolved.nodes.get(p).map(|n| n.world.t).unwrap_or([0.0; 3])), b)
@@ -546,10 +576,12 @@ fn framing_distance(subject: &Aabb, target: V3, azimuth: f64, elevation: f64, fo
 pub fn pose(scene: &Scene, resolved: &Resolved, camera: Option<&Camera>, aspect: f64) -> Pose {
     let default = Camera::default();
     let cam = camera.unwrap_or(&default);
-    let fov = cam.fov.as_ref().map(|s| s.scalar(0.0)).unwrap_or(35.0);
+    let fov = cam.vertical_fov(aspect, 0.0);
     let everything = resolved.extent.unwrap_or(Aabb::centered([1.0; 3]));
     if let (Some(eye), Some(look)) = (cam.position, &cam.look_at) {
         let (target, subject) = target_box(resolved, look);
+        let target = cam.offset_target(target);
+        let eye = cam.eye_at(eye, 0.0);
         let d = [eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]];
         let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
         return Pose { target, azimuth: d[0].atan2(d[2]).to_degrees(), elevation: (d[1] / distance).clamp(-1.0, 1.0).asin().to_degrees(), distance, fov, eye, subject };
@@ -558,6 +590,7 @@ pub fn pose(scene: &Scene, resolved: &Resolved, camera: Option<&Camera>, aspect:
         Some(t) => target_box(resolved, t),
         None => (everything.center(), Some(everything)),
     };
+    let target = cam.offset_target(target);
     let azimuth = cam.azimuth.as_ref().map(|s| s.scalar(0.0)).unwrap_or(25.0);
     let elevation = cam.elevation.as_ref().map(|s| s.scalar(0.0)).unwrap_or(15.0);
     let distance = match &cam.distance {

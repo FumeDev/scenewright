@@ -36,6 +36,7 @@ pub struct ViewFlags {
     pub pathtrace: bool,
     pub realtime: bool,
     pub clay: bool,
+    pub pass: Option<String>,
     pub size: Option<String>,
     pub samples: Option<u32>,
     pub hide: Vec<String>,
@@ -67,6 +68,10 @@ pub fn scene_film(scene: &Path, flags: &ViewFlags, looks: Option<&[String]>) -> 
     if flags.pathtrace {
         view.insert("engine".into(), "pathtrace".into());
     } else if flags.realtime {
+        view.insert("engine".into(), "realtime".into());
+    }
+    if let Some(channel) = &flags.pass {
+        view.insert("pass".into(), channel.clone().into());
         view.insert("engine".into(), "realtime".into());
     }
     if flags.clay {
@@ -135,8 +140,9 @@ pub fn do_cmd(file: &Path, ops: &[String], from: Option<&Path>, dry_run: bool, j
             std::io::stdin().read_to_string(&mut s)?;
             s
         }
+        (true, Some(f)) if f.extension().is_some_and(|e| e == "ts") => scenewright::script::run_operations(f)?.to_string(),
         (true, Some(f)) => std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))?,
-        (true, None) => anyhow::bail!("give operations as JSON arguments, or --file ops.json (or --file - for standard input). `sw ops` lists them"),
+        (true, None) => anyhow::bail!("give operations as JSON arguments, or --file ops.json, --file build.ops.ts or --file - for standard input. `sw ops` lists them"),
         (false, Some(_)) => anyhow::bail!("give operations as arguments or with --file, not both"),
     };
     let ops = parse_ops(&text)?;
@@ -316,4 +322,107 @@ pub fn export_cmd(file: &Path, out: &Path) -> Result<()> {
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+fn point<const N: usize>(input: &str) -> Result<[f64; N]> {
+    let values = input
+        .split(',')
+        .map(|s| s.trim().parse::<f64>())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    anyhow::ensure!(
+        values.iter().all(|x| x.is_finite()),
+        "non-finite coordinate"
+    );
+    values
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("expected {N} comma-separated coordinates"))
+}
+
+pub fn evaluate_cmd(
+    file: &Path,
+    name: &str,
+    at: &str,
+    normal: &str,
+    uv: &str,
+    t: f64,
+) -> Result<()> {
+    use scenewright::scene::field::Program;
+    use serde_json::json;
+    let scene = load(file)?;
+    let p = Program::compile(&json!({"field":name}), &scene.fields)?;
+    let xyz = point(at)?;
+    let out = p.evaluate(xyz, point(normal)?, point(uv)?, t);
+    anyhow::ensure!(
+        t.is_finite() && out.iter().all(|x| x.is_finite()),
+        "non-finite time or result"
+    );
+    println!(
+        "{}",
+        json!({"field":name,"at":xyz,"value":if p.vector(){json!(out)}else{json!(out[0])},"instructions":p.instructions()})
+    );
+    Ok(())
+}
+
+pub fn sample_cmd(file: &Path, path: &str, count: usize, seed: u64) -> Result<()> {
+    let scene = load(file)?;
+    let shape = scene
+        .object(&clean_path(path)?)?
+        .shape
+        .as_ref()
+        .context("sample a shape, not a group")?;
+    let samples =
+        scenewright::scene::mesh::sample_shape(shape, count, seed).map_err(anyhow::Error::msg)?;
+    println!("{}", serde_json::to_string(&samples)?);
+    Ok(())
+}
+
+pub fn analyze_cmd(file: &Path, path: Option<&str>) -> Result<()> {
+    use scenewright::scene::{field::Program, mesh};
+    use serde_json::json;
+    let scene = load(file)?;
+    let resolved = resolve(&scene)?;
+    let path = path.map(clean_path).transpose()?;
+    if let Some(p) = &path {
+        scene.object(p)?;
+    }
+    let mut fields = serde_json::Map::new();
+    for (name, v) in &scene.fields {
+        let f = Program::compile(v, &scene.fields)?;
+        fields.insert(name.clone(),json!({"type":if f.vector(){"vec3"}else{"scalar"},"dependencies":f.dependencies().collect::<Vec<_>>(),"instructions":f.instructions()}));
+    }
+    let mut objects = serde_json::Map::new();
+    let mut unique = std::collections::BTreeMap::new();
+    for (name, o) in &scene.objects {
+        if path
+            .as_ref()
+            .is_some_and(|p| !scenewright::scene::within(name, p))
+        {
+            continue;
+        }
+        let m = scene.material_of(o);
+        let mut deps = std::collections::BTreeSet::new();
+        for expr in m.channels.values() {
+            let f = Program::compile(expr, &scene.fields)?;
+            deps.extend(f.dependencies().map(str::to_owned));
+        }
+        let mut info = json!({"definition":o.definition,"generated":o.generated,"material":o.material,"surfaceFields":deps,"instances":o.rows.as_ref().map_or(1,|r|r.len()),"size":resolved.nodes[name].tree.map(|b|b.size())});
+        if let Some(shape) = &o.shape {
+            info["shape"] = json!(shape.kind());
+            if let Some(mesh) = mesh::build(shape).map_err(anyhow::Error::msg)? {
+                unique.insert(
+                    mesh.key.clone(),
+                    (mesh.vertices.len() + mesh.indices.len()) * 4,
+                );
+                info["mesh"] = json!({"key":mesh.key,"vertices":mesh.vertices.len()/8,"triangles":mesh.indices.len()/3});
+            }
+        }
+        objects.insert(name.clone(), info);
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(
+            &json!({"fields":fields,"definitions":scene.definitions.keys().collect::<Vec<_>>(),"objects":objects,"compiledMeshBytes":unique.values().sum::<usize>()})
+        )?
+    );
+    Ok(())
 }

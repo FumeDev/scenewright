@@ -198,9 +198,41 @@ impl Drop for ClipDecoder {
     }
 }
 
+/// GPU-ready texture. Keep floating-point radiance in linear half floats instead
+/// of converting values greater than one to display white in an RGBA8 image.
+pub(crate) struct PictureTexture {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+    pub hdr: bool,
+}
+
+pub(crate) fn load_picture_texture(path: &Path) -> Result<PictureTexture> {
+    let image = image::load_from_memory(&crate::files::read(path)?)
+        .with_context(|| format!("cannot read image {}", path.display()))?;
+    if matches!(image.color(), image::ColorType::Rgb32F | image::ColorType::Rgba32F) {
+        let (width, height) = (image.width(), image.height());
+        let mut bytes = Vec::with_capacity(width as usize * height as usize * 8);
+        for pixel in image.into_rgba32f().pixels() {
+            for value in [pixel[0] * pixel[3], pixel[1] * pixel[3], pixel[2] * pixel[3], pixel[3]] {
+                let f = half::f16::from_f32(value.clamp(0.0, 65504.0));
+                bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        Ok(PictureTexture { width, height, bytes, hdr: true })
+    } else {
+        let (width, height, bytes) = premultiply_srgb(image.into_rgba8());
+        Ok(PictureTexture { width, height, bytes, hdr: false })
+    }
+}
+
 /// Decode a still image to premultiplied, sRGB-encoded RGBA8.
 pub fn load_picture(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     let img = image::load_from_memory(&crate::files::read(path)?).with_context(|| format!("cannot read image {}", path.display()))?.to_rgba8();
+    Ok(premultiply_srgb(img))
+}
+
+fn premultiply_srgb(img: image::RgbaImage) -> (u32, u32, Vec<u8>) {
     let (w, h) = img.dimensions();
     let mut data = img.into_raw();
     let decode: Vec<f32> = (0..256).map(|i| {
@@ -219,7 +251,7 @@ pub fn load_picture(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
             }
         }
     }
-    Ok((w, h, data))
+    (w, h, data)
 }
 
 pub fn picture_size(path: &Path) -> Result<(u32, u32)> {
@@ -448,4 +480,22 @@ pub fn write_wav(path: &Path, samples: &[[f32; 2]]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod texture_tests {
+    #[test]
+    fn radiance_hdr_retains_light_above_display_white() {
+        let file = std::env::temp_dir().join(format!("sw-radiance-{}.hdr", std::process::id()));
+        let mut bytes = Vec::new();
+        image::codecs::hdr::HdrEncoder::new(&mut bytes).encode(&[image::Rgb([8.0, 3.5, 0.25]); 8], 8, 1).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        let texture = super::load_picture_texture(&file).unwrap();
+        assert_eq!(super::picture_size(&file).unwrap(), (8, 1));
+        std::fs::remove_file(file).unwrap();
+        assert!(texture.hdr);
+        assert_eq!(texture.bytes.len(), 8 * 8);
+        let channel = |i| half::f16::from_le_bytes([texture.bytes[i], texture.bytes[i + 1]]).to_f32();
+        assert_eq!([channel(0), channel(2), channel(4), channel(6)], [8.0, 3.5, 0.25, 1.0]);
+    }
 }

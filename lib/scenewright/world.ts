@@ -15,7 +15,7 @@
  * The command line renders a scene file directly (`sw view room.scene.json`), which is `sceneFilm`.
  */
 import { image, measure, picture, rect, rgb, scriptStack, text, vector, video, videoInfo, type Signal, type Tex } from "scenewright";
-import { boxMesh, cylinderMesh, gridMesh, latheMesh, model, sphereMesh, stage, torusMesh, type Mesh, type Object3D, type ObjectOptions, type StageOptions } from "scenewright/stage";
+import { environment, environmentView, boxMesh, cylinderMesh, gridMesh, latheMesh, model, sphereMesh, stage, torusMesh, type Mesh, type Object3D, type ObjectOptions, type StageOptions } from "scenewright/stage";
 import { solidMesh, type Solid } from "scenewright/solid";
 
 declare const __sw: { scene(file: string, from: string, view: string): string; emit(name: string, data: string): void };
@@ -34,6 +34,7 @@ export interface View {
   samples?: number;
   /** Every object in a flat color of its own: for telling parts apart, not for looks. */
   clay?: boolean;
+  pass?: StageOptions["pass"];
   /** Objects (with everything below them) left out of the picture: `["room/ceiling"]`. */
   hide?: string[];
   /** Leave the background clear (the default inside a film, where the scene is a layer). */
@@ -41,20 +42,24 @@ export interface View {
 }
 
 interface Lowered {
+  pass?: StageOptions["pass"];
   size: [number, number]; fps: number; duration: number; still: boolean;
-  engine: string; samples?: number; bounces?: number; shutter?: number; exposure?: number;
-  lens?: { vignette?: number; grain?: number; bloom?: number } | null;
+  engine: string; samples?: number; bounces?: number; shutter?: number; rollingReadout?: number; readoutBands?: number; exposure?: number;
+  lens?: { vignette?: number; grain?: number; bloom?: number; balance?: V3; distortion?: number; dispersion?: number } | null;
   clay: boolean; transparent: boolean; background: string;
+  environment?: { image?: string; shader?: string; intensity?: number; rotation?: number; width?: number; backdrop?: boolean };
   lighting?: string; sun?: StageOptions["sun"]; ambient?: StageOptions["ambient"]; ground?: StageOptions["ground"]; fog?: StageOptions["fog"];
-  camera: { target: V3 | Signal; azimuth: Signal; elevation: Signal; distance: Signal; fov: Signal; blur?: number; aperture?: number; focus?: number };
+  camera: { target: V3 | Signal; azimuth: Signal; elevation: Signal; distance: Signal; fov: Signal; blur?: number; aperture?: number; focus?: Signal; sensorHeightMm?: number; apertureBlades?: number };
   objects: LoweredObject[];
 }
 
 interface LoweredObject {
+  instances?: ObjectOptions["instances"];
+  instanceScale?: V3;
   id: string;
   shape: { kind: string } & Record<string, unknown>;
   size: V3;
-  material: { base?: string; color?: unknown; roughness?: Signal; metallic?: Signal; emissive?: Signal; transmission?: Signal; translucency?: Signal; scatter?: number; ior?: number; shader?: string; image?: { file: string; size: [number, number]; map: string; bump: number } | null };
+  material: { sampleEmission?: boolean; coat?: { weight?: number; roughness?: number; ior?: number }; base?: string; color?: unknown; roughness?: Signal; metallic?: Signal; emissive?: Signal; transmission?: Signal; translucency?: Signal; scatter?: number; ior?: number; shader?: string; image?: { file: string; size: [number, number]; map: string; bump: number } | null };
   visible?: Signal; castShadow?: boolean; lint?: boolean;
   /** Spheres: how finely to mesh it, from how large it is in the picture. */
   segments?: number;
@@ -140,7 +145,7 @@ function meshOf(o: LoweredObject): Mesh {
   const key = (o.shape.key as string | undefined) ?? JSON.stringify(o.shape) + (o.segments ?? "");
   let mesh = meshes.get(key);
   if (mesh) return mesh;
-  const s = o.shape as Record<string, never>;
+  const s = o.shape as typeof o.shape & Record<string, never>;
   switch (o.shape.kind) {
     case "box": mesh = boxMesh(s.size, s.radius ?? 0, s.soft ?? 0); break;
     case "sphere": mesh = sphereMesh(s.radius, o.segments ?? 48); break;
@@ -253,12 +258,27 @@ function look(o: LoweredObject, clay: boolean, sheet: Sheet | null = null): Obje
   }
   for (const k of ["roughness", "metallic", "emissive", "transmission", "translucency"] as const) if (m[k] !== undefined && m[k] !== null) out[k] = m[k];
   if (m.ior) out.ior = m.ior;
+  if (m.sampleEmission != null) out.sampleEmission = m.sampleEmission;
   if (m.scatter) out.scatter = m.scatter;
   if (m.shader) out.shader = { code: m.shader };
   if (m.image && sheet) {
     out.shader = { code: imageCode(m.image, sheet.rects.get(m.image.file)!, m.shader) };
     // The picture is the color unless one was given to tint it.
     if (out.color === undefined) out.color = "#ffffff";
+  }
+  if (m.coat) {
+    // Set the base before invoking authored channels or custom code so fields can modify it.
+    const literal = (v: number) => v.toFixed(8);
+    const c = m.coat;
+    const original = out.shader?.code.replace(/\bsurface\b/g, "sw_coated_base");
+    out.shader = { code: `${original ?? ""}
+fn surface(pt: SurfacePoint, base: Surface) -> Surface {
+    var s = base;
+    s.coat = ${literal(c.weight ?? 1)};
+    s.coatRoughness = ${literal(c.roughness ?? 0.1)};
+    s.coatIor = ${literal(c.ior ?? 1.5)};
+    return ${original ? "sw_coated_base(pt, s)" : "s"};
+}` };
   }
   return out;
 }
@@ -279,7 +299,11 @@ function objectsOf(data: Lowered, sheet: Sheet | null = null): Object3D[] {
       return { ...made, position: [0, 0, 0], mesh: { vertices: [], indices: [], bounds: [lo, hi] }, parts: parts.map((p) => ({ ...p, mesh: { ...p.mesh, bounds: [lo, hi] } })), options: { ...made.options, position: undefined } };
     }
     const mesh = meshOf(o);
-    if (o.motion) return { type: "object3d", mesh, position: o.motion.position, options: { ...options, offset: o.motion.offset, rotate: o.motion.rotate, scale: o.motion.scale } };
+    if (o.instances) return { type: "object3d", mesh, position: [0, 0, 0], options: { ...options, instances: o.instances, scale: o.instanceScale } };
+    // Static meshes are baked into world coordinates, while a moving object's
+    // profile axis is still the mesh's local Y.
+    const round = o.shape.kind === "sphere" ? "sphere" : ["torus", "lathe", "cylinder", "cone"].includes(o.shape.kind) ? "cylinder" : undefined;
+    if (o.motion) return { type: "object3d", mesh, round, position: o.motion.position, options: { ...options, offset: o.motion.offset, rotate: o.motion.rotate, scale: o.motion.scale } };
     // The same shape in the same place (another look of one sheet) is moved into the world once.
     const key = `${(o.shape.key as string | undefined) ?? JSON.stringify(o.shape)}|${o.segments ?? ""}|${o.matrix!.join(",")}`;
     let there = placedMeshes.get(key);
@@ -288,10 +312,35 @@ function objectsOf(data: Lowered, sheet: Sheet | null = null): Object3D[] {
   });
 }
 
+/** Evaluate incoming radiance on the sphere once per frame. Both
+ * renderers then read the same scene-linear lighting and reflections. */
+function illumination(env: NonNullable<Lowered["environment"]>, id: string) {
+  const width = env.width ?? 1024;
+  const source = env.image ? picture(env.image, { id: `${id}.source` }) : undefined;
+  const rotation = (((env.rotation ?? 0) % 360) / 360).toFixed(10);
+  const pano = source && !env.rotation && !env.width ? source : image(
+    `${source ? "var src: texture_2d<f32>;" : env.shader}
+fn image(uv: vec2f, t: f32) -> vec4f {
+    let u = fract(uv.x - (${rotation}));
+    ${source ? `let half_texel = 0.5 / f32(textureDimensions(src).y);
+    return textureSampleLevel(src, repeat_sampler, vec2f(u, clamp(uv.y, half_texel, 1.0 - half_texel)), 0.0);` :
+    `let phi = (u - 0.5) * 6.28318530718;
+    let theta = uv.y * 3.14159265359;
+    let d = vec3f(sin(phi) * sin(theta), cos(theta), cos(phi) * sin(theta));
+    return vec4f(clamp(radiance(d, t), vec3f(0.0), vec3f(65504.0)), 1.0);`}
+}`,
+    { id: `${id}.map`, size: [width, width / 2], bind: source ? { src: source } : {} });
+  return environment(pano, { id, intensity: env.intensity ?? 1 });
+}
+
 function draw(data: Lowered, id: string, prefix = ""): Tex {
   // Several pictures of one scene in one film: each needs names of its own.
   if (prefix) data = { ...data, objects: data.objects.map((o) => ({ ...o, id: prefix + o.id })) };
   if (data.objects.length === 0) {
+    if (data.environment && !data.clay && !data.pass && (data.environment.backdrop ?? !data.transparent)) {
+      const env = illumination(data.environment, `${id}.environment`);
+      return environmentView(env.map, { id, ...data.camera, exposure: data.exposure, intensity: env.intensity * (data.ambient?.intensity ?? 1) });
+    }
     // Nothing to draw yet: a clear picture, so the first look at an empty scene is not an error.
     return image("fn image(uv: vec2f) -> vec4f { return vec4f(0.0); }", { id });
   }
@@ -299,24 +348,35 @@ function draw(data: Lowered, id: string, prefix = ""): Tex {
   const traced = data.engine === "pathtrace";
   const options: StageOptions = {
     id,
-    camera: { target: cam.target as V3, azimuth: cam.azimuth, elevation: cam.elevation, distance: cam.distance, fov: cam.fov, ...(cam.blur ? { blur: cam.blur } : {}), ...(cam.aperture ? { aperture: cam.aperture } : {}), ...(cam.focus ? { focus: cam.focus } : {}) },
+    camera: { ...cam, target: cam.target as V3 },
     render: traced ? "pathtrace" : "realtime",
   };
   if (data.lighting) options.lighting = data.lighting as StageOptions["lighting"];
   if (data.sun) options.sun = data.sun;
   if (data.ambient) options.ambient = data.ambient;
+  if (data.environment && !data.clay && !data.pass) {
+    options.environment = illumination(data.environment, `${id}.environment`);
+    options.backdrop = data.environment.backdrop ?? !data.transparent;
+  }
   if (data.ground !== undefined && data.ground !== null) options.ground = data.ground;
   if (data.exposure) options.exposure = data.exposure;
   if (traced) {
     if (data.samples) options.samples = data.samples;
     if (data.bounces) options.bounces = data.bounces;
     if (data.shutter) options.shutter = data.shutter;
+    if (data.rollingReadout) {
+      options.rollingReadout = data.rollingReadout;
+      options.readoutBands = data.readoutBands ?? 32;
+    }
     if (data.fog) options.fog = data.fog;
   }
   if (data.lens?.bloom) options.glow = { strength: data.lens.bloom * 1.5 };
   if (data.clay) options.lighting = "soft";
   const sheet = sheetOf(data, id);
   if (sheet) options.images = sheet.atlas;
+  // Match the object ID's center sample. MSAA would mix the attributes
+  // of unrelated objects near an edge, including depths in meters.
+  if (data.pass) Object.assign(options, { pass: data.pass, render: "realtime", tonemap: false, shadows: false, glow: false, ground: false, msaa: 1 });
   return stage(objectsOf(data, sheet), options);
 }
 
@@ -332,22 +392,35 @@ fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
 
 /** What a lens and sensor add to a finished picture: darker corners, grain. */
 function throughLens(picture: Tex, lens: Lowered["lens"]): Tex {
-  if (!lens || !(lens.vignette || lens.grain)) return picture;
-  return image(`struct Params { vignette: f32, grain: f32 }
+  if (!lens || !(lens.vignette || lens.grain || lens.distortion || lens.dispersion || lens.balance)) return picture;
+  return image(`struct Params { vignette: f32, grain: f32, distortion: f32, dispersion: f32, red: f32, green: f32, blue: f32 }
 var picture: texture_2d<f32>;
 fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
-    let s = sample(picture, uv);
+    let axis = uv - 0.5;
+    let aspect = sw.resolution.x / sw.resolution.y;
+    let norm = axis * vec2f(aspect, 1.0);
+    let r2 = 4.0 * dot(norm, norm) / (aspect * aspect + 1.0);
+    let at = uv + axis * (r2 * p.distortion);
+    var s = sample(picture, at);
+    if (p.dispersion != 0.0) {
+        let shift = axis * (r2 * p.dispersion);
+        s.r = sample(picture, at + shift).r;
+        s.b = sample(picture, at - shift).b;
+    }
     // Fall-off toward the corners, as the fourth power of the cosine of the angle off the axis.
     let d = (uv - 0.5) * vec2f(sw.resolution.x / sw.resolution.y, 1.0);
     let c = 1.0 / (1.0 + dot(d, d) * 1.6);
-    var rgb = s.rgb * mix(1.0, c * c, p.vignette);
+    var rgb = s.rgb * vec3f(p.red, p.green, p.blue) * mix(1.0, c * c, p.vignette);
     // Grain: finer than a pixel is not seen, so it is per pixel; stronger in the mid-tones, different in each channel a little.
     let px = floor(uv * sw.resolution);
     let n = vec3f(hash21(px + 17.0 * floor(t * 24.0)), hash21(px + 31.7), hash21(px + 59.3)) - 0.5;
     let mid = 4.0 * luma(rgb) * (1.0 - min(luma(rgb), 1.0));
     rgb += (n.x * 0.75 + n * 0.25) * p.grain * 0.12 * (0.35 + 0.65 * mid);
     return vec4f(max(rgb, vec3f(0.0)), s.a);
-}`, { id: "scene.lens", bind: { picture }, params: { vignette: lens.vignette ?? 0, grain: lens.grain ?? 0 } });
+}`, { id: "scene.lens", bind: { picture }, params: {
+  vignette: lens.vignette ?? 0, grain: lens.grain ?? 0, distortion: lens.distortion ?? 0, dispersion: lens.dispersion ?? 0,
+  red: lens.balance?.[0] ?? 1, green: lens.balance?.[1] ?? 1, blue: lens.balance?.[2] ?? 1
+} });
 }
 
 /**
@@ -358,7 +431,7 @@ fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
  */
 export function world(src: string, view: View = {}): Tex {
   const film = videoInfo();
-  const data = read(src, { transparent: true, ...view, size: film.size, duration: film.duration });
+  const data = read(src, { transparent: true, ...view, size: film.size, duration: film.duration, fps: film.fps });
   const shot = draw(data, `scene:${src.replace(/^\.\//, "").replace(/\.scene\.json$/, "")}`);
   return data.transparent ? shot : onColor(shot, data.background, "scene.out");
 }
@@ -438,7 +511,7 @@ function base64(bytes: Uint8Array): string {
 
 /**
  * A scene's geometry and materials as they stand at rest, handed to the engine to write as a
- * .glb file (`sw export room.scene.json -o room.glb`): one mesh per object, in the world.
+ * .glb file (`sw export room.scene.json -o room.glb`): one vertex buffer per part, shared by its copies.
  */
 export function sceneExport(src: string): object {
   const data = read(src, { rest: true });
@@ -462,6 +535,7 @@ export function sceneExport(src: string): object {
         parts.push({
           name: obj.parts && obj.parts.length > 1 ? `${o.id}:${piece.name ?? k}` : o.id,
           base: o.material ?? null,
+          instances: o.instances, instanceScale: o.instances ? o.scale : undefined,
           color: typeof o.color === "string" || Array.isArray(o.color) ? rgb(o.color as string) : piece.color ?? null,
           metallic: still(o.metallic) ?? piece.metallic ?? null, roughness: still(o.roughness) ?? piece.roughness ?? null,
           emissive: still(o.emissive) ?? piece.emissive ?? null, transmission: still(o.transmission) ?? piece.transmission ?? null,

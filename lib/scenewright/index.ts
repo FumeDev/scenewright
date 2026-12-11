@@ -449,6 +449,10 @@ export interface ImageOptions extends TargetOptions {
    * so anything that moves is motion-blurred.
    */
   shutter?: number;
+  /** Time in frame intervals between the first and last scanline. */
+  rollingReadout?: number;
+  /** Number of groups of scanlines to time separately (32). */
+  readoutBands?: number;
 }
 
 /**
@@ -458,7 +462,10 @@ export interface ImageOptions extends TargetOptions {
  * uv is (0,0) at the top-left and (1,1) at the bottom-right. Return premultiplied linear RGBA.
  */
 export function image(kernel: Kernel | string, options: ImageOptions = {}): Tex {
-  check(options, ["id", "size", "scale", "format", "when", "params", "bind", "feedback", "samples", "shutter"], "image()");
+  check(options, ["id", "size", "scale", "format", "when", "params", "bind", "feedback", "samples", "shutter", "rollingReadout", "readoutBands"], "image()");
+  if (options.rollingReadout !== undefined && !(options.rollingReadout >= 0 && options.rollingReadout <= 1)) throw new Error("image(): rollingReadout must be from 0 to 1 frame");
+  if (options.readoutBands !== undefined && !(Number.isInteger(options.readoutBands) && options.readoutBands >= 2 && options.readoutBands <= 8192)) throw new Error("image(): readoutBands must be an integer from 2 to 8192");
+  if (options.feedback && options.rollingReadout) throw new Error("image(): rolling readout requires a kernel without feedback");
   if (options.samples !== undefined && !(Number.isInteger(options.samples) && options.samples >= 1 && options.samples <= 65536)) {
     throw new Error(`image(): samples must be a whole number from 1 to 65536, got ${options.samples}`);
   }
@@ -472,6 +479,7 @@ export function image(kernel: Kernel | string, options: ImageOptions = {}): Tex 
     params: options.params ?? {}, bind: bindIds(options.bind, "image()"),
     size: options.size, scale: options.scale, format: options.format ?? "rgba16f", feedback: options.feedback,
     samples: options.samples ?? 1, shutter: options.shutter ?? 0,
+    ...(options.rollingReadout ? { rollingReadout: options.rollingReadout, readoutBands: options.readoutBands ?? 32 } : {}),
   });
   return { id, kind: "image", size: targetSize(options) };
 }
@@ -899,7 +907,7 @@ export function clip(src: string, options: ClipOptions = {}): Clip {
   return { id, kind: "clip", size: [info.width, info.height], start, end: start + duration, duration, source: info };
 }
 
-/** An image file (PNG, JPEG, WebP) as a texture at the file's own size. */
+/** An image file (PNG, JPEG, WebP or linear Radiance HDR) as a texture at the file's own size. */
 export function picture(src: string, options: { id?: string; when?: [number, number] } = {}): Tex {
   check(options, ["id", "when"], "picture()");
   const site = stack();

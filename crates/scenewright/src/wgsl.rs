@@ -39,7 +39,7 @@ struct SwFrame { time: f32, dt: f32, frame: u32, count: u32, resolution: vec2f, 
 /// Size in bytes of the `sw` uniform.
 pub const FRAME_UNIFORM_SIZE: u64 = 48;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum KernelKind {
     Image,
     Compute { step: String, init: Option<String> },
@@ -121,6 +121,7 @@ pub struct ResourceInfo {
     pub binding: u32,
 }
 
+#[derive(Clone)]
 pub struct CompiledKernel {
     pub module: Module,
     pub params: Vec<ParamInfo>,

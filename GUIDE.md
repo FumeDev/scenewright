@@ -9,14 +9,17 @@ Two things can be made, and the second is built on the first:
 
 ## Scenes
 
+See [The scene language](LANGUAGE.md) for reusable assemblies, fields, TypeScript
+operation batches, motion drivers, geometry programs, light transport, cameras and inspection.
+
 A scene is a document: objects by path, materials, cameras, the world's light, render settings.
 You never edit the file by hand and there is nothing to keep in your head between commands: no
 selection, no active object, no modes. Every command reads the file; only `sw do` changes it.
 
 ```bash
 sw new      room.scene.json                    # an empty scene
-sw ops                                         # the nine operations, with an example of each
-sw do       room.scene.json '{"op":"add",…}'   # change it (several arguments, or -f ops.json, or -f - for stdin)
+sw ops                                         # the operation reference
+sw do       room.scene.json '{"op":"add",…}'   # change it (several arguments, or -f ops.json, -f build.ops.ts or -f - for stdin)
 sw describe room.scene.json [path]             # every object: kind, size, center, what it rests on; cameras; issues
 sw measure  room.scene.json a b                # two objects: distance, direction, clear space, overlap
 sw view     room.scene.json -o v.png           # a picture from the scene's camera (under a second; a few for hundreds of objects)
@@ -353,9 +356,7 @@ preset's own (1 leaves it as it is). Things nobody models and every photograph h
 a mark on the wall, objects not quite parallel, a little wear on edges.
 Plants: leaves are `sheet` shapes with `fold`, `curl` and `translucency`, each a little different,
 and the sun placed so that some are seen against it.
-Shadows of glass and of translucent leaves are tinted, not black. What scenes cannot do yet: the
-bright focused patterns glass throws on a table (caustics), water drops, a sky or room photograph
-as the surroundings.
+Shadows of glass and of translucent leaves are tinted, not black. For a photographed sky or room, use an equirectangular `world.environment.image`. See [Light and materials](LIGHTING.md) for HDR lighting, height fields and volume density.
 
 ### Motion
 
@@ -410,8 +411,8 @@ export default video({ size: [1920, 1080], fps: 30, duration: 6 }, () => {
 });
 ```
 
-What scenes cannot do yet, and films can: `displace` kernels, simulations,
-Gaussian splats, instancing thousands of copies. Those are below.
+Scene documents support static instance sets and geometry modifiers. Film scripts add
+animated `displace` kernels, custom simulations and Gaussian splats.
 
 # Writing films
 

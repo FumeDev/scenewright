@@ -166,6 +166,13 @@ impl Surface {
     }
 
     pub fn from_positions(raw: &[V3], indices: &[u32]) -> Surface {
+        Self::from_indexed(raw, indices, None)
+    }
+
+    /// Optionally retain the input triangle for each BVH triangle. Degenerate faces are
+    /// culled and building the tree permutes the remainder, so UV lookup needs this map.
+    pub(crate) fn from_indexed(raw: &[V3], indices: &[u32], mut source: Option<&mut Vec<usize>>) -> Surface {
+        if let Some(ids) = &mut source { ids.clear(); }
         // Weld vertices closer than 10 µm (seams, duplicated rings, separately built pieces).
         let q = 1e5f32;
         let mut ids: HashMap<[i64; 3], u32> = HashMap::new();
@@ -181,7 +188,7 @@ impl Surface {
             })
             .collect();
         let mut tris = Vec::new();
-        for t in indices.chunks_exact(3) {
+        for (id, t) in indices.chunks_exact(3).enumerate() {
             let (a, b, c) = (remap[t[0] as usize], remap[t[1] as usize], remap[t[2] as usize]);
             if a == b || b == c || c == a {
                 continue;
@@ -191,6 +198,7 @@ impl Surface {
                 continue;
             }
             tris.push([a, b, c]);
+            if let Some(ids) = &mut source { ids.push(id); }
         }
         let face_n: Vec<V3> = tris.iter().map(|t| norm(cross(sub(pos[t[1] as usize], pos[t[0] as usize]), sub(pos[t[2] as usize], pos[t[0] as usize])))).collect();
         // Edge pseudo-normals: the sum of the faces' normals on each edge.
@@ -238,7 +246,8 @@ impl Surface {
             *n = norm(*n);
         }
         let mut s = Surface { pos, tris, face_n, edge_n, vert_n, nodes: Vec::new(), bounds: Bounds::EMPTY, open_edges, nonmanifold_edges };
-        s.build_tree();
+        let order = s.build_tree();
+        if let Some(ids) = source { *ids = order.iter().map(|i| ids[*i]).collect(); }
         s
     }
 
@@ -250,7 +259,7 @@ impl Surface {
         b
     }
 
-    fn build_tree(&mut self) {
+    fn build_tree(&mut self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.tris.len()).collect();
         let boxes: Vec<Bounds> = (0..self.tris.len()).map(|k| self.tri_bounds(k)).collect();
         let centers: Vec<V3> = boxes.iter().map(|b| mul(add(b.lo, b.hi), 0.5)).collect();
@@ -285,6 +294,7 @@ impl Surface {
         self.edge_n = order.iter().map(|&k| self.edge_n[k]).collect();
         self.bounds = nodes[0].b;
         self.nodes = nodes;
+        order
     }
 
     pub fn is_empty(&self) -> bool {

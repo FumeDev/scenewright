@@ -82,9 +82,11 @@ export interface TraceSetup {
   samples: number;
   bounces: number;
   shutter: number;
+  rollingReadout: number;
+  readoutBands: number;
   /** Angular radius of the sun in degrees: bigger = softer shadows. */
   sunSize: number;
-  lens: { blur: number; fnumber: number; focusPoint: Signal; focusDistance: Signal };
+  lens: { blur: number; fnumber: number; sensorHeightMm: number; blades: number; focusPoint: Signal; focusDistance: Signal };
   fog?: FogOptions;
   /** Largest brightness an indirect bounce may contribute (suppresses "fireflies"). 0 = unlimited. */
   clamp: number;
@@ -94,7 +96,7 @@ export interface TraceSetup {
    * A panorama (equirectangular, scene-linear) that lights the scene in place of the built-in sky
    * or studio, and the same blurred to what a matte surface facing each direction receives.
    */
-  environment?: { map: Tex; soft: Tex };
+  environment?: { map: Tex; soft: Tex; cdf?: Tex };
   /** A sheet of pictures surface() hooks read with scene_image(rect, uv). */
   images?: Tex;
   denoise: false | { strength: number };
@@ -143,6 +145,47 @@ export interface TraceResult {
 
 // ---------------------------------------------------------------- WGSL
 
+// Binary inversion of the spherical map's CDF. Within each cell sample
+// uniformly in azimuth and cos(theta), not in equirectangular UV.
+const ENVIRONMENT_SAMPLER = /* wgsl */ `
+var tr_cdf: texture_2d<f32>;
+fn tr_env_range(cell: vec2i) -> vec4f {
+    let hi = texel(tr_cdf, cell).rg;
+    let lo = vec2f(select(0.0, texel(tr_cdf, cell - vec2i(1, 0)).r, cell.x > 0),
+                   select(0.0, texel(tr_cdf, cell - vec2i(0, 1)).g, cell.y > 0));
+    return vec4f(lo, hi - lo);
+}
+fn tr_env_pdf(d: vec3f) -> f32 {
+    let uv = vec2f(fract(atan2(d.x, d.z) / 6.2831853 + 0.5), acos(clamp(d.y, -1.0, 1.0)) / 3.14159265);
+    let size = vec2i(textureDimensions(tr_cdf));
+    let cell = min(vec2i(uv * vec2f(size)), size - vec2i(1));
+    let r = tr_env_range(cell);
+    let theta = 3.14159265 / f32(size.y);
+    let area = 6.2831853 / f32(size.x) * (cos(f32(cell.y) * theta) - cos(f32(cell.y + 1) * theta));
+    return r.z * r.w / max(area, 1e-12);
+}
+fn tr_env_dir(u: vec2f) -> vec3f {
+    let size = vec2i(textureDimensions(tr_cdf));
+    var lo = vec2i(0);
+    var hi = size - vec2i(1);
+    while (lo.y < hi.y) {
+        let k = (lo.y + hi.y) / 2;
+        if (texel(tr_cdf, vec2i(0, k)).g <= u.y) { lo.y = k + 1; } else { hi.y = k; }
+    }
+    while (lo.x < hi.x) {
+        let k = (lo.x + hi.x) / 2;
+        if (texel(tr_cdf, vec2i(k, lo.y)).r <= u.x) { lo.x = k + 1; } else { hi.x = k; }
+    }
+    let r = tr_env_range(lo);
+    let f = clamp((u - r.xy) / max(r.zw, vec2f(1e-12)), vec2f(1e-5), vec2f(0.99999));
+    let phi = ((f32(lo.x) + f.x) / f32(size.x) - 0.5) * 6.2831853;
+    let theta = 3.14159265 / f32(size.y);
+    let y = mix(cos(f32(lo.y) * theta), cos(f32(lo.y + 1) * theta), f.y);
+    let radial = sqrt(max(1.0 - y * y, 0.0));
+    return vec3f(sin(phi) * radial, y, cos(phi) * radial);
+}
+`;
+
 const TRACE_WGSL = /* wgsl */ `
 // Layout note (as in the stage): vec3s first, then a vec2 pad, then scalars.
 struct Params {
@@ -151,11 +194,11 @@ struct Params {
     pad: vec2f,
     cam_azimuth: f32, cam_elevation: f32, cam_distance: f32, cam_fov: f32,
     prev_cam_azimuth: f32, prev_cam_elevation: f32, prev_cam_distance: f32, prev_cam_fov: f32,
-    lens_blur: f32, lens_fnumber: f32, focus_distance: f32,
+    lens_blur: f32, lens_fnumber: f32, focus_distance: f32, gate_height_mm: f32, blades: f32,
     env: f32, env_intensity: f32, sun_angle: f32,
     floor_mode: f32, floor_roughness: f32, floor_metallic: f32, floor_radius: f32,
     fog_density: f32, fog_radius: f32, fog_anisotropy: f32, fog_uniform: f32,
-    bounces: f32, clamp_indirect: f32, backdrop: f32, seed: f32, lights: f32, shutter: f32,
+    bounces: f32, clamp_indirect: f32, backdrop: f32, seed: f32, lights: f32, shutter: f32, rolling_readout: f32, readout_bands: f32,
     cache: f32, cache_cell: f32, cache_keep: f32,
     /// 1 on the first frame after a cut (and on frame 0): nothing from before belongs to it.
     fresh: f32,
@@ -178,7 +221,7 @@ var<storage, read> tr_tris: array<BvhTri>;
 
 /// The same types the real-time stage gives a surface() hook, so one hook serves both renderers.
 struct SurfacePoint { world: vec3f, local: vec3f, normal: vec3f, uv: vec2f, time: f32, view: vec3f }
-struct Surface { color: vec3f, metallic: f32, roughness: f32, emissive: vec3f, normal: vec3f, opacity: f32, transmission: f32, ior: f32, translucency: f32, scatter: f32 }
+struct Surface { color: vec3f, metallic: f32, roughness: f32, emissive: vec3f, normal: vec3f, opacity: f32, transmission: f32, ior: f32, translucency: f32, scatter: f32, coat: f32, coatRoughness: f32, coatIor: f32 }
 var<private> object_origin: vec3f;
 var<private> object_turn: mat3x3f;
 //IMAGES var tr_images: texture_2d<f32>;
@@ -338,7 +381,7 @@ fn tr_surface(hit: TrHit, o: vec3f, d: vec3f, time: f32, p: Params) -> TrSurf {
     let pos = o + d * hit.t;
     if (hit.obj == -2) {
         let up = vec3f(0.0, 1.0, 0.0);
-        return TrSurf(pos, up, Surface(p.floor_color, p.floor_metallic, p.floor_roughness, vec3f(0.0), up, 1.0, 0.0, 1.5, 0.0, 0.0));
+        return TrSurf(pos, up, Surface(p.floor_color, p.floor_metallic, p.floor_roughness, vec3f(0.0), up, 1.0, 0.0, 1.5, 0.0, 0.0, 0.0, 0.1, 1.5));
     }
     let i = hit.obj;
     let k = hit.tri;
@@ -357,11 +400,14 @@ fn tr_surface(hit: TrHit, o: vec3f, d: vec3f, time: f32, p: Params) -> TrSurf {
     if (dot(n, ng) < 0.0) { ng = -ng; }
     let local = (transpose(rot) * (pos - origin)) / s;
     let base = Surface(tr_objects[i].color.rgb, tr_objects[i].metallic, tr_objects[i].roughness, tr_objects[i].emissive.rgb, n, 1.0,
-                       tr_objects[i].transmission, tr_objects[i].ior, tr_objects[i].translucency, tr_objects[i].scatter);
+                       tr_objects[i].transmission, tr_objects[i].ior, tr_objects[i].translucency, tr_objects[i].scatter, 0.0, 0.1, 1.5);
     object_origin = origin;
     object_turn = rot;
     var m = tr_hook(i32(tr_objects[i].hook), SurfacePoint(pos, local, n, uv, time, -d), base);
     m.normal = normalize(m.normal);
+    m.coat = clamp(m.coat, 0.0, 1.0);
+    m.coatRoughness = clamp(m.coatRoughness, 0.0, 1.0);
+    m.coatIor = clamp(m.coatIor, 1.0, 4.0);
     m.color = clamp(m.color, vec3f(0.0), vec3f(1.0));
     return TrSurf(pos, ng, m);
 }
@@ -422,7 +468,7 @@ fn tr_vndf(ve: vec3f, alpha: f32, u: vec2f) -> vec3f {
 
 /// How much light from l leaves toward v (already times the cosine), and the chance
 /// tr_sample() would have picked l. Covers everything except the see-through part of glass.
-fn tr_eval(m: Surface, n: vec3f, v: vec3f, l: vec3f) -> TrEval {
+fn tr_eval_substrate(m: Surface, n: vec3f, v: vec3f, l: vec3f) -> TrEval {
     let ndl = dot(n, l);
     let ndv = dot(n, v);
     let through = clamp(m.translucency, 0.0, 1.0);
@@ -462,7 +508,7 @@ fn tr_eval(m: Surface, n: vec3f, v: vec3f, l: vec3f) -> TrEval {
 /// u picks the direction; picks makes the choices (which kind of surface this sample treats
 /// it as, then which layer or which side). Both come from evenly spread sets, so over a pixel's
 /// samples each choice is taken its fair number of times instead of by coin flips.
-fn tr_sample(m: Surface, n: vec3f, v: vec3f, entering: bool, u: vec2f, picks: vec2f) -> TrSample {
+fn tr_sample_substrate(m: Surface, n: vec3f, v: vec3f, entering: bool, u: vec2f, picks: vec2f) -> TrSample {
     var out = TrSample(vec3f(0.0), vec3f(0.0), 0.0, false, false, false);
     let alpha = max(m.roughness * m.roughness, 0.0025);
     let a2 = alpha * alpha;
@@ -537,6 +583,61 @@ fn tr_sample(m: Surface, n: vec3f, v: vec3f, entering: bool, u: vec2f, picks: ve
     return out;
 }
 
+// A separately sampled GGX dielectric over an opaque substrate. The
+// substrate loses the light reflected at the two boundary crossings.
+// This first-order approximation omits internal inter-reflections.
+fn tr_film_pass(m: Surface, nv: f32, nl: f32) -> f32 {
+    let f0 = tr_f0(m.coatIor);
+    return mix(1.0, (1.0 - tr_fres(f0, nv)) * (1.0 - tr_fres(f0, nl)), m.coat);
+}
+fn tr_film_chance(m: Surface, nv: f32) -> f32 {
+    if (m.coat <= 0.0 || m.coatIor <= 1.0 || m.transmission > 0.0 || m.scatter > 0.0) { return 0.0; }
+    return tr_coat_chance(m.coat * tr_fres(tr_f0(m.coatIor), nv), m.color);
+}
+fn tr_eval(m: Surface, n: vec3f, v: vec3f, l: vec3f) -> TrEval {
+    let base = tr_eval_substrate(m, n, v, l);
+    let nv = clamp(dot(n, v), 1e-5, 1.0);
+    let chance = tr_film_chance(m, nv);
+    if (chance == 0.0) { return base; }
+    let nl = dot(n, l);
+    let passed = tr_film_pass(m, nv, min(abs(nl), 1.0));
+    var result = TrEval(base.f * passed, base.pdf * (1.0 - chance), base.diffuse * passed);
+    if (nl > 0.0) {
+        let h = normalize(v + l);
+        let nh = clamp(dot(n, h), 0.0, 1.0);
+        let alpha = max(m.coatRoughness * m.coatRoughness, 0.0025);
+        let a2 = alpha * alpha;
+        let den = nh * nh * (a2 - 1.0) + 1.0;
+        let g = a2 / (3.14159265 * den * den * 4.0 * nv);
+        let lambda = 1.0 + tr_lambda(nv, a2);
+        result.f += vec3f(m.coat * tr_fres(tr_f0(m.coatIor), clamp(dot(v, h), 0.0, 1.0)) * g / (lambda + tr_lambda(nl, a2)));
+        result.pdf += chance * g / lambda;
+    }
+    return result;
+}
+fn tr_sample(m: Surface, n: vec3f, v: vec3f, entering: bool, u: vec2f, picks: vec2f) -> TrSample {
+    let nv = clamp(dot(n, v), 1e-5, 1.0);
+    let chance = tr_film_chance(m, nv);
+    if (picks.x < chance) {
+        let basis = tr_basis(n);
+        let alpha = max(m.coatRoughness * m.coatRoughness, 0.0025);
+        let h = basis * tr_vndf(transpose(basis) * v, alpha, u);
+        let l = reflect(-v, h);
+        let nl = dot(n, l);
+        if (nl <= 0.0) { return TrSample(l, vec3f(0.0), 0.0, false, false, false); }
+        let lambda = 1.0 + tr_lambda(nv, alpha * alpha);
+        let fr = tr_fres(tr_f0(m.coatIor), clamp(dot(v, h), 0.0, 1.0));
+        let weight = m.coat * fr * lambda / (chance * (lambda + tr_lambda(nl, alpha * alpha)));
+        return TrSample(l, vec3f(weight), tr_eval(m, n, v, l).pdf, false, true, false);
+    }
+    let remap = vec2f((picks.x - chance) / (1.0 - chance), picks.y);
+    var base = tr_sample_substrate(m, n, v, entering, u, remap);
+    if (chance > 0.0 && base.ok) {
+        base.weight *= tr_film_pass(m, nv, min(abs(dot(n, base.dir)), 1.0)) / (1.0 - chance);
+    }
+    return base;
+}
+
 // ---- light ----
 
 fn tr_softbox(dir: vec3f, center: vec3f, half_angle: f32, softness: f32) -> f32 {
@@ -582,8 +683,11 @@ fn tr_studio_share(k: i32) -> f32 {
     return w2 / (w0 + w1 + w2);
 }
 
-/// The chance per solid angle that tr_studio_dir() picks direction d.
-fn tr_studio_pdf(d: vec3f) -> f32 {
+//DIRECTION_SAMPLER
+
+/// The chance per solid angle that tr_direct_dir() picks direction d.
+fn tr_direct_pdf(d: vec3f) -> f32 {
+//CDF    if (true) { return tr_env_pdf(d); }
     var sum = 0.0;
     for (var k = 0; k < 3; k++) {
         let box = tr_studio_box(k);
@@ -593,7 +697,8 @@ fn tr_studio_pdf(d: vec3f) -> f32 {
 }
 
 /// A direction toward one of the softboxes.
-fn tr_studio_dir(u: vec2f, pick: f32) -> vec3f {
+fn tr_direct_dir(u: vec2f, pick: f32) -> vec3f {
+//CDF    if (true) { return tr_env_dir(u); }
     var k = 2;
     if (pick < tr_studio_share(0)) { k = 0; } else if (pick < tr_studio_share(0) + tr_studio_share(1)) { k = 1; }
     let box = tr_studio_box(k);
@@ -754,15 +859,26 @@ fn tr_camera(target_point: vec3f, azimuth: f32, elevation: f32, dist: f32, fov: 
     return TrCam(eye, r, cross(r, f), f, tan(radians(fov) * 0.5));
 }
 
-/// The ray through a point of the picture (uv: 0,0 top-left) and a point of the lens (unit disk).
+// A regular polygon is a fan of equal-area triangles. Uniformly choose
+// an edge, then use the square root mapping for area in its triangle.
+fn tr_aperture(u: vec2f, blades: f32) -> vec2f {
+    if (blades < 3.0) { return tr_disk(u); }
+    let sector = u.x * blades;
+    let step_angle = 6.28318530718 / blades;
+    let a = floor(sector) * step_angle;
+    let b = a + step_angle;
+    return sqrt(u.y) * mix(vec2f(cos(a), sin(a)), vec2f(cos(b), sin(b)), fract(sector));
+}
+
+/// The ray through a point of the picture (uv: 0,0 top-left) and a point of the lens.
 fn tr_ray(cam: TrCam, uv: vec2f, lens: vec2f, p: Params) -> mat2x3f {
     let aspect = sw.resolution.x / sw.resolution.y;
     let dir = normalize(cam.forward + cam.right * (uv.x * 2.0 - 1.0) * cam.tan_half * aspect + cam.up * (1.0 - uv.y * 2.0) * cam.tan_half);
     var focus = p.focus_distance;
     if (focus <= 0.0) { focus = max(dot(p.focus_point - cam.eye, cam.forward), 0.01); }
-    // Lens radius in meters: from a blur given as a share of the frame, and/or a physical f-number (24 mm tall sensor).
+    // Lens radius in meters: from a blur given as a share of the frame, and/or a physical f-number and gate height.
     var radius = p.lens_blur * focus * cam.tan_half;
-    if (p.lens_fnumber > 0.0) { radius += 0.012 / cam.tan_half / (2.0 * p.lens_fnumber); }
+    if (p.lens_fnumber > 0.0) { radius += (0.0005 * p.gate_height_mm) / cam.tan_half / (2.0 * p.lens_fnumber); }
     if (radius <= 0.0) { return mat2x3f(cam.eye, dir); }
     let sharp = cam.eye + dir * (focus / dot(dir, cam.forward));
     let lens_point = cam.eye + (cam.right * lens.x + cam.up * lens.y) * radius;
@@ -907,7 +1023,7 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
     let cos_max = cos(radians(max(p.sun_angle, 0.05)));
     let omega = 6.2831853 * (1.0 - cos_max);
     let max_depth = i32(p.bounces);
-    let studio = p.env < 0.5 && p.env_intensity > 0.0;
+    let sample_env = (p.env < 0.5 || TR_PANORAMA) && p.env_intensity > 0.0;
     // (tr_split) Light added at the first surface that is not its colored base's; whether
     // everything after it is "other" too (haze before it, or the bounce took the highlight);
     // and how much light there was once the first surface was done.
@@ -954,9 +1070,9 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
             var arriving = tr_env(d, p);
             // (Straight from the cache's surface: the sun and the softboxes are its reader's to add.)
             let direct_only = tr_indirect && depth == 1 && prev_kind == 1;
-            if (studio && prev_kind == 1) {
+            if (sample_env && prev_kind == 1) {
                 // The softboxes were also sampled directly at the last surface: share the credit.
-                let pe = tr_studio_pdf(d);
+                let pe = tr_direct_pdf(d);
                 arriving *= prev_pdf * prev_pdf / (prev_pdf * prev_pdf + pe * pe);
                 if (direct_only && pe > 0.0) { arriving = vec3f(0.0); }
             }
@@ -1034,7 +1150,7 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
                 n = ng;
                 v = ng;
                 eps = 2e-4 * (1.0 + out_hit.t);
-                m = Surface(vec3f(1.0), 0.0, 1.0, vec3f(0.0), n, 1.0, 0.0, 1.0, 0.0, 0.0);
+                m = Surface(vec3f(1.0), 0.0, 1.0, vec3f(0.0), n, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.1, 1.5);
             }
         }
 
@@ -1096,10 +1212,10 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
             }
         }
 
-        // The studio's softboxes, sampled directly: they are small and bright, and a bounce
+        // The studio softboxes or environment cells, sampled directly: they are small and bright, and a bounce
         // finds them only by luck.
-        if (studio && lit) {
-            let ed = tr_studio_dir(tr_pair(dim + 1u, rng), tr_rand(rng));
+        if (sample_env && lit) {
+            let ed = tr_direct_dir(tr_pair(dim + 1u, rng), tr_rand(rng));
             let ee = tr_eval(m, n, v, ed);
             if (ee.pdf > 0.0 && (dot(ng, ed) > 0.0 || m.translucency > 0.0)) {
                 let start = s.pos + ng * eps * sign(dot(ng, ed));
@@ -1114,7 +1230,7 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
                     // Weighed against the chance a bounce would have gone this way. Written so that a
                     // direction that falls a hair outside every softbox (pe = 0) counts for nothing
                     // instead of dividing by zero.
-                    let pe = tr_studio_pdf(ed);
+                    let pe = tr_direct_pdf(ed);
                     var share = pe / (pe * pe + ee.pdf * ee.pdf);
                     if (stop) { share = select(0.0, 1.0 / pe, pe > 0.0); }
                     let add = tr_clamp(thr * ee.f * tr_env(ed, p) * reach * share, depth, p);
@@ -1522,7 +1638,7 @@ fn tr_fill(i: u32, t: f32, p: Params) {
                 tr_start = true;
                 tr_indirect = true;
                 tr_start_t = hit.t;
-                tr_start_surf = TrSurf(s.pos, ng, Surface(vec3f(1.0), 0.0, 1.0, vec3f(0.0), n, 1.0, 0.0, 1.5, 0.0, 0.0));
+                tr_start_surf = TrSurf(s.pos, ng, Surface(vec3f(1.0), 0.0, 1.0, vec3f(0.0), n, 1.0, 0.0, 1.5, 0.0, 0.0, 0.0, 0.1, 1.5));
                 let arriving = tr_path(s.pos + n, -n, &rng, t, p);
                 tr_start = false;
                 tr_indirect = false;
@@ -1595,7 +1711,7 @@ fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
     let cam = tr_camera(p.cam_target, p.cam_azimuth, p.cam_elevation, p.cam_distance, p.cam_fov);
     camera_eye = cam.eye;
     let jitter = (tr_pair(0u, &rng) - 0.5) / sw.physical;
-    let ray = tr_ray(cam, uv + jitter, tr_disk(tr_pair(1u, &rng)), p);
+    let ray = tr_ray(cam, uv + jitter, tr_aperture(tr_pair(1u, &rng), p.blades), p);
     let c = tr_path(ray[0], ray[1], &rng, t, p);
     // A sample that is not a number, or infinite, is dropped. Tested on the bits: a GPU compiler
     // is allowed to assume such values never occur and optimize an ordinary comparison away.
@@ -1691,7 +1807,7 @@ fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
     let cam = tr_camera(p.cam_target, p.cam_azimuth, p.cam_elevation, p.cam_distance, p.cam_fov);
     camera_eye = cam.eye;
     let jitter = (tr_pair(0u, &rng) - 0.5) / sw.physical;
-    let ray = tr_ray(cam, uv + jitter, tr_disk(tr_pair(1u, &rng)), p);
+    let ray = tr_ray(cam, uv + jitter, tr_aperture(tr_pair(1u, &rng), p.blades), p);
     let hit = tr_scene(ray[0], ray[1], 1e30, p);
     // What the ray met, and where a camera without a lens sees that point.
     var id = 0.0;
@@ -1711,9 +1827,11 @@ fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
     let scale = sw.physical / sw.resolution;
     // The light was found at the start of the frame; this ray left a little later (the
     // shutter). Follow the surface back along its motion to where it was then.
-    if (p.shutter > 0.0) {
+    if (p.shutter > 0.0 || p.rolling_readout > 0.0) {
         let moved = textureLoad(tr_depths, clamp(vec2i(at * scale), vec2i(0), vec2i(sw.physical) - 1), 0).xy;
-        at -= moved * ((f32(sw.sample) + 0.5) / f32(max(sw.samples, 1u)) * p.shutter);
+        let scans = min(sw.physical.y, p.readout_bands);
+        let scan = (floor(uv.y * scans) + 0.5) / scans;
+        at -= moved * ((f32(sw.sample) + 0.5) / f32(max(sw.samples, 1u)) * p.shutter + scan * p.rolling_readout);
     }
     // That pixel, or the nearest one around it that holds this surface's light.
     let q = vec2i(floor(at * scale));
@@ -1747,7 +1865,7 @@ fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
     let cam = tr_camera(p.cam_target, p.cam_azimuth, p.cam_elevation, p.cam_distance, p.cam_fov);
     camera_eye = cam.eye;
     let jitter = (tr_pair(0u, &rng) - 0.5) / sw.physical;
-    let ray = tr_ray(cam, uv + jitter, tr_disk(tr_pair(1u, &rng)), p);
+    let ray = tr_ray(cam, uv + jitter, tr_aperture(tr_pair(1u, &rng), p.blades), p);
     let c = tr_path(ray[0], ray[1], &rng, t, p);
     let bits = bitcast<vec4u>(c);
     if (any((bits & vec4u(0x7f800000u)) == vec4u(0x7f800000u))) { return vec4f(0.0); }
@@ -2286,6 +2404,9 @@ export function pathtrace(setup: TraceSetup): TraceResult {
   let lib = (hard ? "enable wgpu_ray_query;\n" : "") + TRACE_WGSL
     .replace("//GEOMETRY", hard ? `const TR_GLASS = ${glass};\n${GEOMETRY_HARD}` : GEOMETRY_SOFT)
     .replace("//HOOKS", hooks).replace("//FOGHOOK", fogCode && /\bfn\s+fog_density\s*\(/.test(fogCode) ? fogCode : DEFAULT_FOG);
+  const cdf = setup.environment?.cdf;
+  lib = lib.replace("//DIRECTION_SAMPLER", `const TR_PANORAMA = ${!!cdf};\n${cdf ? ENVIRONMENT_SAMPLER : ""}`);
+  if (cdf) lib = lib.replace(/\/\/CDF/g, "");
   if (setup.environment) lib = lib.replace(/\/\/ENVMAP/g, "");
   if (setup.images) lib = lib.replace(/\/\/IMAGES/g, "");
   // Three versions of the library: without a light cache, reading it, and (the kernel that
@@ -2395,18 +2516,19 @@ export function pathtrace(setup: TraceSetup): TraceResult {
     prev_cam_target: delayed(s.cam_target, 1 / setup.fps), prev_cam_azimuth: delayed(s.cam_azimuth, 1 / setup.fps), prev_cam_elevation: delayed(s.cam_elevation, 1 / setup.fps),
     prev_cam_distance: delayed(s.cam_distance, 1 / setup.fps), prev_cam_fov: delayed(s.cam_fov, 1 / setup.fps),
     focus_point: setup.lens.focusPoint, focus_distance: setup.lens.focusDistance, lens_blur: setup.lens.blur, lens_fnumber: setup.lens.fnumber,
+    gate_height_mm: setup.lens.sensorHeightMm, blades: setup.lens.blades,
     sun_dir: s.sun_dir, sun_color: s.sun_color, sky_color: s.sky_color, ground_color: s.ground_color, env: s.env, env_intensity: s.env_intensity,
     sun_angle: setup.sunSize,
     floor_mode: setup.floor.mode, floor_color: setup.floor.color, floor_roughness: setup.floor.roughness, floor_metallic: setup.floor.metallic, floor_radius: setup.floor.radius, floor_center: setup.floor.center,
     fog_density: fog?.density ?? 0, fog_color: fog?.color ?? [0.92, 0.94, 0.97], fog_center: fog?.center ?? setup.sceneCenter,
     fog_radius: fog?.radius ?? setup.sceneRadius * 3, fog_anisotropy: fog?.anisotropy ?? 0.3, fog_uniform: fogCode ? 0 : 1,
     bounces: setup.bounces, clamp_indirect: setup.clamp, backdrop: setup.backdrop ? 1 : 0, seed: 0, pad: [0, 0],
-    lights: items.filter((it) => it.light).length, shutter: setup.shutter,
+    lights: items.filter((it) => it.light).length, shutter: setup.shutter, rolling_readout: setup.rollingReadout, readout_bands: setup.readoutBands,
     // (The cache: off except for the fast mode's light paths. Cells are 1/50 of the scene across.)
     cache: 0, cache_cell: Math.max(setup.sceneRadius / 50, 1e-3), cache_keep: 0,
     fresh: freshAt(setup.cuts ?? [], setup.fps),
   };
-  const bind = { tr_objects: objects, tr_tris: traced.tris, ...(hard ? { tr_world: objects } : { tr_nodes: traced.nodes }), ...(setup.environment ? { tr_envmap: setup.environment.map, tr_envsoft: setup.environment.soft } : {}), ...(setup.images ? { tr_images: setup.images } : {}) };
+  const bind = { tr_objects: objects, tr_tris: traced.tris, ...(hard ? { tr_world: objects } : { tr_nodes: traced.nodes }), ...(cdf ? { tr_cdf: cdf } : {}), ...(setup.environment ? { tr_envmap: setup.environment.map, tr_envsoft: setup.environment.soft } : {}), ...(setup.images ? { tr_images: setup.images } : {}) };
 
   const scale = setup.resolution;
   const guide = image(kernel("guide"), { id: `${id}.guide`, params, bind, scale });
@@ -2451,7 +2573,7 @@ export function pathtrace(setup: TraceSetup): TraceResult {
   // With adaptive sampling each half first takes a quarter of its samples everywhere…
   const first = setup.adaptive && !setup.fast && half >= 16 ? Math.max(8, Math.round(half / 4)) : half;
   let halves = [0, 1].map((n) => image(kernel(setup.fast ? "light" : "color", setup.fast), {
-    id: `${id}.samples-${n ? "b" : "a"}`, params: { ...lit, seed: n * 977 + 1 }, bind: pure ? { ...bind, ...pure } : bind, samples: first, shutter: setup.fast ? 0 : setup.shutter, scale,
+    id: `${id}.samples-${n ? "b" : "a"}`, params: { ...lit, seed: n * 977 + 1 }, bind: pure ? { ...bind, ...pure } : bind, samples: first, shutter: setup.fast ? 0 : setup.shutter, rollingReadout: setup.fast ? 0 : setup.rollingReadout, readoutBands: setup.readoutBands, scale,
   }));
   // Fast mode: each half has two layers (base light and other light), each kept over frames.
   let others: Tex[] = [];
@@ -2467,7 +2589,7 @@ export function pathtrace(setup: TraceSetup): TraceResult {
     const need = image(NEED_MORE, { id: `${id}.need`, bind: { noise: grain, half_a: halves[0], half_b: halves[1], albedo }, params: { threshold: setup.adaptive.threshold }, scale });
     halves = halves.map((base, n) => {
       const more = image(kernel("more"), {
-        id: `${id}.more-${n ? "b" : "a"}`, params: { ...params, seed: n * 977 + 4001 }, bind: { ...bind, tr_need: need }, samples: half - first, shutter: setup.shutter, scale,
+        id: `${id}.more-${n ? "b" : "a"}`, params: { ...params, seed: n * 977 + 4001 }, bind: { ...bind, tr_need: need }, samples: half - first, shutter: setup.shutter, rollingReadout: setup.rollingReadout, readoutBands: setup.readoutBands, scale,
       });
       return image(JOIN_MORE, { id: `${id}.joined-${n ? "b" : "a"}`, bind: { half: base, more, need }, params: { first, extra: half - first, channel: 0 }, scale });
     });
@@ -2493,7 +2615,7 @@ export function pathtrace(setup: TraceSetup): TraceResult {
     color = image(kernel("resolve"), {
       id: `${id}.resolved`, params: { ...params, seed: 9 },
       bind: { ...bind, tr_ids: albedo, tr_depths: motion, tr_tintmap: pure!.tr_tintmap, tr_normals: guide, tr_light: color, tr_other_light: clean(others, "other-") },
-      samples: Math.min(64, Math.max(16, Math.round(setup.samples / 8))), shutter: setup.shutter, scale,
+      samples: Math.min(64, Math.max(16, Math.round(setup.samples / 8))), shutter: setup.shutter, rollingReadout: setup.rollingReadout, readoutBands: setup.readoutBands, scale,
     });
   }
   return { color, guide, albedo, motion };

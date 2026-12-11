@@ -158,6 +158,7 @@ impl Live {
             "warnings": self.warnings,
             "logs": self.logs,
             "reloadMs": self.reload_ms,
+            "reuse": {"kernelHits": self.engine.reuse_stats().0, "bufferHits": self.engine.reuse_stats().1, "bytes": self.engine.reuse_stats().2},
             "scale": self.scale,
             "overridesApplied": self.overrides_applied,
         });

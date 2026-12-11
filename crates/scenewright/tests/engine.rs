@@ -1431,3 +1431,34 @@ export default video({ size: [320, 180], fps: 30, duration: 10 }, () => {
     assert_eq!(before, after);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn rolling_readout_times_the_image_and_live_rows_together() {
+    let (dir, path) = temp_script(
+        "rolling-readout",
+        r#"import { buffer, image, key, video, wgsl } from "scenewright";
+export default video({ size: [32, 32], fps: 20, duration: 1 }, () => {
+  const v = key([0, 0], [1, 20]);
+  const rows = buffer(1, { live: [{ x: v }] });
+  return image(wgsl`
+struct Row { x: f32 }
+var<storage, read> data: array<Row>;
+struct Params { x: f32 }
+fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
+    return vec4f(t * 20.0, p.x, data[0].x, 1.0);
+}`, { params: { x: v }, bind: { data: rows }, samples: 4, shutter: 0.25, rollingReadout: 0.5, readoutBands: 4 });
+});"#,
+    );
+    let mut engine = Engine::new().expect("gpu");
+    let out = run_script(&path, &mut engine.fonts).expect("script");
+    let mut program = Program::compile(&mut engine, out.graph, 1.0).expect("compile");
+    program.render_frame(&mut engine, 0).unwrap();
+    let image = capture(&engine, &program, None).unwrap();
+    for y in 0..32 {
+        let expected = 0.125 + (y / 8) as f32 * 0.125 + 0.0625;
+        for &v in &image.linear[y * 32][..3] {
+            assert!((v - expected).abs() < 1e-4, "row {y} should be {expected}, got {v}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

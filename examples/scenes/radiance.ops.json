@@ -1,0 +1,26 @@
+[
+  {"op":"field","name":"height","expr":{"y":"position"}},
+  {"op":"field","name":"reflections","expr":{
+    "add":[
+      {"mix":[[0.025,0.017,0.015],[0.38,0.5,0.75],{"smoothstep":[-0.45,0.8,{"field":"height"}]}]},
+      {"mul":[[17,12,8],{"smoothstep":[0.89,0.95,{"dot":["position",{"normalize":[-0.92,1.15,0.49]}]}]}]}
+    ]
+  }},
+  {"op":"world","ground":{"color":"#514f50","roughness":0.48},
+   "environment":{"field":{"field":"reflections"},"width":512,"rotation":10},
+   "volume":{"radius":8,"scattering":0.007,"absorption":0.002,"field":{"noise":{"mul":["position",1.6]}}}},
+  {"op":"material","name":"bare","color":"#b66544","metallic":0.93,"roughness":0.47},
+  {"op":"material","name":"sealed","color":"#b66544","metallic":0.93,"roughness":0.47,
+   "coat":{"weight":1,"ior":1.57,"roughness":0.09}},
+  {"op":"material","name":"broken","mix":{"a":"bare","b":"sealed",
+      "weight":{"smoothstep":[0.41,0.56,{"fbm":[{"mul":["position",8]},4]}]}}},
+  {"op":"add","path":"left","shape":{"kind":"sphere","radius":0.4},"material":"bare","place":{"on":"ground","at":[-1.02,0]}},
+  {"op":"copy","path":"left","to":"center","place":{"on":"ground","at":[0,0]}},
+  {"op":"set","path":"center","material":"sealed"},
+  {"op":"copy","path":"left","to":"right","place":{"on":"ground","at":[1.02,0]}},
+  {"op":"set","path":"right","material":"broken"},
+  {"op":"add","path":"rim","shape":{"kind":"torus","radius":0.46,"tube":0.014},
+   "material":{"channels":{"emissive":{"mul":[[0.9,5,9],{"smoothstep":[-0.45,0.05,{"z":"position"}]}]}}}},
+  {"op":"camera","name":"main","target":["left","center","right"],"azimuth":6,"fov":21,"elevation":12,"distance":5.35},
+  {"op":"render","size":[960,540],"camera":"main","samples":64,"bounces":5}
+]

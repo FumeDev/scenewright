@@ -358,6 +358,8 @@ export interface ObjectOptions {
   metallic?: Signal;
   /** Light the surface gives off, linear RGB (values above 1 glow with bloom). */
   emissive?: Signal;
+  /** Explicitly include or exclude this object from direct emitter sampling, e.g. when only a surface hook emits. */
+  sampleEmission?: boolean;
   /** 0 (solid) to 1 (clear like glass; `color` tints what is seen through it). Only the path tracer shows it. */
   transmission?: Signal;
   /** Index of refraction for clear materials and highlights: 1.33 water, 1.5 glass (default), 2.4 diamond. */
@@ -406,6 +408,8 @@ interface ModelPart { mesh: Mesh; name: string; color: V3; metallic: number; rou
 
 /** A 3D object: plain data. Placement helpers return modified copies. */
 export interface Object3D {
+  /** Support shape in mesh space for the motion checker. */
+  round?: "cylinder" | "sphere";
   readonly type: "object3d";
   /** The geometry (for a model: its overall bounds). */
   readonly mesh: Mesh;
@@ -466,19 +470,19 @@ export function box(options: ObjectOptions & { size?: V3 | number; radius?: numb
 /** A sphere resting on the ground. */
 export function sphere(options: ObjectOptions & { radius?: number } = {}): Object3D {
   const { radius = 0.5, ...rest } = options;
-  return object(sphereMesh(radius), rest);
+  return { ...object(sphereMesh(radius), rest), round: "sphere" };
 }
 
 /** An upright cylinder resting on the ground. */
 export function cylinder(options: ObjectOptions & { radius?: number; height?: number } = {}): Object3D {
   const { radius = 0.5, height = 1, ...rest } = options;
-  return object(cylinderMesh(radius, height), rest);
+  return { ...object(cylinderMesh(radius, height), rest), round: "cylinder" };
 }
 
 /** An upright cone resting on the ground. */
 export function cone(options: ObjectOptions & { radius?: number; height?: number } = {}): Object3D {
   const { radius = 0.5, height = 1, ...rest } = options;
-  return object(cylinderMesh(radius, height, 48, 0), rest);
+  return { ...object(cylinderMesh(radius, height, 48, 0), rest), round: "cylinder" };
 }
 
 /**
@@ -489,13 +493,13 @@ export function cone(options: ObjectOptions & { radius?: number; height?: number
  */
 export function lathe(options: ObjectOptions & { profile: [radius: number, height: number][]; segments?: number }): Object3D {
   const { profile, segments, ...rest } = options;
-  return object(latheMesh(profile, segments), rest);
+  return { ...object(latheMesh(profile, segments), rest), round: "cylinder" };
 }
 
 /** A ring lying flat on the ground. `rotate: [90, 0, 0]` stands it up. */
 export function torus(options: ObjectOptions & { radius?: number; tube?: number } = {}): Object3D {
   const { radius = 0.5, tube = 0.15, ...rest } = options;
-  return object(torusMesh(radius, tube), rest);
+  return { ...object(torusMesh(radius, tube), rest), round: "cylinder" };
 }
 
 /** A flat sheet lying on the ground: `size` is [width (X), depth (Z)]. `cells` subdivides it for `displace`. */
@@ -535,6 +539,7 @@ export function model(src: string, options: ObjectOptions & { height?: number } 
 }
 
 function pullsFocus(focus: unknown): boolean {
+  if (isSampled(focus)) return focus.dims === 3;
   const keys = focus && typeof focus === "object" && !Array.isArray(focus) ? (focus as { keys?: unknown[] }).keys : undefined;
   return Array.isArray(keys) && Array.isArray((keys[0] as unknown[])?.[1]);
 }
@@ -1005,6 +1010,10 @@ export interface Camera {
   blur?: number;
   /** Or a physical lens: the f-number (2.8, 1.4…) on a 24 mm tall sensor. Scenes are in meters, so small objects need `blur` instead. */
   aperture?: number;
+  /** Active gate height after cropping, in millimeters. */
+  sensorHeightMm?: number;
+  /** Regular polygon iris, 3–64 blades. Circular when omitted. */
+  apertureBlades?: number;
   /**
    * What is sharp: an object, a distance in meters from the camera, or a focus pull between
    * objects — `focus: focusPull([0, ring], [4, mug])`. Default: the target.
@@ -1029,6 +1038,8 @@ const LIGHTING: Record<LightingName, Light> = {
 };
 
 export interface StageOptions {
+  /** Diagnostic surface evaluation before lighting and tonemapping. */
+  pass?: "normals" | "albedo" | "roughness" | "metallic" | "depth" | "uv" | "curvature" | "emission" | "properties";
   id?: string;
   /** Default: a three-quarter view that frames every object. */
   camera?: Camera;
@@ -1062,6 +1073,10 @@ export interface StageOptions {
   bounces?: number;
   /** Path tracer: motion blur. The share of each frame the shutter is open: 0 = none (default), 0.5 = film-like. */
   shutter?: number;
+  /** Top-to-bottom delay in frame intervals. 0 (global shutter) to 1. */
+  rollingReadout?: number;
+  /** Number of separately timed scan groups for a rolling shutter (32). */
+  readoutBands?: number;
   /** Path tracer: remove the remaining grain. Default true; `{ strength }` above 1 smooths more. */
   denoise?: boolean | { strength?: number };
   /**
@@ -1115,6 +1130,8 @@ export interface Environment {
   map: Tex;
   /** The same, blurred to what a matte surface facing each direction receives. */
   soft: Tex;
+  /** Area-weighted CDF built from this map for sampling directions. */
+  cdf?: Tex;
   intensity: number;
 }
 
@@ -1130,8 +1147,10 @@ export function environment(pano: Tex, options: { intensity?: number; id?: strin
     `var src: texture_2d<f32>;
 fn image(uv: vec2f) -> vec4f {
     let size = vec2i(textureDimensions(src));
-    let block = max(size / vec2i(64, 32), vec2i(1));
-    let corner = vec2i(uv * vec2f(64.0, 32.0)) * block;
+    let pixel = vec2i(uv * sw.physical);
+    let dst = vec2i(sw.physical);
+    let corner = pixel * size / dst;
+    let block = max((pixel + vec2i(1)) * size / dst - corner, vec2i(1));
     var sum = vec3f(0.0);
     for (var y = 0; y < block.y; y++) { for (var x = 0; x < block.x; x++) { sum += texel(src, corner + vec2i(x, y)).rgb; } }
     return vec4f(sum / f32(block.x * block.y), 1.0);
@@ -1149,9 +1168,10 @@ fn image(uv: vec2f) -> vec4f {
     let n = dir_of(uv);
     var sum = vec3f(0.0);
     var weight = 0.0;
-    for (var y = 0; y < 32; y++) {
-        for (var x = 0; x < 64; x++) {
-            let at = (vec2f(f32(x), f32(y)) + 0.5) / vec2f(64.0, 32.0);
+    let size = vec2i(textureDimensions(src));
+    for (var y = 0; y < size.y; y++) {
+        for (var x = 0; x < size.x; x++) {
+            let at = (vec2f(f32(x), f32(y)) + 0.5) / vec2f(size);
             // Each texel of a panorama covers less sky toward the poles.
             let w = max(dot(n, dir_of(at)), 0.0) * sin(at.y * 3.14159265);
             sum += texel(src, vec2i(x, y)).rgb * w;
@@ -1162,7 +1182,67 @@ fn image(uv: vec2f) -> vec4f {
 }`,
     { id: `${id}.soft`, size: [64, 32], bind: { src: small } },
   );
-  return { map: pano, soft, intensity: options.intensity ?? 1 };
+  // Direction importance sampling, independent of the source representation.
+  // Store inclusive row-conditional and marginal CDFs. The trace kernel reads
+  // these same rounded values when computing the PDF of each sampled cell.
+  const rows = image(
+    `var src: texture_2d<f32>;
+fn image(uv: vec2f) -> vec4f {
+    let size = vec2i(textureDimensions(src));
+    let cell = vec2i(uv * vec2f(size));
+    var total = 0.0;
+    var partial = 0.0;
+    for (var x = 0; x < size.x; x++) {
+        total += max(luma(texel(src, vec2i(x, cell.y)).rgb), 1e-6);
+        if (x == cell.x) { partial = total; }
+    }
+    return vec4f(partial / total, total / f32(size.x) * sin(uv.y * 3.14159265), 0.0, 1.0);
+}`, { id: `${id}.rows`, size: [64, 32], bind: { src: small } },
+  );
+  const cdf = image(
+    `var src: texture_2d<f32>;
+fn image(uv: vec2f) -> vec4f {
+    let size = vec2i(textureDimensions(src));
+    let cell = vec2i(uv * vec2f(size));
+    var total = 0.0;
+    var partial = 0.0;
+    for (var y = 0; y < size.y; y++) {
+        total += max(texel(src, vec2i(0, y)).g, 1e-6);
+        if (y == cell.y) { partial = total; }
+    }
+    return vec4f(texel(src, cell).r, partial / total, 0.0, 1.0);
+}`, { id: `${id}.cdf`, size: [64, 32], bind: { src: rows } },
+  );
+  return { map: pano, soft, cdf, intensity: options.intensity ?? 1 };
+}
+
+/** Project the same directional radiance seen by reflection rays behind uncovered
+ * pixels. Includes the shadow-catcher's transparent area, before tone mapping. */
+export function environmentView(map: Tex, options: {
+  id: string; azimuth: Signal; elevation: Signal; fov: Signal;
+  intensity: number; foreground?: Tex; exposure?: Signal;
+}): Tex {
+  const front = options.foreground;
+  return image(`struct Params { az: f32, el: f32, fov: f32, gain: f32, exposure: f32 }
+var pano: texture_2d<f32>;
+${front ? "var foreground: texture_2d<f32>;" : ""}
+fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
+    let a = radians(p.az);
+    let e = radians(p.el);
+    let forward = -vec3f(sin(a) * cos(e), sin(e), cos(a) * cos(e));
+    let right = vec3f(cos(a), 0.0, -sin(a));
+    let up = cross(right, forward);
+    let plane = vec2f((2.0 * uv.x - 1.0) * sw.resolution.x / sw.resolution.y, 1.0 - 2.0 * uv.y) * tan(0.5 * radians(p.fov));
+    let d = normalize(forward + right * plane.x + up * plane.y);
+    let edge = 0.5 / f32(textureDimensions(pano).y);
+    let at = vec2f(atan2(d.x, d.z) / 6.2831853 + 0.5, clamp(acos(clamp(d.y, -1.0, 1.0)) / 3.14159265, edge, 1.0 - edge));
+    let incoming = textureSampleLevel(pano, repeat_sampler, at, 0.0).rgb * p.gain;
+    ${front ? `let shot = sample(foreground, uv);
+    return vec4f(shot.rgb + (1.0 - shot.a) * incoming, 1.0);` : "return vec4f(aces(incoming * p.exposure), 1.0);"}
+}`, {
+    id: options.id, bind: { pano: map, ...(front ? { foreground: front } : {}) },
+    params: { az: options.azimuth, el: options.elevation, fov: options.fov, gain: options.intensity, exposure: options.exposure ?? 1 },
+  });
 }
 
 // The WGSL every stage kernel shares. Hooks: `surface` and `displace` (see ObjectOptions.shader).
@@ -1191,7 +1271,7 @@ var<storage, read> stage_indices: array<u32>;
 /// What your surface() hook receives about the point being shaded.
 struct SurfacePoint { world: vec3f, local: vec3f, normal: vec3f, uv: vec2f, time: f32, view: vec3f }
 /// What surface() returns: change any field of \`base\` and return it.
-struct Surface { color: vec3f, metallic: f32, roughness: f32, emissive: vec3f, normal: vec3f, opacity: f32, transmission: f32, ior: f32, translucency: f32, scatter: f32 }
+struct Surface { color: vec3f, metallic: f32, roughness: f32, emissive: vec3f, normal: vec3f, opacity: f32, transmission: f32, ior: f32, translucency: f32, scatter: f32, coat: f32, coatRoughness: f32, coatIor: f32 }
 
 //IMAGES var stage_images: texture_2d<f32>;
 /// A picture from the stage's sheet of pictures (\`images\`): \`rect\` is where it lies on the sheet, \`uv\` repeats.
@@ -1209,6 +1289,7 @@ struct StageV {
     @location(2) uv: vec2f,
     @location(3) local: vec3f,
     @location(4) tint: vec3f,
+//INSTANCED    @location(5) @interpolate(flat) origin_yaw: vec4f,
 }
 
 fn stage_rotation(deg: vec3f) -> mat3x3f {
@@ -1269,20 +1350,24 @@ fn stage_point(instance: u32, vertex: u32, t: f32, p: Params) -> StageV {
     object_origin = p.position + p.offset;
     object_turn = stage_rotation(p.rotate);
     camera_eye = stage_eye(p);
-    let mv = stage_verts[stage_indices[vertex]];
-    let uv = vec2f(mv.pos_u.w, mv.normal_v.w);
-    let mesh_normal = mv.normal_v.xyz;
-    let local = displace(mv.pos_u.xyz, mesh_normal, uv, t);
-    let rot = stage_rotation(p.rotate);
-    var world = rot * (local * p.scale) + p.position + p.offset;
-    var normal = rot * (mesh_normal / max(p.scale, vec3f(0.0001)));
-    var tint = vec3f(1.0);
+    var v: StageV;
+    v.tint = vec3f(1.0);
+    var size = p.scale;
+    // Scatter runs in the parent's frame. The displacement and surface
+    // hooks see the resulting instance, as do rays hitting the same copy.
 //INSTANCED    let inst = stage_instances[instance];
-//INSTANCED    let yaw = stage_rotation(vec3f(0.0, inst.tint_yaw.w, 0.0));
-//INSTANCED    world = yaw * (rot * (local * p.scale)) * inst.pos_scale.w + scatter(inst.pos_scale.xyz, t) + p.position + p.offset;
-//INSTANCED    normal = yaw * normal;
-//INSTANCED    tint = inst.tint_yaw.xyz;
-    return StageV(vec4f(0.0), world, normalize(normal), uv, local, tint);
+//INSTANCED    object_origin = p.position + scatter(inst.pos_scale.xyz, t) + p.offset;
+//INSTANCED    object_turn = stage_rotation(p.rotate + vec3f(0.0, inst.tint_yaw.w, 0.0));
+//INSTANCED    size *= inst.pos_scale.w;
+//INSTANCED    v.origin_yaw = vec4f(object_origin, inst.tint_yaw.w);
+//INSTANCED    v.tint = inst.tint_yaw.xyz;
+    let mv = stage_verts[stage_indices[vertex]];
+    v.uv = vec2f(mv.pos_u.w, mv.normal_v.w);
+    v.local = displace(mv.pos_u.xyz, mv.normal_v.xyz, v.uv, t);
+    v.world = object_turn * (v.local * size) + object_origin;
+    let safe_size = select(size, vec3f(1e-6), abs(size) < vec3f(1e-6));
+    v.normal = normalize(object_turn * (mv.normal_v.xyz / safe_size));
+    return v;
 }
 
 fn stage_softbox(dir: vec3f, center: vec3f, half_angle: f32, softness: f32) -> f32 {
@@ -1340,9 +1425,12 @@ fn stage_shade(v: StageV, t: f32, p: Params) -> vec4f {
     let eye = stage_eye(p);
     let view = normalize(eye - v.world);
     object_origin = p.position + p.offset;
-    object_turn = stage_rotation(p.rotate);
+    var turn = p.rotate;
+//INSTANCED    object_origin = v.origin_yaw.xyz;
+//INSTANCED    turn.y += v.origin_yaw.w;
+    object_turn = stage_rotation(turn);
     camera_eye = eye;
-    let base = Surface(p.base_color * v.tint, p.metallic, p.roughness, p.emissive * v.tint, normalize(v.normal), p.opacity, 0.0, 1.5, p.translucency, 0.0);
+    let base = Surface(p.base_color * v.tint, p.metallic, p.roughness, p.emissive * v.tint, normalize(v.normal), p.opacity, 0.0, 1.5, p.translucency, 0.0, 0.0, 0.1, 1.5);
     let s = surface(SurfacePoint(v.world, v.local, base.normal, v.uv, t, view), base);
     var n = normalize(s.normal);
     if (p.flat_normals > 0.5) { n = normalize(cross(dpdx(v.world), dpdy(v.world))); }
@@ -1379,6 +1467,19 @@ fn stage_shade(v: StageV, t: f32, p: Params) -> vec4f {
     color += ambient * s.color * (1.0 - s.metallic) * mix(0.75, 1.0, lit);
     let fr = f0 + (max(vec3f(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0);
     color += stage_env(reflect(-view, n), rough, p) * fr * mix(0.6, 1.0, lit);
+    // Preview the independent dielectric layer with the same GGX lobe.
+    if (s.coat > 0.0 && s.coatIor > 1.0) {
+        let k = clamp(s.coat, 0.0, 1.0);
+        let r = (s.coatIor - 1.0) / (s.coatIor + 1.0);
+        let cv = r * r + (1.0 - r * r) * pow(max(1.0 - ndv, 0.0), 5.0);
+        let ch = r * r + (1.0 - r * r) * pow(max(1.0 - vdh, 0.0), 5.0);
+        let cr = clamp(s.coatRoughness, 0.05, 1.0);
+        let ca = cr * cr * cr * cr;
+        let cd = ndh * ndh * (ca - 1.0) + 1.0;
+        let cj = 0.5 / max(ndl * sqrt(ndv * ndv * (1.0 - ca) + ca) + ndv * sqrt(ndl * ndl * (1.0 - ca) + ca), 0.0001);
+        color *= mix(1.0, (1.0 - cv) * (1.0 - cv), k);
+        color += k * (ch * ca * cj / (3.14159265 * cd * cd) * p.sun_color * ndl * lit + stage_env(reflect(-view, n), cr, p) * cv);
+    }
     color += s.emissive;
     if (p.shadow_only > 1.5) {
         // A visible floor has no edge: it dissolves into whatever is behind the stage.
@@ -1415,9 +1516,20 @@ const TAILS = {
 };
 
 /** Assemble one kernel: the object's own WGSL first (so its error lines are its own), then the library. */
-function stageKernel(pass: keyof typeof TAILS, user: Kernel | undefined, instanced: boolean, shadows: boolean, envmap = false, images = false): Kernel {
+function stageKernel(pass: keyof typeof TAILS, user: Kernel | undefined, instanced: boolean, shadows: boolean, envmap = false, images = false, diagnostic?: StageOptions["pass"]): Kernel {
   const code = user?.code ?? "";
   let lib = STAGE_WGSL;
+  if (diagnostic) {
+    const channels = {
+      properties: "vec3f(s.roughness, s.metallic, distance(eye, v.world))",
+      normals: "0.5 + 0.5 * n", albedo: "s.color", roughness: "vec3f(s.roughness)", metallic: "vec3f(s.metallic)",
+      depth: "vec3f(1.0 / (1.0 + distance(eye, v.world)))", uv: "vec3f(fract(v.uv), 0.0)",
+      curvature: "vec3f(1.0 - exp(-0.05 * length(fwidth(n)) / max(1e-6, length(fwidth(v.world)))))", emission: "s.emissive",
+    };
+    if (!Object.hasOwn(channels, diagnostic)) throw new Error("Unknown surface pass " + diagnostic);
+    lib = lib.replace("    let lit = stage_shadow(v.world, n, p);", `    if (true) { return vec4f(${channels[diagnostic]}, 1.0); }
+    let lit = stage_shadow(v.world, n, p);`);
+  }
   if (instanced) lib = lib.replace(/\/\/INSTANCED/g, "");
   if (envmap && pass === "color") lib = lib.replace(/\/\/ENVMAP/g, "");
   if (shadows && pass === "color") lib = lib.replace(/\/\/SHADOWS/g, "");
@@ -1747,13 +1859,13 @@ export function stage(objects: Object3D[], options: StageOptions = {}): Tex {
         // A part of a model or group carries the whole thing's box: trace it with its own.
         const mesh = p.obj.parts ? tight(p.mesh) : p.mesh;
         return [{
-          ...base, name: p.label, mesh, position: p.obj.position, light: glows(p.params.emissive as Signal),
+          ...base, name: p.label, mesh, position: p.obj.position, light: o.sampleEmission ?? glows(p.params.emissive as Signal),
           offset: p.params.offset, rotate: p.params.rotate, scale: p.params.scale, color: p.params.base_color, emissive: p.params.emissive,
           // A mesh GPU code rewrites every frame: the tracer rebuilds its triangles from the buffer.
           ...(p.obj.live ? { live: p.obj.live, pad: p.obj.pad ?? Math.max(...p.mesh.bounds[1].map((v, k) => v - p.mesh.bounds[0][k])) } : {}),
         }];
       }
-      if (o.shader || !isStatic(o.rotate) || !isStatic(o.scale)) throw new Error(`${p.name}: the path tracer can trace plain \`instances\` (no shader, no animated rotate or scale on the object). Render this stage in real time, or scatter fewer separate objects`);
+      if ((o.shader && /\bfn\s+(?:displace|scatter)\s*\(/.test(o.shader.code)) || !isStatic(o.rotate) || !isStatic(o.scale)) throw new Error(`${p.name}: the path tracer can trace plain \`instances\` (no displace/scatter hooks, no animated rotate or scale on the object). Render this stage in real time, or scatter fewer separate objects`);
       const rows = o.instances!, turn = (o.rotate ?? [0, 0, 0]) as V3, size = scale3(o.scale);
       const upright = Math.abs(turn[0]) < 1e-9 && Math.abs(turn[2]) < 1e-9;
       const plain = (v: Signal) => Array.isArray(v) && v.every((x) => typeof x === "number");
@@ -1772,13 +1884,14 @@ export function stage(objects: Object3D[], options: StageOptions = {}): Tex {
             position: [p.obj.position[0] + r.pos[0] + shift[0], p.obj.position[1] + r.pos[1] + shift[1], p.obj.position[2] + r.pos[2] + shift[2]] as V3,
             offset: moving ? p.params.offset : [0, 0, 0], rotate: [0, turn[1] + (r.yaw ?? 0), 0], scale: [size[0] * grow, size[1] * grow, size[2] * grow],
             color: [color[0] * tint[0], color[1] * tint[1], color[2] * tint[2]], emissive: [glow[0] * tint[0], glow[1] * tint[1], glow[2] * tint[2]],
-            light: glows(glow),
+            light: o.sampleEmission ?? glows(glow),
           };
         });
       }
+      if (p.shader) throw new Error(p.name + ": this device cannot bake instanced surface fields. Use fewer instances or hardware rays.");
       // Too many copies to walk one by one: bake them all into a single mesh (slower per ray, but bounded).
       return [{
-        ...base, name: p.label, mesh: scattered(p.mesh, rows, size, turn), position: p.obj.position, light: glows(p.params.emissive as Signal),
+        ...base, name: p.label, mesh: scattered(p.mesh, rows, size, turn), position: p.obj.position, light: o.sampleEmission ?? glows(p.params.emissive as Signal),
         offset: p.params.offset, rotate: [0, 0, 0], scale: [1, 1, 1], color: p.params.base_color, emissive: p.params.emissive,
       }];
     });
@@ -1798,13 +1911,15 @@ export function stage(objects: Object3D[], options: StageOptions = {}): Tex {
       },
       sceneCenter: center, sceneRadius: radius,
       samples: options.samples ?? 64, bounces: options.bounces ?? 6, shutter: options.shutter ?? 0, sunSize: options.sun?.size ?? 1.5,
+      rollingReadout: options.rollingReadout ?? 0, readoutBands: options.readoutBands ?? 32,
       lens: {
         blur: cam.blur ?? 0, fnumber: cam.aperture ?? 0,
+        sensorHeightMm: cam.sensorHeightMm ?? 24, blades: cam.apertureBlades ?? 0,
         // A focus pull is keyframes of points; a plain number or keyframed numbers is a distance.
         focusPoint: focusObject ? bounds3(focusObject).center : pullsFocus(focus) ? (focus as Signal) : shared.cam_target,
         focusDistance: focusObject || focus === undefined || pullsFocus(focus) ? 0 : (focus as Signal),
       },
-      fog: options.fog, clamp: options.clamp ?? 8, backdrop: options.backdrop ?? false, environment: envmap ? { map: envmap.map, soft: envmap.soft } : undefined, images: options.images,
+      fog: options.fog, clamp: options.clamp ?? 8, backdrop: options.backdrop ?? false, environment: envmap ? { map: envmap.map, soft: envmap.soft, cdf: envmap.cdf } : undefined, images: options.images,
       denoise: options.denoise === false ? false : { strength: (typeof options.denoise === "object" ? options.denoise.strength : undefined) ?? 1 },
       fast: (renderQuality() || options.quality) === "fast",
       cuts: cam.cuts ?? [],
@@ -1831,12 +1946,16 @@ export function stage(objects: Object3D[], options: StageOptions = {}): Tex {
   const order = traced ? [] : [...prepared.filter((p) => !p.isGround), ...prepared.filter((p) => p.isGround)];
   for (const p of order) {
     const bind = { ...p.bind, ...(shadowMap ? { stage_shadow_map: depthOf(shadowMap) } : {}), ...(envmap ? { stage_envmap: envmap.map, stage_envsoft: envmap.soft } : {}), ...(options.images ? { stage_images: options.images } : {}) };
-    const made = draw(stageKernel("color", p.shader, p.instanced, !!shadowMap, !!envmap, !!options.images), {
+    const made = draw(stageKernel("color", p.shader, p.instanced, !!shadowMap, !!envmap, !!options.images, options.pass), {
       id: root ? `${p.label}.draw` : `${id}.color`, vertices: p.count, instances: p.copies, params: p.params, bind,
       blend: p.isGround ? "alpha" : "opaque", depthWrite: !p.isGround,
       ...(root ? { into: root } : { depth: true, msaa: options.msaa ?? 4, clear: [0, 0, 0, 0] as [number, number, number, number] }),
     });
     root = root ?? made;
+  }
+
+  if (envmap && options.backdrop && !options.pass) {
+    root = environmentView(envmap.map, { id: `${id}.backdrop`, azimuth: shared.cam_azimuth, elevation: shared.cam_elevation, fov, intensity: light.envIntensity, foreground: root! });
   }
 
   // 3. Object ids, for inspection only: nothing composites this, so it costs nothing in a render.
@@ -1855,7 +1974,7 @@ export function stage(objects: Object3D[], options: StageOptions = {}): Tex {
     camera: { target: shared.cam_target, azimuth: shared.cam_azimuth, elevation: shared.cam_elevation, distance: shared.cam_distance, fov, near: 0.05, far, cuts: cam.cuts ?? [], shots: cam.shots ?? [] },
     id_node: ids?.id,
     objects: prepared.filter((p) => !p.isGround && p.first).map((p) => ({
-      id: p.name, index: p.index, bounds: p.obj.mesh.bounds, position: p.obj.position,
+      id: p.name, index: p.index, bounds: p.obj.mesh.bounds, position: p.obj.position, round: p.obj.round,
       offset: p.params.offset, rotate: p.params.rotate, scale: p.params.scale, visible: p.params.visible, lint: (p.obj.options.lint ?? true) && !p.instanced,
     })),
   });

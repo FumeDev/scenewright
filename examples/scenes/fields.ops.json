@@ -1,0 +1,23 @@
+[
+  {"op":"field","name":"grain","expr":{"fbm":[{"mul":["position",21]},5]}},
+  {"op":"field","name":"ridges","expr":{"sin":{"add":[{"mul":[{"y":"position"},134]},{"mul":[{"field":"grain"},4]}]}}},
+  {"op":"material","name":"glaze","channels":{
+      "height":{"mul":[0.00007,{"noise":{"mul":["position",1200]}}]},
+      "color":{"mix":[[0.012,0.04,0.05],[0.06,0.42,0.38],{"field":"grain"}]},
+      "roughness":{"add":[0.27,{"mul":[{"field":"ridges"},0.08]}]}
+    },"coat":{"weight":0.58,"roughness":0.18,"ior":1.48}},
+  {"op":"define","name":"form","params":{"r":"length","h":{"type":"length","default":{"cm":45}}},
+    "objects":{"shell":{"shape":{"kind":"geometry","source":{"kind":"loft","interpolation":"cubic","sides":64,"steps":18,"sections":[
+       {"z":-0.01,"width":"$r","height":"$r"},{"z":0.12,"width":{"calc":{"mul":["$r",1.35]}},"height":{"calc":{"mul":["$r",1.35]}}},
+       {"z":0.31,"width":"$r","height":"$r"},{"z":"$h","width":0.11,"height":0.11}]},
+       "modifiers":[{"op":"displace","field":{"field":"ridges"},"amount":0.001}]},
+       "rotation":[-90,0,0],"material":"glaze"}}},
+  {"op":"add","path":"one","definition":"form","params":{"r":{"mm":266}},"place":{"on":"ground","at":[-0.205,0]}},
+  {"op":"copy","path":"one","to":"two","scale":0.78,"place":{"on":"ground","at":[0.205,0]}},
+  {"op":"add","path":"bed","shape":{"kind":"sphere","radius":0.004},"material":{"color":"#c7833a","metallic":0.7,"roughness":0.22},
+   "instances":{"surface":{"kind":"plane","size":[1.5,0.32]},"seed":3,"count":1000,"spacing":0.012,"scale":[0.55,1.45],"density":{"field":"grain"}},"place":{"on":"ground","at":[0,0.45]}},
+  {"op":"world","ground":{"color":"#65554a"},"environment":{"field":{"mix":[[0.1,0.055,0.045],[1.1,1.3,1.5],{"smoothstep":[-0.45,0.9,{"y":"position"}]}]},"width":512,"backdrop":true},
+   "sun":{"azimuth":-55,"elevation":31,"size":5},"volume":{"radius":4,"absorption":0.004,"scattering":0.008,"field":{"noise":"position"}}},
+  {"op":"camera","name":"main","target":["one","two"],"distance":2.3,"azimuth":23,"elevation":11,"focalLengthMm":78,"sensorMm":[36,24],"aperture":8,"apertureBlades":8},
+  {"op":"render","size":[960,540],"camera":"main","samples":32}
+]

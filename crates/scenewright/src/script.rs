@@ -44,6 +44,7 @@ pub const LIBS: &[(&str, &str, &str)] = &[
     ("scenewright/face", "scenewright/face.ts", include_str!("../../../lib/scenewright/face.ts")),
     ("scenewright/solid", "scenewright/solid.ts", include_str!("../../../lib/scenewright/solid.ts")),
     ("scenewright/shape", "scenewright/shape.ts", include_str!("../../../lib/scenewright/shape.ts")),
+    ("scenewright/scene", "scenewright/scene.ts", include_str!("../../../lib/scenewright/scene.ts")),
     ("scenewright/world", "scenewright/world.ts", include_str!("../../../lib/scenewright/world.ts")),
 ];
 /// Set by `--realtime`: scripts are told to use their fast renderers (see `renderTier()` in the core library).
@@ -813,7 +814,14 @@ fn cache_store(key: &Path, out: &ScriptOutput) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_script_now(path: &Path, fonts: &mut Fonts) -> Result<ScriptOutput> {
+pub fn run_operations(path: &Path) -> Result<serde_json::Value> {
+    let (ops, _, _, _, _) = run_module(path, &mut Fonts::new(), true)?;
+    anyhow::ensure!(ops.is_array(), "a scene program must default-export an array of operations");
+    Ok(ops)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_module(path:&Path, fonts:&mut Fonts, operations:bool) -> Result<(serde_json::Value,State,PathBuf,PathBuf,f64)> {
     let path = path.canonicalize().with_context(|| format!("script not found: {}", path.display()))?;
     let root = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let main = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow!("bad script path"))?.to_string();
@@ -1057,6 +1065,12 @@ fn run_script_now(path: &Path, fonts: &mut Fonts) -> Result<ScriptOutput> {
                 let (module, promise) = Module::declare(ctx.clone(), main.clone(), js)?.eval()?;
                 promise.finish::<()>()?;
                 let default: rquickjs::Value = module.get("default")?;
+                if operations {
+                    if !default.is_array() {
+                        return Err(rquickjs::Exception::throw_message(&ctx, "a scene program must default-export an array of operations"));
+                    }
+                    return ctx.json_stringify(default)?.ok_or(rquickjs::Error::Unknown)?.to_string();
+                }
                 if default.is_undefined() {
                     return Err(rquickjs::Exception::throw_message(&ctx, "the script has no default export. End it with `export default video({ … }, () => …)` (a film) or `export default element({ … }, () => …)` (a 3D element)"));
                 }
@@ -1123,10 +1137,13 @@ fn run_script_now(path: &Path, fonts: &mut Fonts) -> Result<ScriptOutput> {
     })();
     // The runtime is gone; take the fonts back.
     *fonts = Rc::try_unwrap(shared_fonts).map(RefCell::into_inner).unwrap_or_default();
-    let mut json = result?;
-    let run_ms = started.elapsed().as_secs_f64() * 1e3;
+    let st = std::mem::take(&mut *state.borrow_mut());
+    Ok((result?, st, path, layer_file, started.elapsed().as_secs_f64() * 1e3))
+}
 
-    let st = state.borrow();
+#[cfg(not(target_arch = "wasm32"))]
+fn run_script_now(path: &Path, fonts: &mut Fonts) -> Result<ScriptOutput> {
+    let (mut json, st, path, layer_file, run_ms) = run_module(path, fonts, false)?;
     map_provenance(&mut json, &st.sources);
     let graph: Graph = serde_json::from_value(json.clone()).map_err(|e| {
         Failure::one(
