@@ -162,6 +162,9 @@ impl<'a> Inputs<'a> {
 /// from their time-varying values. Never reuse an on-disk run for a model
 /// with external buffers which may change without any document edit.
 pub(super) fn identity(scene: &Scene) -> Option<u64> {
+    // Pure rigid snapshots omit the particle positions, velocities and pin state
+    // required to resume a two-way solve. Recompute its history from the start.
+    if scene.objects.values().any(|o|o.cloth.as_ref().is_some_and(|c|c.two_way)){return None}
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (VERSION, &scene.dir).hash(&mut h);
     for (path, obj) in &scene.objects {

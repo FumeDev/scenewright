@@ -144,8 +144,14 @@ fn raster_trace_and_temporal_kernels_compile_with_both_image_projections() {
             };
             img
         };
-        assert_eq!(image(".mip10").target.size, Some([2, 1]));
-        assert_eq!(image(".mips").target.size, Some([3072, 1024]));
+        let sheet = graph.nodes.iter().find(|n| n.id.ends_with(".pages")).unwrap();
+        let NodeKind::Picture(p) = &sheet.kind else { panic!("expected resident pages"); };
+        let plan = scenewright::pages::layout(&p.pages,p.budget,8192).unwrap();
+        assert_eq!(plan.maps.len(),2);
+        for info in plan.maps {
+            assert_eq!(info.resident,[9,7]);
+            assert_eq!(info.levels,4);
+        }
         if fast {
             assert!(image(".age")
                 .kernel
@@ -220,7 +226,7 @@ fn texture_maps_decode_by_role_and_share_registered_tiles() {
         let mut kernels = String::new();
         for n in &graph.nodes {
             if let NodeKind::Picture(p) = &n.kind {
-                modes.push(p.data);
+                modes.extend(p.pages.iter().map(|s|s.data));
             }
             if let Some(k) = n.kind.kernel() {
                 kernels.push_str(&k.code);

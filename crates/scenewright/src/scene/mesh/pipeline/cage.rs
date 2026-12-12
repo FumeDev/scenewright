@@ -2,6 +2,7 @@
 //! point attributes together until the last edit. The transient half-edge index
 //! is rebuilt on edits so operations cannot accidentally follow stale handles.
 use super::*;
+mod editmesh;
 use serde_json::Value;
 use std::collections::{BTreeSet, VecDeque};
 
@@ -27,6 +28,8 @@ pub struct Cage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Edit {
+    /// Semantic names live across every step of this replayable control-cage edit.
+    EditMesh { steps: Vec<Value> },
     DeleteFaces {
         faces: Vec<usize>,
     },
@@ -152,6 +155,12 @@ struct Poly {
     flat: bool,
 }
 
+// A strip that ends in a corner cap is trimmed along the source edge. Its
+// control point belongs in the same cross-section as the two new rails.
+fn cap_control(base:V3,axis:V3,left:V3,right:V3)->V3{
+    let midpoint=mul(add(left,right),0.5);
+    add(base,mul(axis,dot(sub(midpoint,base),axis)))
+}
 fn uv_mix(a: V2, b: V2, t: f64) -> V2 {
     [0, 1].map(|i| a[i] + (b[i] - a[i]) * t)
 }
@@ -404,7 +413,7 @@ impl Poly {
 
     /// Follow the opposite edges of a quad strip, transporting the fractional
     /// coordinate in the original direction even around a closed strip.
-    fn cut(&mut self, idx: &Index, [a, b]: [Id; 2], t: f64) -> Result<(), String> {
+    fn cut(&mut self, idx: &Index, [a, b]: [Id; 2], t: f64) -> Result<(BTreeMap<Edge,Id>, Vec<usize>), String> {
         if !idx.edges.contains_key(&edge(a, b)) || !(t > 0. && t < 1.) {
             return Err("loopCut needs an existing edge and 0 < at < 1".into());
         }
@@ -439,6 +448,7 @@ impl Poly {
                 touched.insert(h.face, (h.slot, if same { t } else { 1. - t }));
             }
         }
+        let parents = touched.keys().copied().collect();
         for (i, (k, u)) in touched {
             let f = &self.f[i];
             let [a, b, c, d] = [0, 1, 2, 3].map(|j| f[(j + k) % 4]);
@@ -453,7 +463,7 @@ impl Poly {
             self.f[i] = vec![a, left, right, d];
             self.f.push(vec![left, b, c, right]);
         }
-        Ok(())
+        Ok((mids, parents))
     }
 
     // Intersect the two offset lines in a corner's tangent plane. Reject
@@ -599,6 +609,9 @@ impl Poly {
                 inner[r.face][(r.slot + 1) % inner[r.face].len()].id,
                 inner[r.face][r.slot].id,
             ];
+            let axis = unit(sub(self.p[l.a as usize],self.p[l.b as usize]));
+            let controls=[0,1].map(|k|cap_control(self.p[[l.a,l.b][k] as usize],axis,
+                        self.p[front[k] as usize],self.p[back[k] as usize]));
             let mut prev = front;
             for s in 1..=segments {
                 let t = s as f64 / segments as f64;
@@ -611,7 +624,7 @@ impl Poly {
                                 mul(self.p[front[k] as usize], (1. - t).powi(2)),
                                 mul(self.p[back[k] as usize], t * t),
                             ),
-                            mul(self.p[v as usize], 2. * t * (1. - t)),
+                            mul(controls[k], 2. * t * (1. - t)),
                         );
                         next[k] = self.fresh(p, &[(v, 1.)]);
                     }
@@ -758,6 +771,9 @@ impl Poly {
     }
     fn edit(&mut self, idx: &Index, edit: &Edit) -> Result<(), String> {
         match edit {
+            Edit::EditMesh { steps } => {
+                editmesh::replay(self, idx, steps)?;
+            }
             Edit::DeleteFaces { faces } => {
                 let remove = faces.iter().copied().collect::<BTreeSet<_>>();
                 if remove.is_empty() || remove.len() != faces.len() || remove.last().unwrap() >= &self.f.len() {
@@ -811,7 +827,7 @@ impl Poly {
                     self.subdivide(&ix, *linear)?;
                 }
             }
-            Edit::LoopCut { edge, at } => self.cut(idx, *edge, *at)?,
+            Edit::LoopCut { edge, at } => {self.cut(idx, *edge, *at)?;},
             Edit::Inset { faces, width, depth } => self.inset(faces, *width, *depth)?,
             Edit::Bridge { from, to, steps } => self.bridge(idx, from, to, *steps)?,
             Edit::Round { width, segments } => self.round(idx, *width, *segments)?,
@@ -849,6 +865,9 @@ impl Poly {
     fn run(&mut self, ops: &[Edit]) -> Result<Index, String> {
         if ops.len() > 128 {
             return Err("at most 128 cage operations".into());
+        }
+        if ops.iter().filter(|o|matches!(o,Edit::EditMesh{..})).count()>1 {
+            return Err("put all named steps in one editMesh block, or append with the editMesh scene operation".into());
         }
         let mut idx = self.check()?;
         for (i, operation) in ops.iter().enumerate() {

@@ -1,0 +1,32 @@
+[
+  {"op":"world","ground":{"color":"#928476","roughness":0.74},"background":"#837b71",
+    "sun":{"azimuth":-44,"elevation":32,"size":6.5,"intensity":1.7,"color":"#ffe8ca"},
+    "environment":{"width":512,"field":{"add":[
+      {"mix":[[0.04,0.035,0.03],[0.5,0.63,0.82],{"smoothstep":[-0.2,0.85,{"y":"position"}]}]},
+      {"mul":[[9,8,7],{"smoothstep":[0.947,0.97,{"dot":["position",{"normalize":[1,0.86,-0.77]}]}]}]}
+    ]}},"physics":{"substeps":4}},
+  {"op":"material","name":"iron","metallic":0.76,"roughness":0.33,"color":"#31302f"},
+  {"op":"material","name":"copper","base":"metal","color":"#c8794a","roughness":0.235,
+    "channels":{"conductorEta":[0.27,0.87,1.22],"conductorK":[3.42,2.48,1.95],"height":{"mul":[0.000007,{"fbm":[{"mul":["position",330]},3]}]}}},
+  {"op":"material","name":"linen","roughness":0.87,"color":"#11655b","translucency":0.12,
+    "shader":"fn surface(pt: SurfacePoint, base: Surface) -> Surface { var s = base; let p = pt.uv*vec2f(1.2,0.96); let weft = noise2(p*vec2f(680.,33.)); let warp = noise2(p*vec2f(12.,625.)); let line = abs(pt.uv.y-0.5); let thread = cos(325.*pt.uv.x)*0.5+0.5; let hem = smoothstep(0.43,0.435,line)*(1.-smoothstep(0.47,0.475,line)); s.color = mix(base.color,vec3f(0.81,0.64,0.4),hem)*(0.63+0.24*warp+0.20*weft+0.13*thread); s.normal = bump(pt.normal,vec3f(weft-0.5,warp-0.5,weft-0.42),0.14); return s; }"},
+  {"op":"add","path":"rack","position":[0,0,0],"check":false},
+  {"op":"add","path":"rack/left","position":[-0.622,0,0]},
+  {"op":"add","path":"rack/left/foot","position":[0,0.022,0],"shape":{"kind":"box","size":[0.15,0.044,1.18],"radius":0.013},"material":"iron"},
+  {"op":"add","path":"rack/left/front","position":[0,0.345,0.505],"shape":{"kind":"cylinder","radius":0.022,"height":0.602},"material":"iron"},
+  {"op":"copy","path":"rack/left/front","to":"rack/left/back","position":[0,0.345,-0.505]},
+  {"op":"add","path":"rack/left/rail","position":[0,0.655,0],"shape":{"kind":"cylinder","radius":0.028,"height":1.09},"rotation":[90,0,0],"material":"iron"},
+  {"op":"add","path":"rack/left/cap","position":[0,0.655,0.545],"shape":{"kind":"cylinder","radius":0.029,"height":0.012},"rotation":[90,0,0],"material":"copper"},
+  {"op":"copy","path":"rack/left/cap","to":"rack/left/far","position":[0,0.655,-0.545]},
+  {"op":"copy","path":"rack/left","to":"rack/right","position":[0.622,0,0]},
+  {"op":"add","path":"ball","position":[0,1.18,0],"shape":{"kind":"sphere","radius":0.15},
+   "physics":{"mass":0.27,"linearDamping":0.06,"angularDamping":0.8,"bounce":0.24},"material":"copper"},
+  {"op":"add","path":"sling","position":[0,0.655,0],"shape":{"kind":"sheet","detail":18,
+       "outline":[[-0.6,-0.48],[0.6,-0.48],[0.6,0.48],[-0.6,0.48]]},
+   "cloth":{"twoWay":true,"pins":[{"edge":"xMin"},{"edge":"xMax"}],"colliders":["ball"],
+       "iterations":7,"density":0.44,"damping":3.25,"stretchCompliance":0.0011,
+       "bendCompliance":2800,"friction":0.55,"thickness":0.009,"subdivision":1},
+   "material":"linen","check":false},
+  {"op":"camera","name":"main","position":[1.86,1.44,3.61],"lookAt":[0,0.68,0],"fov":22},
+  {"op":"render","duration":1.6,"fps":24,"size":[960,540],"bounces":5,"samples":36}
+]

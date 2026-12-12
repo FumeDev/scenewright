@@ -3,6 +3,7 @@
 use super::{err, Object, Result, Shape, V3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+pub mod rig;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,12 +53,10 @@ fn finite(x: f64) -> bool {
 impl Skin {
     pub(super) fn validate(&self, obj: &Object, path: &str) -> Result<()> {
         let name = format!("{path}.skin");
-        if obj.cloth.is_some()
-            || obj.deform.is_some()
-            || obj.instances.is_some()
-            || matches!(&obj.shape, None | Some(Shape::Model { .. }))
-        {
-            return err(format!("{name} needs a single scene shape without instances, cloth, an external model or a separate deform cache"));
+        if obj.instances.is_some() || matches!(&obj.shape, None | Some(Shape::Model { .. })) {
+            return err(format!(
+                "{name} needs a single scene shape without instances or an external model"
+            ));
         }
         let vertices = match &obj.shape {
             Some(Shape::Mesh {
@@ -236,8 +235,7 @@ impl Skin {
         best.map(|(bone, w)| (bone, w / sum))
     }
 
-    fn point(&self, rest: V3, i: usize, frame: f64, palette: &[(Q, V3)]) -> V3 {
-        let mut p = rest;
+    fn point(&self, rest: V3, mut p: V3, i: usize, frame: f64, palette: &[(Q, V3)]) -> V3 {
         for c in &self.correctives {
             let (d, weights) = match c {
                 Corrective::Dense { offsets, weights } => (offsets[i], weights),
@@ -288,14 +286,46 @@ impl Skin {
     }
 
     /// Pose the same bind-space vertices for measurement and visibility.
-    pub(super) fn sampler(&self, time: f64) -> impl Fn(usize, V3) -> V3 + '_ {
+    pub(super) fn sampler(
+        &self,
+        time: f64,
+        shape: &Shape,
+        center: V3,
+        deform: Option<&super::deform::Deform>,
+    ) -> impl Fn(usize, V3) -> V3 + '_ {
+        let input = match (shape, deform) {
+            (
+                Shape::Mesh {
+                    positions,
+                    triangles,
+                    flat,
+                    ..
+                },
+                Some(d),
+            ) => {
+                let points = d.points(positions, time);
+                Some(if *flat {
+                    triangles
+                        .iter()
+                        .flatten()
+                        .map(|&i| points[i as usize])
+                        .collect()
+                } else {
+                    points
+                })
+            }
+            _ => None,
+        };
         let frame = (time * self.rate).clamp(0., (self.frames.len() - 1) as f64);
         let palette = self.frames[frame.floor() as usize]
             .iter()
             .zip(&self.frames[frame.ceil() as usize])
             .map(|(a, b)| interpolate(a, b, frame.fract()))
             .collect::<Vec<_>>();
-        move |i, p| self.point(p, i, frame, &palette)
+        move |i, p| {
+            let point = input.as_ref().map_or(p, |v| sub(v[i], center));
+            self.point(p, point, i, frame, &palette)
+        }
     }
 
     pub(super) fn bounds(
@@ -304,13 +334,20 @@ impl Skin {
         size: V3,
         world: &Affine,
         time: f64,
+        deform: Option<&super::deform::Deform>,
     ) -> Option<Aabb> {
-        let pose = self.sampler(time);
+        let mesh = mesh::build(shape).ok()?;
+        let pose = self.sampler(
+            time,
+            shape,
+            mesh.as_ref().map_or([0.; 3], |m| m.center),
+            deform,
+        );
         let place = |(i, p)| {
             let v = world.apply(pose(i, p));
             Aabb { min: v, max: v }
         };
-        if let Some(built) = mesh::build(shape).ok()? {
+        if let Some(built) = mesh {
             built
                 .vertices
                 .chunks_exact(8)

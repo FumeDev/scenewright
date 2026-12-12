@@ -10,6 +10,7 @@ transport), four labelled views in about a second.
 
 - [GUIDE.md](GUIDE.md) — how to build scenes and films (the document to give a model)
 - [Scene language](LANGUAGE.md) · [Modeling](GEOMETRY.md) · [Optics and textures](TRANSPORT.md)
+- [Named mesh edits](EDITMESH.md) · [Spectra, caustics and denoising](LIGHTPATH.md)
 - [Characters](CHARACTER.md) · [Physics](PHYSICS.md) · [Constraints, shots and fitting](DIRECTING.md)
 - [PLAN.md](PLAN.md) — thesis, architecture, milestones, every measured result, and why the core was
   turned over from "a video with a 3D layer" to "a scene that videos are views of"

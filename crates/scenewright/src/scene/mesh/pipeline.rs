@@ -3,6 +3,8 @@
 mod cage;
 mod curve;
 mod patch;
+mod relief;
+mod repeat;
 mod spatial;
 mod topology;
 use super::{add, build, cross, dot, finish, mul, sub, unit, Built, Shape, V3};
@@ -10,6 +12,8 @@ pub use cage::{Cage, Edit as CageEdit};
 pub use curve::Curve;
 pub(crate) use curve::{CurveExpr, CurveQuery, MeasuredCurve};
 pub use patch::{Continuation, Patch};
+pub(in crate::scene) use relief::primitive_for_relief;
+pub use repeat::{Repeat, RepeatMode, Transform};
 pub use spatial::{Project, SurfaceTarget};
 pub(crate) use spatial::{Lookup, LookupExpr, Prepared};
 use serde::{Deserialize, Serialize};
@@ -47,6 +51,17 @@ pub enum Interpolation {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Modifier {
+    Repeat(Box<Repeat>),
+    Branch {
+        paths: Vec<Vec<Modifier>>,
+    },
+    Choose {
+        condition: serde_json::Value,
+        then: Vec<Modifier>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        otherwise: Vec<Modifier>,
+    },
+    Transform(Box<Transform>),
     Project(Box<Project>),
     Topology {
         ops: Vec<CageEdit>,
@@ -123,7 +138,7 @@ fn one() -> f64 {
     1.
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Data {
     points: Vec<V3>,
     triangles: Vec<Tri>,
@@ -539,7 +554,7 @@ impl Data {
             })
             .collect()
     }
-    fn apply(&mut self, m: &Modifier) -> Result<(), String> {
+    fn apply(&mut self, m: &Modifier, run: &mut repeat::Run) -> Result<(), String> {
         if let Modifier::Select { name, .. } | Modifier::SelectEdges { name, .. } = m {
             if name.trim().is_empty() || self.weights.contains_key(name) {
                 return Err("give this selection a new, nonempty name".into());
@@ -548,10 +563,15 @@ impl Data {
                 return Err("at most 32 selections per mesh".into());
             }
         }
-        if !matches!(m, Modifier::Select { .. } | Modifier::SelectEdges { .. } | Modifier::Project(_)) {
+        if !matches!(m, Modifier::Select { .. } | Modifier::SelectEdges { .. } | Modifier::Project(_)
+            | Modifier::Repeat(_) | Modifier::Branch { .. } | Modifier::Choose { .. } | Modifier::Transform(_)) {
             self.shading = None;
         }
         match m {
+            Modifier::Repeat(spec) => run.repeat(self, spec)?,
+            Modifier::Branch { paths } => run.branch(self, paths)?,
+            Modifier::Choose { condition, then, otherwise } => run.choose(self, condition, then, otherwise)?,
+            Modifier::Transform(spec) => self.transform(spec)?,
             Modifier::Project(spec) => self.project(spec)?,
             Modifier::Topology { ops, pair_quads, flat } => {
                 *self = cage::from_data(std::mem::take(self), ops, *pair_quads, *flat)?;
@@ -725,7 +745,7 @@ fn revolve(p: &[V2]) -> Result<Data, String> {
     Ok(data)
 }
 
-fn cuboid(size: V3, r: f64, soft: f64) -> Data {
+fn cuboid(size: V3, r: f64, soft: f64, render_primitive: bool) -> Data {
     let h = mul(size, 0.5);
     let r = h.into_iter().fold(r, f64::min);
     let grid = h.map(|a| {
@@ -767,22 +787,34 @@ fn cuboid(size: V3, r: f64, soft: f64) -> Data {
             ijk[v] = j;
             ijk
         };
+        let at = |a: f64, b: f64| {
+            let mut p = [0.; 3];
+            p[axis] = h[axis] * sign;
+            p[u] = a;
+            p[v] = b;
+            if r > 0. {
+                let inner = [0, 1, 2].map(|c| p[c].clamp(-h[c] + r, h[c] - r));
+                p = add(inner, mul(unit(sub(p, inner)), r))
+            }
+            let bump = |x: f64| (1. - x * x).max(0.).powi(2);
+            p[axis] += sign * soft * 0.5 * h[u].min(h[v]) * bump(a / h[u]) * bump(b / h[v]);
+            p
+        };
+        let mut normals = Vec::new();
         for (j, &b) in grid[v].iter().enumerate() {
             for (i, &a) in grid[u].iter().enumerate() {
                 shared.entry(index(i, j)).or_insert_with(|| {
-                    let mut p = [0.; 3];
-                    p[axis] = h[axis] * sign;
-                    p[u] = a;
-                    p[v] = b;
-                    if r > 0. {
-                        let inner = [0, 1, 2].map(|c| p[c].clamp(-h[c] + r, h[c] - r));
-                        p = add(inner, mul(unit(sub(p, inner)), r))
-                    }
-                    let bump = |x: f64| (1. - x * x).max(0.).powi(2);
-                    p[axis] += sign * soft * 0.5 * h[u].min(h[v]) * bump(a / h[u]) * bump(b / h[v]);
-                    data.points.push(p);
+                    data.points.push(at(a, b));
                     data.points.len() as u32 - 1
                 });
+                if render_primitive {
+                    // Match the finite differences in stage.ts boxMesh, including
+                    // the two grid directions on rounded edges and soft panels.
+                    let e = 1e-5 * h.into_iter().fold(0., f64::max);
+                    let du = sub(at(a + e, b), at(a - e, b));
+                    let dv = sub(at(a, b + e), at(a, b - e));
+                    normals.push(unit(cross(du, dv)));
+                }
                 if i == 0 || j == 0 {
                     continue;
                 }
@@ -790,6 +822,22 @@ fn cuboid(size: V3, r: f64, soft: f64) -> Data {
                 let [x, y] = [i - 1, i].map(|s| 0.5 + 0.5 * grid[u][s] / h[u]);
                 let [s, t] = [j - 1, j].map(|s| 0.5 - 0.5 * grid[v][s] / h[v]);
                 let group = if r > 0. { 0 } else { k };
+                if render_primitive {
+                    // The Stage primitive orders the two face axes oppositely
+                    // and mirrors its horizontal axis on negative faces.
+                    let width = grid[u].len();
+                    let last = normals.len() - 1;
+                    let corners = [a, b, c, d];
+                    let ns = [last - width - 1, last - width, last, last - 1].map(|k| normals[k]);
+                    let coords = [[x, s], [y, s], [y, t], [x, t]]
+                        .map(|[a, b]| [if sign > 0. { 1. - b } else { b }, 1. - a]);
+                    let tris = if sign > 0. { [[0, 1, 2], [0, 2, 3]] } else { [[0, 1, 3], [1, 2, 3]] };
+                    for face in tris {
+                        data.face(face.map(|k| corners[k]), face.map(|k| coords[k]), group);
+                        data.shading.get_or_insert_default().push(face.map(|k| ns[k]));
+                    }
+                    continue;
+                }
                 data.face([a, b, c], [[x, s], [y, s], [y, t]], group);
                 data.face([a, c, d], [[x, s], [y, t], [x, t]], group);
             }
@@ -800,6 +848,16 @@ fn cuboid(size: V3, r: f64, soft: f64) -> Data {
             let m = data.points.iter().map(|p| p[i].abs()).fold(0., f64::max);
             for p in &mut data.points {
                 p[i] *= h[i] / m
+            }
+            if let Some(ns) = &mut data.shading {
+                for n in ns.iter_mut().flatten() {
+                    n[i] *= m / h[i];
+                }
+            }
+        }
+        if let Some(ns) = &mut data.shading {
+            for n in ns.iter_mut().flatten() {
+                *n = unit(*n);
             }
         }
     }
@@ -830,12 +888,7 @@ fn source_data(shape: &Shape) -> Result<Data, String> {
         } => data = isosurface(*size, *cells, *level, field)?,
         Shape::Geometry { source, modifiers } => {
             data = source_data(source)?;
-            if modifiers.len() > 128 {
-                return Err("geometry supports up to 128 modifiers".into());
-            }
-            for (i, m) in modifiers.iter().enumerate() {
-                data.apply(m).map_err(|e| format!("modifiers[{i}]: {e}"))?;
-            }
+            repeat::Run::default().sequence(&mut data, modifiers)?;
         }
         Shape::Loft {
             sections,
@@ -855,7 +908,7 @@ fn source_data(shape: &Shape) -> Result<Data, String> {
             )?
         }
         Shape::Sweep { path, profile, up, caps } => data = sweep(path, profile, *up, caps.unwrap_or(true))?,
-        Shape::Box { size, radius, soft } => data = cuboid(*size, *radius, *soft),
+        Shape::Box { size, radius, soft } => data = cuboid(*size, *radius, *soft, false),
         Shape::Plane { size: [w, d] } => {
             data.points = vec![
                 [-w / 2., 0., -d / 2.],

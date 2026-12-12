@@ -27,6 +27,7 @@ Use a fresh document for each example. Render path-traced jobs one at a time on 
 | [motion.ops.ts](examples/scenes/motion.ops.ts) | A shared phase drives thirteen rotating groups and the finish of their upper weights. Render with `sw render FILE --pathtrace --fast --size 960x540 --samples 32 -o out/wave.mp4`. |
 | [radiance.ops.json](examples/scenes/radiance.ops.json) | Edit the directional field, emitter, material mix or dielectric layer. |
 | [optics.ops.json](examples/scenes/optics.ops.json) | Change the sensor, focal length, target paths, damping, aperture and shutter. |
+| [editmesh.ops.json](examples/scenes/editmesh.ops.json) | Build an enclosure with [named, inspectable topology edits](EDITMESH.md). |
 | [topology.ops.json](examples/scenes/topology.ops.json) | Model a vessel with a control cage and a ribbon with rational patches. |
 | [spatial.ops.json](examples/scenes/spatial.ops.json) | Sculpt a field around a curve, conform a surface and place tiles by arc length. |
 | [glasshouse.ops.ts](examples/scenes/glasshouse.ops.ts) | Turn and fill two hollow vessels and light them with a directional function. |

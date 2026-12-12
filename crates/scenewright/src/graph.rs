@@ -405,6 +405,11 @@ pub struct ClipNode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PictureNode {
     pub src: String,
+    /// A page-backed, linear material image set. The GPU sees one physical texture.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<crate::pages::Source>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<u32>,
     /// Unassociated linear channels instead of a display-encoded color image.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub data: bool,

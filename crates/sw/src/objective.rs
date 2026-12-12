@@ -45,6 +45,7 @@ fn image_loss(file: &Path, dir: &Path, scene: &Scene, r: &Reference) -> Result<f
     let target = target
         .resize_exact(w, h, image::imageops::FilterType::Lanczos3)
         .to_rgb8();
+    let target = crate::image_error::Target::new(r, dir, &target)?;
     // Sibling of the original keeps relative asset paths intact. Exclusive creation protects user files.
     let input = Scratch::write(
         file.parent().unwrap_or(Path::new(".")),
@@ -76,14 +77,7 @@ fn image_loss(file: &Path, dir: &Path, scene: &Scene, r: &Reference) -> Result<f
         String::from_utf8_lossy(&res.stderr)
     );
     let frame = image::open(&output.0)?.to_rgb8();
-    ensure!(frame.dimensions() == (w, h), "unexpected render size");
-    let sum: f64 = target
-        .as_raw()
-        .iter()
-        .zip(frame.as_raw())
-        .map(|(&x, &y)| ((x as f64 - y as f64) / 255.).powi(2))
-        .sum();
-    Ok((sum / (3. * w as f64 * h as f64)).sqrt())
+    target.compare(&frame)
 }
 pub fn run(file: &Path, spec_path: &Path, fit: bool, out: Option<&Path>) -> Result<()> {
     let spec: Spec = serde_json::from_str(&fs::read_to_string(spec_path)?)?;

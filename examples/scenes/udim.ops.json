@@ -1,0 +1,7 @@
+[
+  {"op":"world","ground":{"color":"#48423b","roughness":0.57},"background":"#e8e6e1","sun":{"azimuth":-53,"elevation":32,"size":5,"intensity":2.8}},
+  {"op":"add","path":"surround","shape":{"kind":"box","size":[2.48,1.58,0.065],"radius":0.018},"material":{"color":"#ab8142","metallic":0.86,"roughness":0.27},"position":[0,0.79,-0.034]},
+  {"op":"add","path":"inlay","position":[0,0.79,0],"shape":{"kind":"mesh","positions":[[-1.2,-0.75,0],[1.2,-0.75,0],[1.2,0.75,0],[-1.2,0.75,0]],"triangles":[[0,1,2],[0,2,3]],"uvs":[[0,0],[8,0],[8,5],[0,5]]},"material":{"imageMap":"uv","textures":{"baseColor":"inlay.<UDIM>.png"},"roughness":0.37,"metallic":0.12}},
+  {"op":"camera","name":"main","position":[0.82,1.37,4.1],"lookAt":[0,0.78,0],"fov":25},
+  {"op":"render","size":[960,540],"camera":"main","samples":24,"textureBudgetMiB":1024}
+]

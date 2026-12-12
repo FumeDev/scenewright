@@ -14,7 +14,7 @@
  *
  * The command line renders a scene file directly (`sw view room.scene.json`), which is `sceneFilm`.
  */
-import { image, measure, picture, rect, rgb, scriptStack, text, vector, video, videoInfo, type Signal, type Tex } from "scenewright";
+import { image, measure, materialPages, picture, rect, rgb, scriptStack, text, vector, video, videoInfo, type Signal, type Tex } from "scenewright";
 import { passes, environment, environmentView, boxMesh, cylinderMesh, gridMesh, latheMesh, model, sphereMesh, stage, torusMesh, type Mesh, type Object3D, type ObjectOptions, type StageOptions } from "scenewright/stage";
 import { solidMesh, type Solid } from "scenewright/solid";
 import { deformed, type Deformation } from "scenewright/deformed";
@@ -44,7 +44,10 @@ export interface View {
 }
 
 interface Lowered {
+  textureBudgetMiB?: number;
   denoiseStrength?: number; adaptiveThreshold?: number; indirectClamp?: number;
+  caustics?: { radius: number; photons?: number };
+  sensorResponse?: StageOptions["sensorResponse"];
   pass?: StageOptions["pass"];
   size: [number, number]; fps: number; duration: number; still: boolean;
   engine: string; samples?: number; bounces?: number; shutter?: number; rollingReadout?: number; readoutBands?: number; exposure?: number;
@@ -174,83 +177,48 @@ function meshOf(o: LoweredObject): Mesh {
     }
     default: throw new Error(`scene: "${o.id}" has a shape of kind "${o.shape.kind}", which this engine cannot draw`);
   }
-  mesh = centered(mesh);
+  // True relief is measured from the authored base, including one-sided heights.
+  if (!o.shape.preserveOrigin) mesh = centered(mesh);
   meshes.set(key, mesh);
   return mesh;
 }
 
 interface Projection { size: [number,number]; map: "box"|"uv"; bump: number }
 interface LegacyImage extends Projection { file: string }
-interface MapSource { file: string; data: boolean; channel: "r"|"g"|"b"|"a" }
+interface MapSource { tiles?:[number,string][]; priority?:number; maxSize?:number; file: string; data: boolean; channel: "r"|"g"|"b"|"a" }
 interface MappedImage extends Projection {
   maps: Partial<Record<"baseColor"|"normal"|"roughness"|"metallic"|"occlusion"|"orm"|"height"|"emissive",MapSource>>;
   normalScale: number; normalY: "up"|"down"; occlusionStrength: number;
 }
-const mapKey = (source: MapSource) => (source.data ? "data:" : "color:") + source.file;
+const mapKey = (s: MapSource) => JSON.stringify([s.data,s.file,s.maxSize ?? 0,s.priority ?? 0,s.tiles ?? null]);
 
-/** The scene's pictures on one sheet, and where each lies on it. */
+// Each descriptor addresses one contiguous range of material records. Most
+// contain one image. A sparse UDIM range is ordered by tile number.
 type ImageRect = [number, number, number, number, number];
 interface Sheet { atlas: Tex; rects: Map<string, ImageRect> }
-
 function sheetOf(data: Lowered, id: string): Sheet | null {
-  const sources = new Map<string,MapSource>();
+  if (data.clay) return null;
+  const rects = new Map<string,ImageRect>();
+  const pages: {src:string; data:boolean; udim?:number; maxSize?:number; priority?:number}[] = [];
   for (const o of data.objects) {
     const img = o.material.image;
     if (!img) continue;
-    const maps: MapSource[] = "maps" in img ? Object.values(img.maps) : [{ file:img.file, data:false, channel:"r" }];
-    for (const source of maps) sources.set(mapKey(source),source);
+    // A displacement-only height map is consumed by the geometry compiler.
+    // Keep it off the GPU unless the artist also requests a shading bump.
+    const maps:MapSource[] = "maps" in img ? Object.entries(img.maps)
+      .filter(([slot]) => !(slot === "height" && img.bump <= 0 || slot === "normal" && img.normalScale <= 0))
+      .map(([,map]) => map) : [{file:img.file,data:false,channel:"r"}];
+    for (const source of maps) {
+      const key=mapKey(source);
+      if (rects.has(key)) continue;
+      const first=pages.length;
+      if (source.tiles) {
+        for (const [udim,src] of source.tiles) pages.push({src,udim,data:source.data,maxSize:source.maxSize,priority:source.priority});
+      } else pages.push({src:source.file,data:source.data,maxSize:source.maxSize,priority:source.priority});
+      rects.set(key,[first,pages.length-first,source.tiles ? 1 : 0,0,16]);
+    }
   }
-  const files = [...sources.keys()];
-  if (files.length === 0 || data.clay) return null;
-  if (files.length > 36) throw new Error(`scene: ${files.length} different material images; a scene can use up to 36`);
-  const cols = Math.ceil(Math.sqrt(files.length)), rows = Math.ceil(files.length / cols);
-  const cell = files.length > 16 ? 512 : 1024;
-  const rects = new Map<string, ImageRect>();
-  files.forEach((f, k) => rects.set(f, [(k % cols) / cols, Math.floor(k / cols) / rows, 1 / cols, 1 / rows, Math.log2(cell)]));
-  // Laid onto the sheet a few at a time: a kernel reads only so many textures.
-  let atlas: Tex | null = null;
-  for (let from = 0; from < files.length; from += 6) {
-    const part = files.slice(from, from + 6);
-    const bind: Record<string, Tex> = {};
-    part.forEach((f, j) => {
-      const source = sources.get(f)!;
-      bind["p"+j] = picture(source.file, { id:id+".image"+(from+j), data:source.data });
-    });
-    if (atlas) bind.before = atlas;
-    atlas = image(`${part.map((_, j) => `var p${j}: texture_2d<f32>;`).join("\n")}
-${atlas ? "var before: texture_2d<f32>;" : ""}
-fn image(uv: vec2f) -> vec4f {
-    let cell = vec2f(${cols}.0, ${rows}.0);
-    let k = i32(floor(uv.y * cell.y)) * ${cols} + i32(floor(uv.x * cell.x));
-    let f = fract(uv * cell);
-${part.map((_, j) => `    if (k == ${from + j}) { return sample(p${j}, f); }`).join("\n")}
-    return ${atlas ? "sample(before, uv)" : "vec4f(1.0)"};
-}`, { id: `${id}.images${from ? from / 6 : ""}`, bind, size: [cols * cell, rows * cell] });
-  }
-  // A box-filtered pyramid in linear light. Each source tile is a power of
-  // two, so one bilinear read at each target center averages exactly the four
-  // parent texels. The last level has one texel per image, never per atlas.
-  const width = cols * cell, height = rows * cell;
-  const pyramid = [atlas!];
-  for (let side = cell / 2; side >= 1; side /= 2) {
-    pyramid.push(image("var src: texture_2d<f32>; fn image(uv: vec2f) -> vec4f { return sample(src, uv); }", {
-      id: `${id}.mip${pyramid.length}`, size: [cols * side, rows * side], bind: { src: pyramid[pyramid.length - 1] },
-    }));
-  }
-  // Pack once so ray, fragment and compute kernels all read the same filter,
-  // in a single binding. The base occupies 2/3 of the width, levels 1..N
-  // are stacked vertically in the rest. See sw_mip_rect in the surface WGSL.
-  const packed = image(`${pyramid.map((_, i) => `var mip${i}: texture_2d<f32>;`).join("\n")}
-fn image(uv: vec2f) -> vec4f {
-    let q = uv * vec2f(1.5, 1.0);
-    if (q.x < 1.0) { return sample(mip0, q); }
-${pyramid.slice(1).map((_, j) => {
-    const k = 2 ** (j + 1);
-    return `    if (q.y < ${1 - 1/k}) { return sample(mip${j+1}, q * ${k}.0 - vec2f(${k}.0, ${k-2}.0)); }`;
-  }).join("\n")}
-    return vec4f(0.);
-}`, { id: `${id}.mips`, size: [width * 1.5, height], bind: Object.fromEntries(pyramid.map((tex, i) => ["mip"+i, tex])) });
-  return { atlas: packed, rects };
+  return pages.length ? {atlas:materialPages(pages,id+".pages",data.textureBudgetMiB),rects} : null;
 }
 
 /** WGSL that reads a material's picture at a surface point, and the default surface that wears it. */
@@ -353,7 +321,9 @@ function textureCode(img: MappedImage, rects: Sheet["rects"], own: string | unde
   if (maps.height && img.bump > 0) {
     const m = maps.height;
     const shifted = (axis: "Dx"|"Dy",sign: "+"|"-") =>
-      `sw_map_read(pt, ${rect(m)}, pt.local ${sign} 0.5*pt.local${axis}, n, pt.uv ${sign} 0.5*pt.uv${axis}).${m.channel}`;
+      uv && m.tiles
+      ? `sw_mip_anchor(${rect(m)}, (pt.uv ${sign} 0.5*pt.uv${axis}) / ${size}, pt.uvDx / ${size}, pt.uvDy / ${size}, ${levels}, pt.uv / ${size}).${m.channel}`
+      : `sw_map_read(pt, ${rect(m)}, pt.local ${sign} 0.5*pt.local${axis}, n, pt.uv ${sign} 0.5*pt.uv${axis}).${m.channel}`;
     properties.push(`let hx = ${shifted("Dx","+")} - ${shifted("Dx","-")};
     let hy = ${shifted("Dy","+")} - ${shifted("Dy","-")};
     s.normal = bump(s.normal, sw_height_gradient(pt,hx,hy), ${literal(img.bump)});`);
@@ -410,6 +380,14 @@ function look(o: LoweredObject, clay: boolean, sheet: Sheet | null = null): Obje
   if (m.sampleEmission != null) out.sampleEmission = m.sampleEmission;
   if (m.scatter) out.scatter = m.scatter;
   if (m.shader) out.shader = { code: m.shader };
+  if (m.image && !sheet && m.shader) {
+    // Preserve the surface hook API when all maps are geometry-only or disabled.
+    out.shader = { code: `fn material_image_grad(pt: SurfacePoint, p: vec3f, n: vec3f, uv: vec2f) -> vec4f { return vec4f(1.); }
+fn material_image_at(p: vec3f, n: vec3f, uv: vec2f) -> vec4f { return vec4f(1.); }
+fn material_image(pt: SurfacePoint) -> vec4f { return vec4f(1.); }
+fn material_surface(pt: SurfacePoint, base: Surface) -> Surface { return base; }
+` + m.shader };
+  }
   if (m.image && sheet) {
     if ("maps" in m.image) {
       const maps = m.image.maps;
@@ -423,7 +401,7 @@ function look(o: LoweredObject, clay: boolean, sheet: Sheet | null = null): Obje
         out.sampleEmission ??= true;
       }
     } else {
-      out.shader = { code: imageCode(m.image, sheet.rects.get("color:"+m.image.file)!, m.shader) };
+      out.shader = { code: imageCode(m.image, sheet.rects.get(mapKey({file:m.image.file,data:false,channel:"r"}))!, m.shader) };
       if (out.color === undefined) out.color = "#ffffff";
     }
   }
@@ -463,8 +441,8 @@ function objectsOf(data: Lowered, sheet: Sheet | null = null): Object3D[] {
     if (o.deform || o.skin) {
       if (o.motion) Object.assign(options, { offset: o.motion.offset, rotate: o.motion.rotate, scale: o.motion.scale });
       const position: V3 = o.motion?.position ?? [0, 0, 0];
-      if (o.deform) return deformed(mesh, o.deform, options, position, o.matrix);
-      return skinned(mesh, o.skin!, { ...options, position });
+      if (o.skin) return skinned(mesh, o.skin, { ...options, position }, o.deform);
+      return deformed(mesh, o.deform!, options, position, o.matrix);
     }
     if (o.instances) return { type: "object3d", mesh, position: [0, 0, 0], options: { ...options, instances: o.instances, scale: o.instanceScale } };
     // Static meshes are baked into world coordinates, while a moving object's
@@ -530,6 +508,8 @@ function draw(data: Lowered, id: string, prefix = "", primaryPasses = false): Te
   if (traced) {
     if (data.samples) options.samples = data.samples;
     if (data.bounces) options.bounces = data.bounces;
+    if (data.caustics) options.caustics = data.caustics;
+    if (data.sensorResponse) options.sensorResponse = data.sensorResponse;
     if (data.indirectClamp != null) options.clamp = data.indirectClamp;
     if (data.adaptiveThreshold != null) options.adaptive = data.adaptiveThreshold === 0 ? false : { threshold: data.adaptiveThreshold };
     if (data.denoiseStrength != null) options.denoise = data.denoiseStrength === 0 ? false : { strength: data.denoiseStrength };

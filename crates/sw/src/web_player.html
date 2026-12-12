@@ -103,7 +103,11 @@ for (const i of film.order) {
     r.buffer = device.createBuffer({ size: up(Math.max(n.bytes, 4), 4), usage: U.STORAGE | U.COPY_DST | U.COPY_SRC });
     if (n.start) device.queue.writeBuffer(r.buffer, 0, bin, n.start.offset, n.start.length);
   } else if (n.kind === "picture" || n.kind === "baked") {
-    if (n.kind === "picture") {
+    if (n.packed) {
+      r.tex = texture(n.size, "rgba16float", TARGET);
+      device.queue.writeTexture({ texture:r.tex.texture }, new Uint8Array(bin, n.packed.offset, n.packed.length),
+        { bytesPerRow:n.size[0]*8 }, n.size);
+    } else if (n.kind === "picture") {
       const bmp = await createImageBitmap(await (await fetch(n.file)).blob(), { colorSpaceConversion: "none" });
       r.tex = texture([bmp.width, bmp.height], "rgba8unorm-srgb", TARGET);
       device.queue.copyExternalImageToTexture({ source: bmp }, { texture: r.tex.texture, premultipliedAlpha: true }, [bmp.width, bmp.height]);

@@ -43,6 +43,7 @@ use scenewright::sink::{Present, Quality, VideoSink};
 
 mod scene_cmd;
 mod objective;
+mod image_error;
 mod exr;
 mod query;
 mod explain;
@@ -244,6 +245,24 @@ enum Cmd {
         file: PathBuf, path:String,
         #[arg(long, default_value_t=10)] points:usize,
         #[arg(long, default_value_t=0)] seed:u64,
+    },
+    /// Query stable feature IDs and adjacency on an editable cage, before the finishing modifiers.
+    Mesh {
+        file: PathBuf, path: String,
+        /// A JSON query, e.g. '{"domain":"face","where":{"normal":[0,1,0],"angle":15}}'
+        #[arg(long)] select: Option<String>,
+        /// Maximum matching records to include. Counts still cover the whole set.
+        #[arg(long,default_value_t=12)] limit: usize,
+        /// Draw the full selection on the local cage in four views. Writes a new PNG.
+        #[arg(long)] preview: Option<PathBuf>,
+    },
+    /// Inspect source sizes, mip levels and physical texture memory, without rendering.
+    Textures {
+        file: PathBuf,
+        /// Model a GPU or browser dimension cap in texels
+        #[arg(long,default_value_t=16384)] limit:u32,
+        /// Preview a different residency budget. Only maps with explicit priority can shrink.
+        #[arg(long)] budget_mib: Option<u32>,
     },
     /// Report the compiled geometry, material bindings and field dependencies
     Analyze {
@@ -849,6 +868,14 @@ fn export_web(common: &Common, out: &Path) -> Result<()> {
                     }
                     nodes[i]["params"] = json!({ "offset": at["offset"], "stride": size, "perFrame": per });
                 }
+            }
+            "picture" if nodes[i].get("pages").is_some() => {
+                let maps:Vec<scenewright::pages::Source>=serde_json::from_value(nodes[i]["pages"].take())?;
+                let budget=serde_json::from_value(nodes[i]["budget"].take())?;
+                let (w,h,bytes)=scenewright::pages::web(&maps,budget)?;
+                nodes[i]["size"]=json!([w,h]);
+                nodes[i]["packed"]=put(&mut data,&bytes);
+                nodes[i]["src"]=json!("material pages");
             }
             "picture" => {
                 let src = PathBuf::from(nodes[i]["src"].as_str().unwrap_or(""));
@@ -2360,6 +2387,8 @@ fn main() -> ExitCode {
         Cmd::Sample{file,path,points,seed}=>scene_cmd::sample_cmd(file,path,*points,*seed),
         Cmd::Verify{file,spec} => objective::run(file,spec,false,None),
         Cmd::Fit{file,spec,out} => objective::run(file,spec,true,out.as_deref()),
+        Cmd::Mesh {file,path,select,limit,preview} => scene_cmd::mesh_cmd(file,path,select.as_deref(),*limit,preview.as_deref()),
+        Cmd::Textures {file,limit,budget_mib} => scene_cmd::textures_cmd(file,*limit,*budget_mib),
         Cmd::Analyze{file,path}=>scene_cmd::analyze_cmd(file,path.as_deref()),
         Cmd::Ops => {
             scene_cmd::ops_cmd();

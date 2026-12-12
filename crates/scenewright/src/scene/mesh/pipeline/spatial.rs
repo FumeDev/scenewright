@@ -324,7 +324,7 @@ impl Lookup {
 }
 
 impl Data {
-    fn ensure_shading(&mut self) -> &mut Vec<[V3; 3]> {
+    pub(super) fn ensure_shading(&mut self) -> &mut Vec<[V3; 3]> {
         if self.shading.is_none() {
             let sums = self.normal_sums();
             self.shading = Some(

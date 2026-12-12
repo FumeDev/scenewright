@@ -62,6 +62,9 @@ add       {"op":"add", "path":"table/top", "shape":{"kind":"box","size":[1.6,0.0
                        sweep{path:[[x,y,z],…],profile:[[x,y],…],up,caps}: carry a closed profile along a curve
                        geometry{source,modifiers}: e.g. {"kind":"geometry","source":{"kind":"plane","size":[2,2]},"modifiers":[{"op":"subdivide","levels":3},{"op":"displace","field":0.01}]}
                          select{name,field} · selectEdges{name,minAngle,boundary} · translate{by,selection}
+                         transform{by,rotation,scale,pivot,selection} accepts fields · branch{paths} · choose{condition,then,otherwise}
+                         {"op":"repeat","count":8,"mode":"copies","body":[{"op":"transform","by":[{"mul":[0.25,{"iteration":"index"}]},0,0]}]}
+                         Use mode "iterate" for feedback or "trail" for successive copies. See GEOMETRY.md.
                          subdivide{levels,smooth,pixelSize} · smooth{iterations,amount,selection} · displace{field,amount,direction,selection}
                          extrude{by,field,cap} · bevel{width,minAngle,selection} (closed convex meshes only)
                          topology{ops,pairQuads,flat} runs cage edits on another shape
@@ -75,6 +78,9 @@ add       {"op":"add", "path":"table/top", "shape":{"kind":"box","size":[1.6,0.0
                         follow · aim · copyRotation · distance · limit · limitRotation · twoBone · path · roll
             deform      {kind:"morph",targets:{smile:{weight:1,deltas:[[3,[0,0.01,0]]]}}} or {kind:"cache",rate:24,frames:[…]}
             skin        {method:"dualQuaternion",rate:30,bones:[…],frames:[…]} · use bakeSkin from scenewright/character
+            rig         {joints:[{name:"root",offset:[0,0,0]}],controls:{root:{rotation:[0,30,0]}}}
+                        Optional clips, layers, IK and pose. set.rig patches controls by joint name. See CHARACTER.md.
+            joint       {name:"hand",offset:[0,0,0.1]} follows a parent rig · rigBind:{} skins a child to its parent
             drivers    {"rotation":[0,{"mul":["time",180]},0]} · position, rotation, scale, visible over render.duration
             position   [x,y,z] of its origin (the center of its box) in its parent's space
             place      {"on":"table"} · {"on":"ground","at":[x,z]} · {"beside":"sofa","side":"left","gap":0.3}
@@ -90,6 +96,9 @@ add       {"op":"add", "path":"table/top", "shape":{"kind":"box","size":[1.6,0.0
             color      "#rrggbb" — over the material's
           position, rotation, scale, visible and material numbers may be keyframes: {"keys":[[0,[0,0,0]],[2,[0,1,0],"outCubic"]]}
 
+editMesh  {"op":"editMesh","path":"body","steps":[{"op":"select","name":"roof","domain":"face","where":{"normal":[0,1,0]},"expect":1},{"op":"extrude","from":"roof","distance":0.1,"as":"plinth"}]}
+          Append named edits to a cage or insert before a named step with "before". Guard with "expectRevision" from sw mesh. See EDITMESH.md.
+          {"op":"editMesh","path":"body","patch":{"plinth":{"distance":0.14}}}  Revise a named step and replay its dependents.
 set       {"op":"set", "path":"table/top", "color":"#553311", "shape":{"size":[2,0.05,0.9]}}
           Change fields of an object; the rest stay. A shape without "kind" changes the existing shape's fields.
           Setting position drops place, and the other way round.
@@ -133,9 +142,10 @@ physics   A field of an object, set with "add" or "set" — not an op of its own
           breakTorque detach links. Use layer 0–31 and mask bits on bodies to filter collisions. See PHYSICS.md.
           It runs over render.duration and is the same every time. `sw describe` says what each body does (what it hits,
           when and where it comes to rest); `sw sheet FILE` shows it. For a fast ball crossing a thin wall use ccd.
-cloth     {"op":"set","path":"fabric","cloth":{"density":0.3,"pins":[{"edge":"zMin"}],"wind":[1,-1,0],"selfCollision":true}}
+cloth     {"op":"set","path":"fabric","cloth":{"twoWay":true,"density":0.3,"pins":[{"edge":"zMin"}],"wind":[1,-1,0],"selfCollision":true}}
           On a sheet or triangulated surface. Optional colliders, damping, pressure, stretchCompliance, bendCompliance,
-          areaCompliance and volumeCompliance for closed shells. Each pin may name a target and release time.
+          areaCompliance and volumeCompliance for closed shells. Pins follow a target or use skin:true for rigged vertices.
+          Set release in seconds to detach a pin.
 bake      {"op":"bake", "at":3}        ("path"/"paths" for some bodies only)
           Keep the bodies where the physics has them at that moment, as plain positions and rotations, and remove their
           `physics`: for a still of things that fell where they fell (a spilled box, a pile), or to carry on by hand.
@@ -144,7 +154,13 @@ material  {"op":"material", "name":"oak", "base":"matte", "color":"#8a5a2b", "ro
           channels: {"height":{"mul":[0.0002,{"noise":{"mul":["position",400]}}]}} · local relief in meters, heightStep defaults to 0.0001
           mix: {a:"name", b:"name", weight:scalar field, mode:"parameters" or "lobes"} · opaque surfaces
           textures: {baseColor:"albedo.png",normal:"normal.png",orm:"packed.png"} · see TRANSPORT.md
+          use <UDIM> in filenames with imageMap:"uv". Optional maxSize and priority on textures · sw textures FILE for memory cost
+          displacement: {scale:0.006,pixelSize:3,levels:6} · raises real geometry using textures.height or a local scalar field
           channels: anisotropy · tangent · conductorEta · conductorK · absorption · abbe · filmNm · filmIor
+          subsurface: channels {"scattering":[800,1200,1500],"absorption":[45,90,155],"scatterAnisotropy":0.6}
+          coefficients in inverse meters, homogeneous at entry on a closed dielectric · omit scalar scatter
+          measured channels: {"absorption":{"spectrum":[[400,18],[570,9],[680,4]]}} · linear values by wavelength in nm
+          spectra also on scattering, color, emissive, conductorEta/K, ior, coatIor, filmIor · world.sun.spectrum for illuminants
           coat: {weight, roughness, ior} · a dielectric layer with its own roughness above an opaque base
 camera    {"op":"camera", "name":"main", "target":"table", "azimuth":30, "elevation":20, "fill":0.7}
           or {"op":"camera","name":"door","position":[2,1.6,3],"lookAt":"table"}
@@ -163,14 +179,17 @@ world     {"op":"world", "lighting":"soft", "sun":{"azimuth":-40,"elevation":50,
           ground: true (shadows only) | false | {color,roughness,material} (a preset or a scene material) · fog{density,color} (path tracer)
 render    {"op":"render", "size":[1920,1080], "engine":"pathtrace", "samples":64, "duration":4, "fps":30, "camera":"main"}
           shots: [{"at":0,"camera":"wide"},{"at":1,"camera":"detail"}] · named rigs in scene time, replaces camera
+          textureBudgetMiB: 1 to 2048 for resident material pages (default 1024)
           denoiseStrength: 0 to 4 · adaptiveThreshold: 0 to 1 · indirectClamp: nonnegative · zero disables each
+          sensorResponse: {"red":[[500,0],[620,1],[725,0]],"green":[[450,0],[540,1],[640,0]],"blue":[[370,0],[460,1],[520,0]]}
+          caustics: {"radius":0.005,"photons":262144} · refracted sunlight on diffuse surfaces, radius in meters
           samples: light paths per pixel (64; 256–1024 for a clean final) · bounces (6; 16 by itself when the scene has glass)
           exposure: brightness multiplier (1) · shutter: motion blur, share of a frame (0)
           motionSubsteps: 1–32 · lens also accepts distortion, dispersion and balance [r,g,b]
           lens: {"vignette":0.3,"grain":0.1,"bloom":0.2} — darker corners, sensor grain, light bleeding round bright things (each 0–1)
 "##;
 
-const OP_NAMES: &[&str] = &["define", "field", "add", "set", "remove", "move", "copy", "fill", "settle", "bake", "material", "camera", "world", "render"];
+const OP_NAMES: &[&str] = &["define", "field", "add", "set", "editMesh", "remove", "move", "copy", "fill", "settle", "bake", "material", "camera", "world", "render"];
 
 /// The liquid that fills a vessel made by turning a profile, up to `level` (0–1 of its inside
 /// height): the vessel's own inner wall, a hair smaller, with the surface climbing the glass at
@@ -260,13 +279,16 @@ fn patched<T: Serialize + DeserializeOwned>(old: &T, patch: Map<String, Value>) 
 
 fn patch_object(old: &Object, mut patch: Map<String, Value>) -> Result<Object> {
     let mut original;
-    let old=if old.driven || old.shape_source.is_some() || old.definition.is_some() {
+    let old=if old.driven || old.rig_sampled || old.shape_source.is_some() || old.definition.is_some() {
         original=old.clone();
         original.clear_samples();
         if let Some(s)=original.shape_source.take(){original.shape=Some(s);}
         if original.defined_shape{original.shape=None;}
         &original
     }else{old};
+    if let (Some(rig), Some(Value::Object(update))) = (&old.rig, patch.get_mut("rig")) {
+        super::skin::rig::patch(rig, update);
+    }
     // A shape given without its kind changes the shape that is there.
     if let Some(Value::Object(new_shape)) = patch.get("shape") {
         if !new_shape.contains_key("kind") {
@@ -292,6 +314,24 @@ fn patch_object(old: &Object, mut patch: Map<String, Value>) -> Result<Object> {
         patch.insert("position".into(), Value::Null);
     }
     patched(old, patch)
+}
+
+impl Scene {
+    /// Inspect the editable cage in authored local coordinates before finishing operations.
+    pub fn inspect_mesh(&self,path:&str,selector:Option<&Value>,limit:usize)->Result<Value>{
+        self.inspect_mesh_preview(path, selector, limit, false).map(|q| q.0)
+    }
+    /// Optionally draw the same validated selection, unaffected by pagination.
+    pub fn inspect_mesh_preview(&self,path:&str,selector:Option<&Value>,limit:usize,draw:bool)
+        ->Result<(Value,Option<image::RgbImage>)>{
+        let path=clean_path(path)?;
+        let obj=self.object(&path)?;
+        let Some(super::Shape::Cage(cage))=&obj.shape else {return err(format!("{path}: sw mesh needs a cage shape"))};
+        let (mut info,preview)=cage.inspect_with_preview(selector,limit,draw).map_err(|e|SceneError(format!("{path}: {e}")))?;
+        info["path"]=Value::String(path);
+        info["editable"]=Value::Bool(!obj.generated&&!obj.defined_shape);
+        Ok((info,preview))
+    }
 }
 
 struct Batch {
@@ -391,11 +431,11 @@ impl Batch {
         // instance set needs its generated rows even if there are no named definitions.
         if matches!(name.as_str(), "move" | "copy" | "remove" | "settle" | "bake" | "fill")
             && (!self.scene.definitions.is_empty() || !self.scene.fields.is_empty()
-                || self.scene.objects.values().any(|o| !o.drivers.is_empty() || (o.instances.is_some() && o.rows.is_none())))
+                || self.scene.objects.values().any(|o| o.rig.is_some() || !o.drivers.is_empty() || (o.instances.is_some() && o.rows.is_none())))
         {
             super::program::compile(&mut self.scene)?;
         }
-        if matches!(name.as_str(),"set"|"remove"|"move"|"settle"|"bake"|"copy"){
+        if matches!(name.as_str(),"set"|"editMesh"|"remove"|"move"|"settle"|"bake"|"copy"){
             for key in map.get("path").into_iter().chain(map.get("paths").and_then(|v|v.as_array()).into_iter().flatten()){
                 if let Some(p)=key.as_str().and_then(|v|clean_path(v).ok()) {
                     if self.scene.objects.get(&p).is_some_and(|o|o.generated){
@@ -424,6 +464,44 @@ impl Batch {
                 self.ensure_parents(&path);
                 let obj = patch_object(&Object::default(), map).map_err(|e| SceneError(format!("add \"{path}\": {}", e.0)))?;
                 self.scene.objects.insert(path.clone(), obj);
+                self.touch(&path);
+            }
+            "editMesh" => {
+                let path=clean_path(&take_str(&mut map,"path","editMesh")?)?;
+                let before=map.contains_key("before").then(||take_str(&mut map,"before","editMesh")).transpose()?;
+                let expected=map.contains_key("expectRevision").then(||take_str(&mut map,"expectRevision","editMesh")).transpose()?;
+                let patch=map.remove("patch");
+                let steps=match map.remove("steps"){
+                    Some(Value::Array(v)) if !v.is_empty()=>v,
+                    None if patch.is_some() && before.is_none()=>Vec::new(),
+                    _=>return err("editMesh needs a nonempty steps array or a feature patch")
+                };
+                if !map.is_empty(){return err("editMesh takes path, steps or patch and optional before and expectRevision")}
+                let old=self.scene.object(&path)?;
+                if old.defined_shape {return err(format!("{path} uses a definition. Edit its source cage or parameters"))}
+                let Some(super::Shape::Cage(source))=old.shape_source.as_ref().or(old.shape.as_ref()) else {
+                    return err(format!("{path}: editMesh needs a cage shape"));
+                };
+                let mut updated=source.clone();
+                let mut compiled=super::Shape::Cage(source.clone());
+                super::program::bind(&mut compiled,&self.scene.fields)?;
+                let super::Shape::Cage(current)=compiled else {unreachable!()};
+                let revision=current.mesh_revision();
+                if let Some(expected)=expected {
+                    if expected!=revision{return err(format!("{path}: stale mesh revision {expected:?}, current {revision:?}. Inspect with sw mesh and retry"));}
+                }
+                let n=steps.len()+patch.as_ref().and_then(Value::as_object).map_or(0,Map::len);
+                if let Some(changes)=patch{updated.patch_steps(changes).map_err(SceneError)?;}
+                if !steps.is_empty(){updated.append_steps(steps,before.as_deref()).map_err(SceneError)?;}
+                let mut bound=super::Shape::Cage(updated.clone());
+                super::program::bind(&mut bound,&self.scene.fields)?;
+                let super::Shape::Cage(cage)=bound else {unreachable!()};
+                // Fail at the named edit, even if a later batch operation removes this object.
+                let info=cage.inspect_mesh(None,0).map_err(|e| SceneError(format!("{path}: {e}")))?;
+                self.notes.push(format!("{path}: {n} mesh step(s), {} vertices, {} faces, revision {}", info["topology"]["vertices"],info["topology"]["faces"],cage.mesh_revision()));
+                let obj=self.scene.objects.get_mut(&path).unwrap();
+                obj.shape_source=None;
+                obj.shape=Some(super::Shape::Cage(updated));
                 self.touch(&path);
             }
             "set" => {

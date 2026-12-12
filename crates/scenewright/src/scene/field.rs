@@ -576,6 +576,22 @@ pub fn density(scene: &Scene, expr: &Value) -> Result<String> {
     domain(scene, expr, false, "fog_density")
 }
 pub fn shader(scene: &Scene, m: &Material) -> Result<Option<String>> {
+    if m.channels.contains_key("scatterAnisotropy") && !m.channels.contains_key("scattering") {
+        return err("channels.scatterAnisotropy needs channels.scattering");
+    }
+    if m.channels.contains_key("scattering") {
+        let (metallic, _, transmission) = super::preset(m.base.as_deref().unwrap_or("plastic"));
+        let active = |v: &Option<super::Signal>, default: f64| {
+            v.as_ref().map(|x| x.is_animated() || x.scalar(0.0) > 0.0).unwrap_or(default > 0.0)
+        };
+        if m.scatter.unwrap_or_default() > 0.0 || m.coat.is_some()
+            || active(&m.metallic, metallic) || active(&m.transmission, transmission)
+            || active(&m.translucency, 0.0)
+            || ["metallic", "transmission", "translucency", "coat"].iter().any(|k|m.channels.contains_key(*k))
+        {
+            return err("channels.scattering needs an opaque dielectric without scatter, metallic, transmission, translucency or coat");
+        }
+    }
     if m.channels.is_empty() {
         return Ok(m.shader.clone());
     }
@@ -634,16 +650,23 @@ fn height_code(scene: &Scene, m: &Material, target: &str, expr: &Value) -> Resul
 
 pub(super) fn assign_channels(scene: &Scene, m: &Material, target: &str) -> Result<String> {
     let mut code = String::new();
+    if m.channels.contains_key("scattering") {
+        code += &format!("    {target}.coefficientWalk = true;\n");
+    }
     for (i, (k, v)) in m.channels.iter().enumerate() {
         if k == "height" {
             code += &height_code(scene, m, target, v)?;
             continue;
         }
+        if v.get("spectrum").is_some() {
+            code += &super::spectrum::channel(m, k, v, target)?;
+            continue;
+        }
         let vector = match k.as_str() {
-            "color" | "emissive" | "normal" | "conductorEta" | "conductorK" | "absorption"
+            "color" | "emissive" | "normal" | "conductorEta" | "conductorK" | "absorption" | "scattering"
             | "tangent" => true,
             "metallic" | "roughness" | "transmission" | "ior" | "opacity" | "coat" | "coatIor"
-            | "coatRoughness" | "anisotropy" | "abbe" | "filmNm" | "filmIor" => false,
+            | "coatRoughness" | "anisotropy" | "scatterAnisotropy" | "abbe" | "filmNm" | "filmIor" => false,
             _ => return err(format!("unknown material channel {k:?}")),
         };
         let prog = Program::compile(v, &scene.fields)?;
@@ -652,6 +675,19 @@ pub(super) fn assign_channels(scene: &Scene, m: &Material, target: &str) -> Resu
                 "{k} needs a {} field",
                 if vector { "vector" } else { "scalar" }
             ));
+        }
+        if m.channels.contains_key("scattering") {
+            if let Const(values) = prog.nodes.last().unwrap().op {
+                let valid = match k.as_str() {
+                    "scattering" => values.iter().all(|v| (0.0..=1e6).contains(v)),
+                    "absorption" => values.iter().all(|v| (0.0..=1e9).contains(v)),
+                    "scatterAnisotropy" => (-0.999..=0.999).contains(&values[0]),
+                    _ => true,
+                };
+                if !valid {
+                    return err(format!("invalid channels.{k}. Use scattering in 0..1e6, absorption in 0..1e9 per meter and scatterAnisotropy in -0.999..0.999"));
+                }
+            }
         }
         let (src, out) = prog.wgsl(&format!("{target}ch{i}n"), false)?;
         code += &src;

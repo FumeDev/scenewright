@@ -1,6 +1,6 @@
 /**
- * Deterministic author-time particle dynamics. Both outputs are normal, editable
- * scene operations. The GPU receives sampled transforms or one deforming mesh.
+ * Deterministic author-time particle dynamics. Outputs are editable scene
+ * operations with sampled transforms, a deforming mesh or a free-surface sequence.
  */
 import { sampled } from "scenewright";
 import type { Operation, V3 } from "scenewright/scene";
@@ -74,6 +74,8 @@ export interface ParticleStats {
   maxSpeed: number;
   peakNeighbors: number;
   candidateTests: number;
+  /** Accepted unordered pairs, summed over all grid builds. */
+  neighborPairs: number;
   gridBuilds: number;
   boundaryCorrections: number;
   pairCorrections: number;
@@ -159,7 +161,7 @@ function spawn(
     else if (shape?.kind === "sphere") real("emitter sphere radius", shape.radius, 0, 1e4);
     else if (shape?.kind === "grid") {
       vector("emitter grid cells", shape.cells, 1);
-      for (const n of shape.cells) integer("grid cells", n, 1, 2048);
+      for (const n of shape.cells) integer("grid cells", n, 1, 32_768);
       insist(shape.cells[0] * shape.cells[1] * shape.cells[2] === e.count, "grid cells must multiply to count");
       real("grid spacing", shape.spacing, 1e-7, 1e4);
     } else insist(!shape, "unknown emitter shape");
@@ -199,15 +201,17 @@ function spawn(
   }
 }
 
-/** One pair per unordered neighbor combination. Hash collisions are checked
- * against the full integer coordinates. Search order is deterministic. */
+/** Collect each unordered pair once. The hash table stores one linked list per
+ * exact cell. Only its 13 forward neighbors and its own list need to be tested,
+ * even when many particles share a cell. Full integer keys resolve collisions. */
 class Pairs {
   readonly a: Uint32Array;
   readonly b: Uint32Array;
   readonly degree: Uint16Array;
   readonly cell: Int32Array;
   readonly next: Int32Array;
-  readonly heads = new Map<number, number>();
+  readonly heads: Int32Array;
+  readonly occupied: Uint32Array;
   count = 0;
   readonly limit: number;
   readonly size: number;
@@ -220,15 +224,27 @@ class Pairs {
     this.cell = new Int32Array(n * 3);
     this.next = new Int32Array(n);
     this.degree = new Uint16Array(n);
+    this.heads = new Int32Array(2 ** Math.ceil(Math.log2(n * 2)));
+    this.occupied = new Uint32Array(n);
   }
   build(x: Float64Array, active: number[], stats: ParticleStats): void {
-    this.heads.clear();
-    this.count = 0;
-    this.degree.fill(0);
+    const { heads, occupied, degree, next, cell: c, size: s, limit, a, b } = this;
+    heads.fill(-1);
+    degree.fill(0);
     stats.gridBuilds++;
-    const s = this.size, s2 = s * s, c = this.cell;
-    const hash = (a: number, b: number, d: number) =>
-      Math.imul(a, 73856093) ^ Math.imul(b, 19349663) ^ Math.imul(d, 83492791);
+    const s2 = s * s, mask = heads.length - 1;
+    let cells = 0, count = 0, candidates = stats.candidateTests, peak = stats.peakNeighbors;
+    const locate = (u: number, v: number, w: number) => {
+      const mix = Math.imul(u, 73856093) ^ Math.imul(v, 19349663) ^ Math.imul(w, 83492791);
+      const key = Math.imul(mix ^ (mix >>> 16), 0x21f0aaad);
+      let slot = (key ^ (key >>> 15)) & mask;
+      while (heads[slot] >= 0) {
+        const q = heads[slot] * 3;
+        if (c[q] === u && c[q + 1] === v && c[q + 2] === w) break;
+        slot = (slot + 1) & mask;
+      }
+      return slot;
+    };
     for (const i of active) {
       const p = i * 3, ix = Math.floor(x[p] / s), iy = Math.floor(x[p + 1] / s), iz = Math.floor(x[p + 2] / s);
       if (!(Math.max(Math.abs(ix), Math.abs(iy), Math.abs(iz)) < 2e9)) {
@@ -237,38 +253,51 @@ class Pairs {
       c[p] = ix;
       c[p + 1] = iy;
       c[p + 2] = iz;
-      for (let a = ix - 1; a <= ix + 1; a++) {
-        for (let b = iy - 1; b <= iy + 1; b++) {
-          for (let d = iz - 1; d <= iz + 1; d++) {
-            for (let j = this.heads.get(hash(a, b, d)) ?? -1; j >= 0; j = this.next[j]) {
-              if (++stats.candidateTests > 8_000_000) {
-                throw new Error(
-                  "particles: exceeded 8 million neighbor tests. Reduce duration, count, iterations or support",
-                );
-              }
-              const q = 3 * j;
-              if (c[q] !== a || c[q + 1] !== b || c[q + 2] !== d) continue;
-              const dx = x[p] - x[q], dy = x[p + 1] - x[q + 1], dz = x[p + 2] - x[q + 2];
-              if (dx * dx + dy * dy + dz * dz > s2) {
-                continue;
-              }
-              if (++this.degree[i] > this.limit || ++this.degree[j] > this.limit) {
-                throw new Error(
-                  "particles: neighborLimit exceeded. Spread the emitter, reduce support or explicitly raise neighborLimit",
-                );
-              }
-              stats.peakNeighbors = Math.max(stats.peakNeighbors, this.degree[i], this.degree[j]);
-              this.a[this.count] = p;
-              this.b[this.count] = q;
-              this.count++;
+      const slot = locate(ix, iy, iz);
+      if (heads[slot] < 0) occupied[cells++] = slot;
+      next[i] = heads[slot];
+      heads[slot] = i;
+    }
+    for (let k = 0; k < cells; k++) {
+      const head = heads[occupied[k]], h = 3 * head, ix = c[h], iy = c[h + 1], iz = c[h + 2];
+      // Linear indices 13…26 in a 3×3×3 stencil start at the center.
+      for (let t = 13; t < 27; t++) {
+        const u = t % 3 - 1, v = (t / 3 | 0) % 3 - 1, w = (t / 9 | 0) - 1;
+        const neighbor = t === 13 ? head : heads[locate(ix + u, iy + v, iz + w)];
+        if (neighbor < 0) continue;
+        const bx = (ix + (u > 0 ? 1 : 0)) * s, by = (iy + (v > 0 ? 1 : 0)) * s, bz = (iz + w) * s;
+        for (let i = head; i >= 0; i = next[i]) {
+          const p = 3 * i, px = x[p], py = x[p + 1], pz = x[p + 2];
+          // A neighbor cell's nearest edge or corner can exclude this
+          // particle without visiting its entire list. Leave room for ulps.
+          if (t !== 13 && (u * u + v * v + w) > 1) {
+            const dx = u ? px - bx : 0, dy = v ? py - by : 0, dz = w ? pz - bz : 0;
+            if (dx * dx + dy * dy + dz * dz > s2 * 1.000002) continue;
+          }
+          for (let j = t === 13 ? next[i] : neighbor; j >= 0; j = next[j]) {
+            if (++candidates > 160_000_000) {
+              throw new Error("particles: exceeded 160 million neighbor tests. Reduce duration, count, iterations or support");
             }
+            const q = 3 * j;
+            const dx = px - x[q], dy = py - x[q + 1], dz = pz - x[q + 2];
+            if (dx * dx + dy * dy + dz * dz > s2) continue;
+            if (++degree[i] > limit || ++degree[j] > limit) {
+              throw new Error(
+                "particles: neighborLimit exceeded. Spread the emitter, reduce support or explicitly raise neighborLimit",
+              );
+            }
+            if (degree[i] > peak) peak = degree[i];
+            if (degree[j] > peak) peak = degree[j];
+            a[count] = p;
+            b[count++] = q;
           }
         }
       }
-      const key = hash(ix, iy, iz);
-      this.next[i] = this.heads.get(key) ?? -1;
-      this.heads.set(key, i);
     }
+    this.count = count;
+    stats.candidateTests = candidates;
+    stats.neighborPairs += count;
+    stats.peakNeighbors = peak;
   }
 }
 
@@ -576,16 +605,16 @@ export function simulateParticles(options: ParticleOptions): ParticleTrack {
     Array.isArray(options.emitters) && options.emitters.length > 0 && options.emitters.length <= 2048,
     "need 1–2048 emitters",
   );
-  const count = options.emitters.reduce((n, e) => n + integer("emitter count", e.count, 1, 2048), 0);
-  insist(count <= 2048, "at most 2048 particles per solve");
-  insist(count * frames <= 300000, "more than 300000 sampled centers. Reduce duration, rate or emitter count");
+  const count = options.emitters.reduce((n, e) => n + integer("emitter count", e.count, 1, 32_768), 0);
+  insist(count <= 32_768, "at most 32768 particles per solve");
+  insist(count * frames <= 2_000_000, "more than 2 million sampled centers. Reduce duration, rate or emitter count");
   const boundaries = options.colliders ?? [];
   insist(boundaries.length <= 32, "at most 32 analytic colliders");
   const pairResponse = options.contact === false ? undefined : response(options.contact ?? {});
   const steps = (frames - 1) * substeps;
   const passes = count * steps * (iterations + 1);
   insist(
-    passes <= 650000 && passes * boundaries.length <= 3000000,
+    passes <= 9_000_000 && passes * boundaries.length <= 30_000_000,
     "step budget exceeded. Reduce particle count, substeps, duration, iterations or collider count",
   );
   const walls = boundaries.map((c) => new Boundary(c, radius));
@@ -601,6 +630,7 @@ export function simulateParticles(options: ParticleOptions): ParticleTrack {
     maxSpeed: 0,
     peakNeighbors: 0,
     candidateTests: 0,
+    neighborPairs: 0,
     gridBuilds: 0,
     boundaryCorrections: 0,
     pairCorrections: 0,
@@ -636,30 +666,42 @@ export function simulateParticles(options: ParticleOptions): ParticleTrack {
       }
     }
     stats.maxActive = Math.max(stats.maxActive, active.length);
-    predicted.set(x);
-    before.set(v);
-    for (let it = 0; it < iterations; it++) {
-      if (pairs) {
-        pairs.build(x, active, stats);
-        if (fluid) {
-          delta.fill(0);
-          fluid.project(x, pairs, active, delta, stats, true);
+    if (pairs || walls.length) {
+      predicted.set(x);
+      before.set(v);
+      // A pass that moves no centers leaves the hash, pairs and densities
+      // exact for velocity response. Otherwise rebuild after every projection.
+      let settled = false;
+      for (let it = 0; it < iterations; it++) {
+        const previous = stats.pairCorrections + stats.boundaryCorrections;
+        if (pairs) {
+          pairs.build(x, active, stats);
+          if (fluid) {
+            delta.fill(0);
+            fluid.project(x, pairs, active, delta, stats, true);
+          }
+          if (pairResponse) separate(x, pairs, diameter, stats);
         }
-        if (pairResponse) separate(x, pairs, diameter, stats);
+        for (const wall of walls) wall.visit(t + h, x, active, stats);
+        if (stats.endCompression === 0 && previous === stats.pairCorrections + stats.boundaryCorrections) {
+          settled = true;
+          break;
+        }
       }
-      for (const wall of walls) wall.visit(t + h, x, active, stats);
-    }
-    // Retain the collision corrections in velocity before applying restitution.
-    for (const i of active) for (let p = i * 3; p < i * 3 + 3; p++) v[p] += (x[p] - predicted[p]) / h;
-    if (pairs) {
-      pairs.build(x, active, stats);
-      if (fluid) {
-        fluid.project(x, pairs, active, delta, stats, false);
-        fluid.diffuse(x, v, pairs, delta, h);
+      // Retain the collision corrections in velocity before applying restitution.
+      for (const i of active) for (let p = i * 3; p < i * 3 + 3; p++) v[p] += (x[p] - predicted[p]) / h;
+      if (pairs) {
+        if (!settled) {
+          pairs.build(x, active, stats);
+          if (fluid) fluid.project(x, pairs, active, delta, stats, false);
+        }
+        if (fluid) {
+          fluid.diffuse(x, v, pairs, delta, h);
+        }
+        if (pairResponse) separate(x, pairs, diameter, stats, pairResponse, v, before);
       }
-      if (pairResponse) separate(x, pairs, diameter, stats, pairResponse, v, before);
+      for (const wall of walls) wall.visit(t + h, x, active, stats, v, before);
     }
-    for (const wall of walls) wall.visit(t + h, x, active, stats, v, before);
     for (const i of active) {
       const p = i * 3;
       const speed = Math.sqrt(v[p] ** 2 + v[p + 1] ** 2 + v[p + 2] ** 2);
@@ -688,7 +730,7 @@ export function simulateParticles(options: ParticleOptions): ParticleTrack {
     stats,
     active(i, t) {
       check(i, t);
-      return t >= starts[i] && t < ends[i];
+      return t + 1e-9 >= starts[i] && t + 1e-9 < ends[i];
     },
     at(i, t) {
       check(i, t);
@@ -864,4 +906,300 @@ export function fluidSurface(path: string, track: ParticleTrack, options: Surfac
     material: options.material,
     deform: { kind: "cache", frames, rate: track.rate },
   };
+}
+
+export interface FluidMeshOptions {
+  /** World lattice spacing in meters. Defaults to the particle radius. */
+  cell?: number;
+  /** Radius of each particle's compact reconstruction kernel. Default 2.7 radii. */
+  support?: number;
+  /** Isovalue in units of one particle's peak. Default 0.56. */
+  threshold?: number;
+  /** Number of paired Taubin smoothing passes, 0–3. Default 1. */
+  smooth?: number;
+  /** Fail if this entire request exceeds the triangle budget. */
+  maxTriangles?: number;
+}
+export interface FluidMesh {
+  /** World positions in meters, with a shared index for each lattice crossing. */
+  positions: V3[];
+  triangles: V3[];
+  /** Center of the world bounding box, or zero for an empty surface. */
+  center: V3;
+  /** Signed enclosed volume in cubic meters after reconstruction. */
+  volume: number;
+  /** Number of contributing particles and nonzero lattice samples. */
+  active: number;
+  samples: number;
+}
+export interface FluidVolumeOptions extends FluidMeshOptions {
+  material?: unknown;
+  /** Freeze at one time in seconds. Omit for a stepped sequence of meshes. */
+  at?: number;
+  /** Sample every Nth output tick, including both endpoints. Default 1. */
+  stride?: number;
+}
+
+interface MeshBudget {
+  triangles: number;
+  taps: number;
+  samples: number;
+}
+function meshBudget(o: FluidMeshOptions): MeshBudget {
+  return {
+    triangles: integer("maxTriangles", o.maxTriangles ?? 360_000, 1, 360_000),
+    taps: 24_000_000,
+    samples: 1_200_000,
+  };
+}
+
+// On a closed triangulated surface each edge occurs twice. Accumulating one
+// directed neighbor per face gives the full one-ring without allocating sets.
+function polish(positions: V3[], triangles: V3[], passes: number): void {
+  if (!positions.length || !passes) return;
+  const delta = new Float64Array(3 * positions.length);
+  const degree = new Uint32Array(positions.length);
+  for (const tri of triangles) for (let j = 0; j < 3; j++) degree[tri[j]]++;
+  for (let step = 0; step < 2 * passes; step++) {
+    const gain = step % 2 ? -0.35 : 0.34;
+    delta.fill(0);
+    for (const tri of triangles) {
+      for (let j = 0; j < 3; j++) {
+        const i = tri[j], a = positions[i], b = positions[tri[(j + 1) % 3]];
+        delta[3 * i] += b[0] - a[0];
+        delta[3 * i + 1] += b[1] - a[1];
+        delta[3 * i + 2] += b[2] - a[2];
+      }
+    }
+    for (let i = 0; i < positions.length; i++) {
+      const weight = gain / degree[i], p = positions[i];
+      p[0] += weight * delta[3 * i];
+      p[1] += weight * delta[3 * i + 1];
+      p[2] += weight * delta[3 * i + 2];
+    }
+  }
+}
+
+type Sample = [number, number, number, number]; // value, analytic gradient in lattice coordinates
+const EMPTY: Sample = [0, 0, 0, 0];
+
+// Monotone cubic on a crossing edge. Normalize the endpoint values to 0
+// and 1 and limit gradients so no extra crossings appear between samples.
+function crossing(a: Sample, b: Sample, dx: number, dy: number, dz: number, threshold: number): number {
+  const range = b[0] - a[0], iso = (threshold - a[0]) / range;
+  let m = Math.max(0, (a[1] * dx + a[2] * dy + a[3] * dz) / range);
+  let n = Math.max(0, (b[1] * dx + b[2] * dy + b[3] * dz) / range);
+  const norm = m * m + n * n;
+  if (norm > 9) {
+    const scale = 3 / Math.sqrt(norm);
+    m *= scale;
+    n *= scale;
+  }
+  const c = 3 - 2 * m - n, d = m + n - 2;
+  let lo = 0, hi = 1;
+  for (let i = 0; i < 10; i++) {
+    const t = (lo + hi) * 0.5;
+    if (t * (m + t * (c + t * d)) < iso) lo = t;
+    else hi = t;
+  }
+  // Keep distinct edges distinct when the isosurface runs through a node.
+  return (lo + hi) * 0.5;
+}
+
+function reconstruct(track: ParticleTrack, seconds: number, o: FluidMeshOptions, budget: MeshBudget): FluidMesh {
+  real("fluid mesh time", seconds, 0, track.duration);
+  const cell = real("mesh cell", o.cell ?? track.radius, 0.03125 * track.radius, 32 * track.radius);
+  const h = real("mesh support", o.support ?? 2.7 * track.radius, cell, track.radius * 64) / cell;
+  const iso = real("mesh threshold", o.threshold ?? 0.56, 1e-6, 32768);
+  const smooth = integer("smooth", o.smooth ?? 1, 0, 3);
+  const positions: V3[] = [], triangles: V3[] = [], center: V3 = [0, 0, 0];
+  const particles: V3[] = [];
+  const lo: V3 = [Infinity, Infinity, Infinity], hi: V3 = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < track.count; i++) {
+    if (!track.active(i, seconds)) continue;
+    const p = track.at(i, seconds);
+    for (let j = 0; j < 3; j++) {
+      p[j] /= cell;
+      lo[j] = Math.min(lo[j], Math.floor(p[j] - h) - 1);
+      hi[j] = Math.max(hi[j], Math.ceil(p[j] + h) + 1);
+    }
+    particles.push(p);
+  }
+  const active = particles.length;
+  if (!active) return { positions, triangles, center, active, samples: 0, volume: 0 };
+  budget.taps -= active * (Math.floor(2 * h) + 1) ** 3;
+  insist(budget.taps >= 0, "fluid mesh exceeds 24 million kernel taps. Increase cell or stride, or reduce support");
+  // The sparse table stores only nonzero samples. Packing integer coordinates
+  // costs no memory for empty space. Leave three bits per key for edge type.
+  const nx = hi[0] - lo[0] + 1, plane = nx * (hi[1] - lo[1] + 1);
+  insist(
+    plane * (hi[2] - lo[2] + 1) < 2 ** 50 && lo.every((x) => Math.abs(x) < 2 ** 42),
+    "fluid mesh lattice span unsafe. Increase cell spacing or split distant groups",
+  );
+  const field = new Map<number, Sample>();
+  const inv = 1 / (h * h);
+  for (const p of particles) {
+    const x = p[0] - lo[0], y = p[1] - lo[1], z = p[2] - lo[2];
+    for (let w = Math.ceil(z - h); w <= z + h; w++) {
+      const dz = w - z;
+      for (let v = Math.ceil(y - h); v <= y + h; v++) {
+        const dy = v - y, yz = dz * dz + dy * dy, row = w * plane + v * nx;
+        for (let u = Math.ceil(x - h); u <= x + h; u++) {
+          const dx = u - x, f = 1 - (dx * dx + yz) * inv;
+          if (f <= 0) continue;
+          const key = row + u, g = -6 * inv * f * f;
+          let s = field.get(key);
+          if (!s) {
+            if (--budget.samples < 0) {
+              throw new Error("particles: fluid mesh exceeds 1.2 million lattice samples. Increase cell or stride");
+            }
+            field.set(key, s = [0, 0, 0, 0]);
+          }
+          s[0] += f * f * f;
+          s[1] += g * dx;
+          s[2] += g * dy;
+          s[3] += g * dz;
+        }
+      }
+    }
+  }
+  const samples = field.size;
+  const offsets = [0, 1, nx, nx + 1, plane, plane + 1, plane + nx, plane + nx + 1];
+  const cells = new Set<number>();
+  // Every intersected cube has at least one sign-changing cardinal edge.
+  // Visit the four cells incident to each such edge once from its high end.
+  for (const [key, s] of field) {
+    if (s[0] < iso) continue;
+    for (let axis = 1; axis <= 4; axis *= 2) {
+      const d = offsets[axis], a = offsets[axis === 1 ? 2 : 1], b = offsets[axis === 4 ? 2 : 4];
+      for (let sign = -1; sign <= 1; sign += 2) {
+        if ((field.get(key + sign * d)?.[0] ?? 0) >= iso) continue;
+        const base = sign < 0 ? key - d : key;
+        cells.add(base);
+        cells.add(base - a);
+        cells.add(base - b);
+        cells.add(base - a - b);
+      }
+    }
+    // At least one triangle per cell, so even sparse sprays fail early.
+    if (cells.size > budget.triangles) {
+      throw new Error("particles: fluid mesh exceeds maxTriangles. Increase cell or stride, or freeze with at");
+    }
+  }
+  // Consistent six-tetrahedron split around each cube's 000–111 diagonal.
+  // Each edge is monotone in xyz, including both face and body diagonals.
+  const ring = [1, 3, 2, 6, 4, 5, 1], corners = [0, 7, 0, 0];
+  const x = [0, 1, 0, 1, 0, 1, 0, 1], y = [0, 0, 1, 1, 0, 0, 1, 1], z = [0, 0, 0, 0, 1, 1, 1, 1];
+  const inside: number[] = [], outside: number[] = [], values: Sample[] = [];
+  const edges = new Map<number, number>();
+  let base = 0, u = 0, v = 0, w = 0, ax = 0, ay = 0, az = 0;
+  const edge = (j: number, k: number) => {
+    const a = Math.min(j, k), b = Math.max(j, k);
+    const key = (base + offsets[a]) * 8 + b - a, old = edges.get(key);
+    if (old !== undefined) return old;
+    const dx = x[b] - x[a], dy = y[b] - y[a], dz = z[b] - z[a];
+    const t = crossing(values[a], values[b], dx, dy, dz, iso);
+    const i = positions.length;
+    positions.push([(u + x[a] + t * dx) * cell, (v + y[a] + t * dy) * cell, (w + z[a] + t * dz) * cell]);
+    edges.set(key, i);
+    return i;
+  };
+  const face = (i: number, j: number, k: number) => {
+    if (--budget.triangles < 0) {
+      throw new Error("particles: fluid mesh exceeds maxTriangles. Increase cell or stride, or freeze with at");
+    }
+    const a = positions[i], b = positions[j], c = positions[k];
+    const bx = b[0] - a[0], by = b[1] - a[1], bz = b[2] - a[2];
+    const cx = c[0] - a[0], cy = c[1] - a[1], cz = c[2] - a[2];
+    // Winding follows the topological split, including inside cavities.
+    const dot = (by * cz - bz * cy) * ax + (bz * cx - bx * cz) * ay + (bx * cy - by * cx) * az;
+    triangles.push(dot > 0 ? [i, j, k] : [i, k, j]);
+  };
+  for (const key of cells) {
+    base = key;
+    u = lo[0] + key % nx;
+    v = lo[1] + Math.floor((key % plane) / nx);
+    w = lo[2] + Math.floor(key / plane);
+    for (let i = 0; i < 8; i++) values[i] = field.get(base + offsets[i]) ?? EMPTY;
+    for (let t = 0; t < 6; t++) {
+      corners[2] = ring[t];
+      corners[3] = ring[t + 1];
+      inside.length = outside.length = 0;
+      for (let i = 0; i < 4; i++) {
+        const j = corners[i];
+        (values[j][0] >= iso ? inside : outside).push(j);
+      }
+      if (!inside.length || !outside.length) continue;
+      const i = inside[0], a = outside[0];
+      ax = x[a] - x[i];
+      ay = y[a] - y[i];
+      az = z[a] - z[i];
+      const ia = edge(i, a);
+      if (inside.length === 1) face(ia, edge(i, outside[1]), edge(i, outside[2]));
+      else if (outside.length === 1) face(ia, edge(inside[1], a), edge(inside[2], a));
+      else {
+        const j = inside[1], b = outside[1], jb = edge(j, b);
+        face(ia, edge(i, b), jb);
+        face(ia, jb, edge(j, a));
+      }
+    }
+  }
+  polish(positions, triangles, smooth);
+  if (!positions.length) return { positions, triangles, center, active, samples, volume: 0 };
+  lo.fill(Infinity);
+  hi.fill(-Infinity);
+  for (const p of positions) {
+    for (let j = 0; j < 3; j++) {
+      lo[j] = Math.min(lo[j], p[j]);
+      hi[j] = Math.max(hi[j], p[j]);
+    }
+  }
+  for (let j = 0; j < 3; j++) center[j] = (lo[j] + hi[j]) * 0.5;
+  let det = 0;
+  for (const [i, j, k] of triangles) {
+    const a = positions[i], b = positions[j], c = positions[k];
+    const bx = b[0] - a[0], by = b[1] - a[1], bz = b[2] - a[2];
+    const cx = c[0] - a[0], cy = c[1] - a[1], cz = c[2] - a[2];
+    det += (by * cz - bz * cy) * (a[0] - center[0]) + (bz * cx - bx * cz) * (a[1] - center[1]) +
+      (bx * cy - by * cx) * (a[2] - center[2]);
+  }
+  return { positions, triangles, center, active, samples, volume: det / 6 };
+}
+
+/** Reconstruct a sparse free surface, including overhangs, cavities and droplets.
+ * No XZ footprint or floor is assumed. Volume depends on resolution and isovalue. */
+export function fluidMesh(track: ParticleTrack, seconds: number, options: FluidMeshOptions = {}): FluidMesh {
+  return reconstruct(track, seconds, options, meshBudget(options));
+}
+
+/** Return ordinary, editable scene meshes. The sequence switches visibility
+ * at sample times because successive surfaces can have different topology. */
+export function fluidVolume(path: string, track: ParticleTrack, options: FluidVolumeOptions = {}): Operation[] {
+  const budget = meshBudget(options);
+  const stride = integer("stride", options.stride ?? 1, 1, 144_000);
+  const single = options.at !== undefined;
+  insist(!single || options.stride === undefined, "set at for a frozen mesh or stride for a sequence");
+  const last = single ? 0 : Math.ceil(track.duration * track.rate / stride - 1e-10);
+  insist(last < 128, "fluid volume permits at most 128 snapshots. Increase stride or freeze with at");
+  const time = (i: number) => i === last ? options.at ?? track.duration : i * stride / track.rate;
+  const out: Operation[] = [];
+  for (let i = 0; i <= last; i++) {
+    const start = time(i);
+    const { positions, triangles, center } = reconstruct(track, start, options, budget);
+    if (!triangles.length) continue;
+    const keys: [number, number, string?][] = [[0, i === 0 ? 1 : 0]];
+    if (i) keys.push([start, 1, "step"]);
+    if (i < last) keys.push([time(i + 1), 0, "step"]);
+    out.push({
+      op: "add",
+      path: single ? path : path + "/frame." + (i + 1),
+      position: center,
+      shape: { kind: "mesh", positions, triangles },
+      material: options.material,
+      ...(single ? {} : { visible: { keys } }),
+      check: false,
+      physics: { body: "none" },
+    });
+  }
+  return out;
 }

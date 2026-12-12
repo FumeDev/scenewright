@@ -56,7 +56,7 @@ Keep dynamic rigid bodies out of the kinematic dependency graph. Use [physical j
 }}}
 ```
 
-The [fold](examples/scenes/morph.ops.json) illustrates flat faces that share source points. The [shutter example](examples/scenes/exposure.ops.json) uses `{"kind":"cache","rate":24,"frames":[…]}`. The GPU interpolates adjacent samples and reconstructs area-weighted normals at playback. Each position track has a 64 MiB limit before encoding. Use one of `deform`, `skin` and `cloth` per mesh. Instances share geometry and cannot have individual deformations.
+The [fold](examples/scenes/morph.ops.json) illustrates flat faces that share source points. The [shutter example](examples/scenes/exposure.ops.json) uses `{"kind":"cache","rate":24,"frames":[…]}`. The GPU interpolates adjacent samples and reconstructs area-weighted normals at playback. Each position track has a 64 MiB limit before encoding. A mesh can apply `deform` before skinning or use [skin-driven cloth pins](CHARACTER.md#layer-shapes-joints-and-fabric). Keep `deform` off the simulated cloth. Instances share geometry and cannot have individual deformations.
 
 ## Live camera cuts
 
@@ -99,7 +99,7 @@ The test uses analytic spheres and triangle surfaces with animated transforms, i
 
 Screen metrics follow the cut list unless a rule supplies `camera`. Measurements use the camera projection before lens post-processing. Sampling can miss a violation between evaluation times. Bounding-box rules measure framing and clearance only. An object can fit the frame yet be hidden by a foreground object.
 
-A [fit request](examples/scenes/rig.fit.json) adds an `ops` array, `variables` and optional `iterations` (default 16). Each variable gives a JSON Pointer into that array and finite `min` and `max` bounds. It must name an existing numeric value in the proposed operations. Each candidate starts from the same original scene. The search tries both directions per coordinate, halves unsuccessful steps, skips invalid edits and stops early if all goals pass. The loss sums weighted mean squared range violations. Scale the optional positive `weight` per rule to balance unlike units. The result is local and can miss coupled changes. Inspect `report.passed` even when the command succeeded. `-o` writes the best ordinary operation batch to a new file and leaves the scene untouched. `verify` evaluates the current scene and ignores proposed operations.
+A [fit request](examples/scenes/rig.fit.json) adds an `ops` array, `variables` and optional `iterations`. Each variable gives a JSON Pointer into that array and finite `min` and `max` bounds. It must name an existing numeric value in the proposed operations. Each candidate starts from the same original scene. The default search (16 iterations) tries both directions per coordinate, halves unsuccessful steps, skips invalid edits and stops early if all goals pass. For parameters that have to move together, use `"method":"simplex"` for a bounded Nelder–Mead search (64 iterations by default). Set `maxEvaluations` to cap the number of proposals including the starting point and rejected edits. Each valid candidate can cost one render per reference. The loss sums weighted mean squared range violations. Scale the optional positive `weight` per rule to balance unlike units. The result is local and can miss coupled changes. Inspect `report.passed` even when the command succeeded. `-o` writes the best ordinary operation batch to a new file and leaves the scene untouched. `verify` evaluates the current scene and ignores proposed operations.
 
 An optional image objective compares the rendered display RGB to a PNG, JPEG or WebP relative to the spec. The dimensions must have matching aspect ratios. The reference is resized to the requested resolution. Each objective evaluation runs one native path-traced view per image in sequence. Scratch scenes are created beside the original for relative assets and removed on exit. Use small images when searching.
 
@@ -112,7 +112,23 @@ An optional image objective compares the rendered display RGB to a PNG, JPEG or 
 }
 ```
 
-Image error is the RGB root mean square difference in the 0–1 display range. This ignores alpha and does not compare scene-linear radiance. Monte Carlo noise limits the useful tolerance. The search does not infer an entire scene from a photograph.
+By default image error is RGB root mean square difference in the 0–1 display range. Alpha is ignored. These optional per-reference settings let the optimizer concentrate on a local change.
+
+- `region:[left,top,width,height]` selects normalized coordinates from the top left. A `mask` path relative to the spec supplies grayscale weights, black to exclude and white for full weight. The two selections intersect.
+- `pyramidLevels` from 1 to 8 adds successively halved resolutions. The selected pixels contribute proportionally to their weights at every scale.
+- `edgeWeight` from 0 to 1 blends RGB error with differences in spatial gradients. Use a value below 1 when matching color too.
+- `linear:true` undoes the sRGB transfer curve on both images. Exposure and tone mapping remain baked in.
+
+Try the [image-fit example](examples/scenes/rig.image-fit.json) after creating `arm.scene.json` above. Use a fresh directory for the reference and spec. The target comes from the original scene and the fit starts with an intentionally different lens.
+
+```sh
+mkdir arm-study
+sw view arm.scene.json --at 0 --pathtrace --size 960x540 --samples 3 -o arm-study/rig.png
+cp examples/scenes/rig.image-fit.json arm-study/
+sw fit arm.scene.json -f arm-study/rig.image-fit.json -o arm-study/recovered.ops.json
+```
+
+Monte Carlo noise limits useful tolerance. This optimization requires the author to choose the scene, parameters and search bounds.
 
 ## Inspecting an edit
 

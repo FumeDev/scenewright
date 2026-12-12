@@ -244,3 +244,30 @@ fn weighted_rotation_takes_short_arc_and_keeps_nonuniform_scale() {
         }
     }
 }
+
+#[test]
+fn bounded_simplex_solves_coupled_rotated_axes_and_respects_proposal_limit() {
+    use scenewright::scene::verify;
+    let s=apply(&Scene::default(),&[
+        json!({"op":"add","path":"mount","rotation":[0,0,45],"position":[0,0,0]}),
+        json!({"op":"add","path":"mount/hand","position":[0,0,0]}),
+    ]).unwrap().scene;
+    let mut spec:verify::Spec=serde_json::from_value(json!({
+        "ops":[{"op":"set","path":"mount/hand","position":[0.,0.,0.]}],
+        "method":"simplex","iterations":100,"maxEvaluations":100,
+        "variables":[{"pointer":"/0/position/0","min":-2,"max":2},{"pointer":"/0/position/1","min":-2,"max":2}],
+        "rules":[{"metric":"x","path":"mount/hand","min":0.831,"max":0.8311},
+                 {"metric":"y","path":"mount/hand","min":-0.261,"max":-0.2609}]
+    })).unwrap();
+    let solve=|spec:&verify::Spec|verify::fit(&s,spec,|_,_|unreachable!()).unwrap();
+    let r=solve(&spec);
+    assert!(r.report.passed && r.evaluations<=100, "{r:?}");
+    assert_eq!(solve(&spec).ops,r.ops);
+    for method in [verify::Method::Simplex,verify::Method::Coordinate] {
+        spec.method=Some(method);
+        spec.max_evaluations=Some(2);
+        let r=solve(&spec);
+        assert_eq!(r.evaluations+r.rejected,2);
+        assert!(!r.report.passed);
+    }
+}

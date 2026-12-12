@@ -421,3 +421,35 @@ pub fn analyze_cmd(file: &Path, path: Option<&str>) -> Result<()> {
     );
     Ok(())
 }
+
+pub fn mesh_cmd(file:&Path, path:&str, select:Option<&str>, limit:usize, preview:Option<&Path>) -> Result<()> {
+    let selector=select.map(serde_json::from_str).transpose().context("--select requires a JSON selector")?;
+    let (mut query,image)=load(file)?.inspect_mesh_preview(&clean_path(path)?,selector.as_ref(),limit,preview.is_some())?;
+    if let (Some(path),Some(img)) = (preview,image) {
+        anyhow::ensure!(path.extension().is_some_and(|e|e.eq_ignore_ascii_case("png")), "--preview expects a new .png path");
+        let mut png=std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png,image::ImageFormat::Png)?;
+        let mut target=std::fs::File::create_new(path).with_context(||format!("creating mesh preview {}",path.display()))?;
+        std::io::Write::write_all(&mut target,png.get_ref())?;
+        query["preview"]=serde_json::json!({"file":path,"views":["front","right","top","isometric"]});
+    }
+    println!("{}",serde_json::to_string_pretty(&query)?);
+    Ok(())
+}
+
+pub fn textures_cmd(file:&Path,limit:u32,budget:Option<u32>) -> Result<()> {
+    let script=scene_film(file,&ViewFlags::default(),None)?;
+    let mut fonts=scenewright::vector::Fonts::new();
+    let graph=scenewright::script::run_script(&script,&mut fonts)?.graph;
+    let mut sheets=Vec::new();
+    for node in graph.nodes {
+        if let scenewright::graph::NodeKind::Picture(pic)=node.kind {
+            if !pic.pages.is_empty() {
+                sheets.push(scenewright::pages::layout(&pic.pages,budget.or(pic.budget),limit)?);
+            }
+        }
+    }
+    let bytes:u64=sheets.iter().map(|s|s.bytes).sum();
+    println!("{}",serde_json::to_string_pretty(&serde_json::json!({"bytes":bytes,"sheets":sheets}))?);
+    Ok(())
+}

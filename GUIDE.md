@@ -11,11 +11,14 @@ Two things can be made, and the second is built on the first:
 
 See [The scene language](LANGUAGE.md) for reusable assemblies, fields, TypeScript
 operation batches, motion drivers, geometry programs, light transport, cameras and inspection.
+For a local mesh change, [query and patch named steps](EDITMESH.md). For materials, see
+[texture pages and displacement](TRANSPORT.md#resident-texture-pages) and [light paths](LIGHTPATH.md).
+[Verify and fit](DIRECTING.md#verification-and-fitting) scene parameters from measurements or images.
 
-- [Geometry](GEOMETRY.md) covers editable polygon cages, smooth joins, spatial queries and scattering along curves.
+- [Geometry](GEOMETRY.md) covers editable polygon cages, [loops and branching](GEOMETRY.md#iterate-and-branch), smooth joins, spatial queries and scattering along curves.
 - [Optical materials](TRANSPORT.md) covers filtered procedural detail, PBR texture sets, interference, dispersion and linear EXR layers.
 - [Directing motion](DIRECTING.md) covers animated constraints, named shots, shape keys, `sw verify` and `sw fit`.
-- [Character animation](CHARACTER.md) covers clips, joint limits, retargeting, contact locks and skinning.
+- [Character animation](CHARACTER.md) covers editable rigs and clips, IK targets, joint limits, retargeting, contact locks, layered skinning and [surface grooms](CHARACTER.md#groom-a-surface).
 - [Simulation](PHYSICS.md) covers joints, breakage, motors, cloth, pressure, checkpoints, particles and liquid surfaces.
 
 A scene is a document: objects by path, materials, cameras, the world's light, render settings.
@@ -241,8 +244,8 @@ For collisions a box is a plain box: rounded edges (`radius`) and cushioned face
 felt. Discrete contacts can miss thin walls at speed. A spherical part supports swept contact with
 `ccd`. Other round shapes have faceted collision geometry. For tall stacks increase the solver
 iterations and inspect the measured shaking. A rigid body cannot be keyframed or sit inside another
-body. Cloth receives one-way contact from rigid bodies. A rope joint limits the distance between two
-anchors. To give the rope a shape, connect a sequence of short visible links.
+body. Cloth receives contact from rigid bodies. Set `cloth.twoWay:true` to apply contact and
+attachment reactions back to them. A rope joint limits the distance between two anchors. To give the rope a shape, connect a sequence of short visible links.
 
 ### Materials, light, cameras
 
@@ -272,7 +275,9 @@ anchors. To give the rope a shape, connect a sequence of short visible links.
   without stretching (`"imageMap": "box"`); `"uv"` wraps it by the shape's own coordinates, for a
   label round a can or a page (`imageSize` is then the share of the surface one repeat covers).
   The picture multiplies `color`; leave color out to show it as it is. Use pictures that repeat
-  without a visible edge. Up to 36 different pictures in a scene. In a `shader`, `material_image(pt)`
+  without a visible edge. Run `sw textures room.scene.json` to inspect source sizes, mip levels and
+  memory. [Texture sets](TRANSPORT.md#resident-texture-pages) support rectangular maps, UDIMs,
+  a per-material resolution policy and true displacement for silhouettes. In a `shader`, `material_image(pt)`
   reads the picture and `material_surface(pt, base)` is the surface wearing it, to build on.
 - **Light inside things**: `"scatter": 0.01` lets light go into a closed body, wander and come out
   elsewhere, as it does in wax, marble, fruit, milk and skin: the value is how far it travels inside

@@ -261,27 +261,12 @@ pub(super) fn bind(shape: &mut Shape, fields: &Map) -> Result<bool> {
     };
     let mut changed = bind(source, fields)?;
     for m in modifiers {
-        use super::mesh::Modifier;
-        if let Modifier::Topology { ops, .. } = m {
-            changed |= bind_cage(ops, fields)?;
-        }
-        if let Modifier::Project(spec) = m {
-            changed |= bind(spec.target.shape_mut(), fields)?;
-            if let Some(ray) = &mut spec.ray {
-                changed |= bind_expression(ray, fields)?;
-            }
-        }
-        if let Modifier::Select { field: expr, .. }
-        | Modifier::Displace { field: expr, .. }
-        | Modifier::Extrude { field: expr, .. } = m
-        {
-            changed |= bind_expression(expr, fields)?;
-        }
+        changed |= m.bind_fields(fields)?;
     }
     Ok(changed)
 }
 
-fn bind_expression(expr: &mut Value, fields: &Map) -> Result<bool> {
+pub(super) fn bind_expression(expr: &mut Value, fields: &Map) -> Result<bool> {
     let program = Program::compile(expr, fields)?;
     let deps: Map = program.dependencies().map(|k| (k.to_owned(), fields[k].clone())).collect();
     if deps.is_empty() {
@@ -342,6 +327,7 @@ pub(super) fn compile_after(s: &mut Scene, previous:Option<&Scene>) -> Result<()
         expand(s, &path, 0, &mut budget)?;
     }
     super::drivers::compile(s)?;
+    super::skin::rig::compile(s)?;
     for (p, o) in &mut s.objects {
         if let Some(old) = previous.and_then(|scene|scene.objects.get(p)).filter(|old| {
             old.rows.is_some() && old.instances == o.instances && old.shape == o.shape && old.physics == o.physics

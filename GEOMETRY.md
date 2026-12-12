@@ -129,6 +129,7 @@ A `geometry` shape takes a `source` (any shape except an external model) and an 
 | `{"op":"select","name":"top","field":{"y":"normal"}}` | Store weights clamped to [0,1]. Subsequent subdivision interpolates these values. |
 | `{"op":"selectEdges","name":"rim","boundary":true,"minAngle":45}` | Mark the endpoints of open edges or edges whose face normals differ by at least the given angle. Either condition can be omitted. |
 | `{"op":"translate","selection":"top","by":[0,0.1,0]}` | Offset vertices by a weighted vector. |
+| `{"op":"transform","rotation":[0,45,0],"scale":[1,2,1],"pivot":[0,0.5,0]}` | Apply positive scale, Y·X·Z rotation in degrees and a translation `by`. Fields can vary by vertex or iteration. |
 | `{"op":"subdivide","levels":2,"smooth":true}` | Split each triangle into four, sharing midpoints and interpolating UVs. Smooth mode applies Loop subdivision weights and removes creases. Default one linear level, up to nine per operation. |
 | `{"op":"displace","field":{"field":"relief"},"amount":0.01}` | Move along the vertex normal by `field × amount`, or give a fixed `direction`. Amount defaults to 1. |
 | `{"op":"smooth","iterations":3,"amount":0.3}` | Blend towards the adjacent vertex average, holding open boundaries fixed. |
@@ -136,6 +137,60 @@ A `geometry` shape takes a `source` (any shape except an external model) and an 
 | `{"op":"bevel","width":0.01,"minAngle":30}` | Cut a planar chamfer at qualifying edges of a closed convex mesh. Width is the setback along the faces. Up to 256 cuts, default angle 30°. Keep width below neighboring feature sizes. |
 
 Triangle edits that change positions or connectivity regenerate shading normals. Finish shape changes in cage edits to keep crease normals. Translate, smooth and displace accept an optional `selection` by name. Bevel accepts a selection too and requires both endpoints to have weight ≥ 0.5. Sheet and tube sources retain their split UV seams. Prefer indexed mesh or loft for smooth subdivision across seams. A pipeline supports up to 128 modifiers, 32 selections and one million triangles.
+
+## Iterate and branch
+
+The [spiral light](examples/scenes/spiral-light.ops.json) turns one beveled loft into 80 cherry slats. A repeat generates 40 tiers. Two branches within each tier place a pair on opposite sides of the diffuser. The program survives save and reload. Change its radius by redefining the named field.
+
+```sh
+sw new light.scene.json
+sw do light.scene.json -f examples/scenes/spiral-light.ops.json
+sw do light.scene.json '{"op":"field","name":"radialGap","expr":0.113}'
+sw view light.scene.json --looks front,right,top,persp -o light.png
+```
+
+For a simpler example, arrange 18 slats in a ring. The following shape first shifts its source away from the origin, then rotates copies around that origin and raises them in a wave. The final bounding box determines the center of the whole object.
+
+```json
+{"kind":"geometry","source":{"kind":"box","size":[0.035,0.17,0.02],"radius":0.002},
+ "modifiers":[
+   {"op":"translate","by":[0,0,0.18]},
+   {"op":"repeat","mode":"copies","count":18,"body":[
+     {"op":"transform",
+      "by":[0,{"mul":[0.045,{"sin":{"mul":[12.566371,{"iteration":"phase"}]}}]},0],
+      "rotation":[0,{"mul":[360,{"iteration":"phase"}]},0]}
+   ]}
+ ]}
+```
+
+`transform` accepts vector fields for `by`, `rotation`, `pivot` and `scale`. The default pivot is the local origin. A scalar scale applies uniformly. Supply `selection` to blend each point toward the result according to the named weights. All inputs see the same incoming points, normals and UVs. For example, `"rotation":[0,{"mul":[120,{"y":"position"}]},0]` twists a finely subdivided object 120 degrees per meter. A uniform transform preserves analytic shading normals using the inverse transpose. Spatially varying or masked transforms recompute normals from triangles.
+
+| Repeat mode | Input on each pass | Result |
+|---|---|---|
+| `"iterate"` (default) | Previous result | Final mesh |
+| `"copies"` | Original mesh | All independently modified copies |
+| `"trail"` | Previous result | Every successive mesh |
+
+Set `"keepSource":true` to include the original as an extra component. For example, `{"op":"repeat","mode":"trail","count":8,"keepSource":true,"body":[{"op":"transform","by":[0,0.1,0],"rotation":[0,13,0],"scale":0.87}]}` stacks the original with eight successively smaller, rotated copies.
+
+The scalar field input `{"iteration":"index"}` starts at zero. Use `count` for the total, `fraction` for index divided by count minus one (zero for a single pass), and `phase` for index divided by count. A full rotation uses `phase` to avoid duplicating the endpoint. A nested repeat can read `{"iteration":"tier.index"}` from a surrounding repeat named `"tier"`. Loop names must be distinct in scope and cannot contain dots. Compose these inputs with ordinary fields inside transform, select, extrude, displace, projection rays and topology's select and mapPoints edits. Only field inputs accept iteration values. Counts, topology indices and names remain static. Named scene fields have their own scope, so combine them with iteration values inside the body.
+
+Use `branch` to run multiple paths on the same input. Each path is a list of modifiers. An empty path keeps an unchanged copy. Use `choose` to execute only one list based on a scalar constant for the pass. Values at least 0.5 take `then`. Otherwise the optional `otherwise` list runs. This example adds a second copy on alternate steps.
+
+```json
+{"kind":"geometry","source":{"kind":"box","size":[0.18,0.18,0.18],"radius":0.01},
+ "modifiers":[
+   {"op":"repeat","count":10,"mode":"copies","body":[
+     {"op":"transform","by":[{"mul":[0.3,{"iteration":"index"}]},0,0]},
+     {"op":"choose","condition":{"fract":{"mul":[0.5,{"iteration":"index"}]}},
+      "then":[{"op":"branch","paths":[[],[{"op":"translate","by":[0,0.2,0]}]]}]}
+   ]}
+ ]}
+```
+
+Joined components stay disconnected even where their vertices coincide. UVs, shading groups and selections travel with each component. A selection made on only one path gets weight zero elsewhere. A local selection declared in a repeat body can be recreated on the next pass. Selections inherited from the input keep their names. The last pass's local selections remain available after an iterative loop. Copies and trails retain the individual selections from each pass.
+
+All branches share one material and one final mesh. Use instances for a large population of identical objects. Nested subdivision uses its authored levels during view simplification. The limits are 1–4,096 passes per repeat, 2–128 paths per branch, 128 modifiers per list and eight nested levels. Each pipeline allows 65,536 control-flow steps and 128 million point and triangle visits across nested operations. Joining components allows one million points, one million triangles and 32 selection names. Errors include the modifier index and iteration or branch path.
 
 ## Query another surface inside a field
 

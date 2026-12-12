@@ -1039,6 +1039,10 @@ const LIGHTING: Record<LightingName, Light> = {
 
 export interface StageOptions {
   primaryPasses?: boolean;
+  /** Refracted sunlight on diffuse surfaces. Radius is the receiver grid pitch in meters. */
+  caustics?: { radius: number; photons?: number };
+  /** Spectral response per channel, keyed by ascending wavelengths in nm. */
+  sensorResponse?: import("scenewright/scene").SensorResponse;
   /** Diagnostic surface evaluation before lighting and tonemapping. */
   pass?: "normals" | "albedo" | "roughness" | "metallic" | "depth" | "uv" | "curvature" | "emission" | "properties";
   id?: string;
@@ -1047,7 +1051,7 @@ export interface StageOptions {
   /** Lighting preset. Default "studio" (soft key light, softbox reflections). */
   lighting?: LightingName;
   /** Override the main light: direction it comes FROM (degrees) and strength. `size` (degrees, path tracer) softens its shadows. */
-  sun?: { azimuth?: number; elevation?: number; intensity?: number; color?: ColorInput; size?: number };
+  sun?: { azimuth?: number; elevation?: number; intensity?: number; color?: ColorInput; size?: number; spectrum?: import("scenewright/scene").Spectrum };
   /**
    * "realtime" (default): the fast renderer. "pathtrace": the reference renderer — the same
    * scene with real light transport: soft shadows, light bouncing between objects, reflections
@@ -1270,7 +1274,7 @@ var<storage, read> stage_verts: array<MeshVertex>;
 var<storage, read> stage_indices: array<u32>;
 
 /// What your surface() hook receives about the point being shaded.
-${SURFACE_WGSL.replace("SURFACE_IMAGES", "stage_images")}
+${SURFACE_WGSL.replace(/SURFACE_IMAGES/g, "stage_images")}
 
 //IMAGES var stage_images: texture_2d<f32>;
 /// A picture from the stage's sheet of pictures (\`images\`): \`rect\` is where it lies on the sheet, \`uv\` repeats.
@@ -1285,7 +1289,7 @@ struct StageV {
     @builtin(position) position: vec4f,
     @location(0) world: vec3f,
     @location(1) normal: vec3f,
-    @location(2) uv: vec2f,
+    @location(2) @interpolate(perspective, centroid) uv: vec2f,
     @location(3) local: vec3f,
     @location(4) tint: vec3f,
 //INSTANCED    @location(5) @interpolate(flat) origin_yaw: vec4f,
@@ -1911,6 +1915,8 @@ export function stage(objects: Object3D[], options: StageOptions = {}): Tex {
     const focusObject = focus && typeof focus === "object" && (focus as Object3D).type === "object3d" ? (focus as Object3D) : null;
     const result = pathtrace({
       primaryPasses: options.primaryPasses,
+      caustics: options.caustics,
+      sensorResponse: options.sensorResponse, sunSpectrum: options.sun?.spectrum,
       id, size, items, shared, fps: videoInfo().fps, resolution: resolutionOf(options.resolution),
       floor: {
         // 1: shadow catcher · 2: a visible floor · 3: shadow catcher under a panorama (see trace.ts)

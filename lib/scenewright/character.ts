@@ -5,7 +5,8 @@
  */
 import { buffer, compute, derive, type Buf, type Kernel } from "scenewright";
 import { customMesh, simulated, type Mesh, type Object3D, type ObjectOptions } from "scenewright/stage";
-import type { Operation } from "scenewright/scene";
+import { deformed as deformSurface, type Deformation } from "scenewright/deformed";
+import type { Operation, Track as SignalTrack } from "scenewright/scene";
 
 export type Vec3 = [number, number, number];
 /** Unit rotation, vector first. q and -q represent the same orientation. */
@@ -35,6 +36,65 @@ export type Motion = (time: number) => Pose;
 export type Mask = Record<string, number>;
 export interface Clip { duration: number; sample: Motion }
 export type PoseKey = [seconds: number, pose: Pose, easing?: "linear" | "smooth" | "step"];
+
+/** Declarative, editable counterpart of a pose callback. Values remain in a scene file. */
+export interface PoseControl {
+  rotation?: SignalTrack<Vec3>;
+  translation?: SignalTrack<Vec3>;
+  weight?: SignalTrack<number>;
+}
+export interface ReachControl {
+  chain: string[];
+  target: SignalTrack<Vec3>;
+  pole?: SignalTrack<Vec3>;
+  weight?: SignalTrack<number>;
+  iterations?: number;
+}
+export interface ClipLayer {
+  clip: string;
+  mode?: "add" | "replace";
+  mask?: Mask;
+  weight?: SignalTrack<number>;
+  start?: number;
+  end?: number;
+  speed?: number;
+  offset?: number;
+  loop?: "repeat" | "pingpong";
+}
+export interface Binding {
+  method?: Skin["method"];
+  weights?: Weights[];
+  correctives?: Record<string,PoseCorrection>;
+}
+export interface PoseCorrection {
+  shape: CorrectiveTarget;
+  driver?: {rotations:Record<string, Rotation>;widthDegrees:number};
+  weight?: SignalTrack<number>;
+}
+export interface EditableRig extends Binding {
+  joints: Joint[];
+  rate?: number;
+  pose?: Pose;
+  clips?: Record<string, PoseKey[]>;
+  layers?: ClipLayer[];
+  controls?: Record<string, PoseControl>;
+  ik?: Record<string, ReachControl>;
+}
+export interface JointMount {
+  name: string;
+  offset?: SignalTrack<Vec3>;
+  rotation?: SignalTrack<Vec3>;
+}
+type Changes<T> = { [K in keyof T]?: T[K] | null };
+export type RigEdit = Changes<Omit<EditableRig,"ik"|"pose"|"controls"|"clips"|"correctives">> & {
+  pose?: Record<string, Changes<Change> | null> | null;
+  controls?: Record<string, Changes<PoseControl> | null> | null;
+  clips?: Record<string, PoseKey[] | null> | null;
+  ik?: Record<string, Changes<ReachControl> | null> | null;
+  correctives?: Record<string, Changes<PoseCorrection> | null> | null;
+};
+/** Modify one named target without restating its chain or other motion layers. */
+export const editRig = (path:string,rig:RigEdit):Operation => ({op:"set",path,rig});
 
 const zero: Vec3 = [0, 0, 0], identity: Quaternion = [0, 0, 0, 1], rad = Math.PI / 180;
 function check(ok: unknown, message: string): asserts ok {
@@ -585,7 +645,7 @@ fn step(i: u32, t: f32, p: Params) {
 }`;
 
 /** Live skinned vertices. The same buffer feeds raster draws and ray triangles. */
-export function skinned(mesh: Mesh, skin: Skin, options: ObjectOptions = {}): Object3D {
+export function skinned(mesh: Mesh, skin: Skin, options: ObjectOptions = {}, input?: Deformation): Object3D {
   const {count, influences, corrections, reach} = prepare(mesh,skin);
   const palette = skin.frames.flatMap(frame => frame.flatMap(row =>
     [row[0],row[1],row[2],0,...quaternion(row.slice(3) as Quaternion)]));
@@ -594,9 +654,12 @@ export function skinned(mesh: Mesh, skin: Skin, options: ObjectOptions = {}): Ob
     influence.forEach(([joint,w],i) => { row[i] = joint; row[i+4] = w; });
     return row;
   });
+  // Shape keys and fixed-topology caches are evaluated in the bind frame.
+  // Keep the envelope weights anchored to the original rest mesh.
+  const source = input ? deformSurface(mesh, input, {}, zero).live! : buffer(count, {data:mesh.vertices});
   const deformed = buffer(count);
   const bind: Record<string,Buf> = {
-    rest:buffer(count,{data:mesh.vertices}), weights:buffer(count,{data:packed}), deformed,
+    rest:source, weights:buffer(count,{data:packed}), deformed,
     bone_palette:buffer(skin.frames.length*skin.bones.length,{data:palette}),
     corrections:buffer(Math.max(1,corrections.length*count),{data:corrections.length ? corrections.flatMap(c=>c.deltas) : new Array(8).fill(0)}),
     shape_weights:buffer(Math.max(1,corrections.length*skin.frames.length),{data:corrections.length ? corrections.flatMap(c=>c.weights) : [0]}),
@@ -607,7 +670,10 @@ export function skinned(mesh: Mesh, skin: Skin, options: ObjectOptions = {}): Ob
   }}), { shutter: true });
   const {position,on,...other} = options;
   const at: Vec3 = position ?? (on ? [on[0],-mesh.bounds[0][1],on[1]] : zero);
-  return {...simulated(deformed,mesh,{...other,reach}), position:at};
+  const extra = input ? Math.hypot(...input.bounds[0].map((v,k) => Math.max(
+    Math.abs(v - mesh.bounds[1][k]), Math.abs(input.bounds[1][k]-mesh.bounds[0][k])
+  ))) : 0;
+  return {...simulated(deformed,mesh,{...other,reach:reach+extra}), position:at};
 }
 
 
@@ -843,4 +909,421 @@ export function orientJoint(rig: Rig, pose: Pose, joint: string, orientation: Ro
   const basis = product(parent,quaternion(end.rotation));
   const local = product(inv(basis),quaternion(orientation));
   return {...pose,[joint]:{...pose[joint],rotation:limited(end,local)}};
+}
+
+// ---------------------------------------------------------------- surface grooms
+
+/** A persistent sample on a triangle. Surface points use the source mesh's space. */
+export interface Root {
+  point: Vec3;
+  normal: Vec3;
+  uv: [number, number];
+  triangle: number;
+  barycentric: Vec3;
+}
+export interface GroomOptions {
+  count: number;
+  /** Base strand radius in meters. */
+  radius: number;
+  /** Length in meters for normal growth or a multiplier for guide lengths. */
+  length?: number | ((root: Root) => number);
+  /** Polylines in the source mesh's coordinate system, root first. */
+  guides?: Vec3[][];
+  /** Override the centerline with a point in mesh space, for example to comb away from a part. */
+  comb?: (root: Root, t: number, center: Vec3) => Vec3;
+  /** Acceptance probability, zero to one. */
+  density?: (root: Root) => number;
+  /** Pull tips toward the nearest guide, zero to one. */
+  clump?: number;
+  /** Fractional variation in length and width. */
+  variation?: number;
+  /** Curl radius and fine waviness in meters. */
+  curl?: number;
+  turns?: number;
+  frizz?: number;
+  /** Radius at tip relative to the root. */
+  taper?: number;
+  seed?: number;
+  segments?: number;
+  sides?: number;
+  /** Inherit an explicitly weighted surface's root binding along the strand. */
+  weights?: Weights[];
+}
+
+export interface Groom {
+  /** Pass this object directly to add(). Local center preserves the root positions. */
+  part: {
+    shape: {kind:"mesh"; positions:Vec3[]; triangles:Vec3[]; uvs:[number,number][]};
+    position: Vec3;
+    rigBind?: Binding;
+  };
+  roots: Root[];
+  /** Bake projected strand motion to a mesh cache in the original source space. */
+  simulate: (options: GroomDynamics) => GroomMotion;
+  /** Returns a sparse morph target. The strand roots remain attached. */
+  sway: (by:Vec3, weight:SignalTrack<number>, exponent?:number) =>
+    {weight:SignalTrack<number>; deltas:[number,Vec3][]};
+}
+
+function guideSamples(guide: Vec3[], segments: number): Vec3[] {
+  check(guide.length >= 2 && guide.every(p=>p.length===3 && p.every(Number.isFinite)),
+    "guide needs at least two finite points");
+  const distance = [0];
+  for (let i=1;i<guide.length;i++) {
+    const d=length(sub(guide[i],guide[i-1]));
+    check(d>1e-10,"zero length guide segment");
+    distance.push(distance[i-1]+d);
+  }
+  let i=1;
+  return Array.from({length:segments+1}, (_,j) => {
+    const d=distance[distance.length-1]*j/segments;
+    while (i<guide.length-1 && distance[i]<d) i++;
+    return sub(mix(guide[i-1],guide[i],(d-distance[i-1])/(distance[i]-distance[i-1])),guide[0]);
+  });
+}
+
+/** Grow one triangle mesh, shared by the rasterizer, tracer, and visibility tests.
+ * U runs root to tip, V packs every strand into its own strip.
+ * The default tangent for anisotropic highlights therefore follows the hair.
+ */
+export function groom(surface: Mesh, options: GroomOptions): Groom {
+  const {count,radius,segments=8,sides=4,taper=0.12,curl=0,turns=1,frizz=0,
+    variation=0.1,clump=0,seed=1,guides=[]}=options;
+  check(Number.isInteger(count) && count>0 && Number.isInteger(segments) && segments>0 &&
+    Number.isInteger(sides) && sides>=3 && sides<=32 && count*segments*sides*2<=1e6,
+    "use a positive count and segments, 3–32 sides and up to a million groom triangles");
+  check(count*guides.length<=8e6 && guides.length*(segments+1)<=1e6,"guide sample budget exceeded");
+  check([radius,curl,turns,frizz,variation,clump,taper].every(Number.isFinite)
+    && Number.isSafeInteger(seed) && radius>0 && curl>=0 && frizz>=0 && variation>=0 && variation<1
+    && clump>=0 && clump<=1 && taper>0 && taper<=1,"invalid groom dimensions, variation, taper, clump or seed");
+  check(clump===0 || guides.length>0, "clumping needs guides");
+  const {vertices,indices}=surface;
+  const vertexCount=vertices.length/8;
+  check(vertexCount>0 && Number.isInteger(vertexCount) && vertices.every(Number.isFinite) &&
+    indices.length%3===0 && indices.every(i=>Number.isInteger(i)&&i>=0&&i<vertexCount),"invalid groom mesh");
+  if (options.weights) check(options.weights.length===vertexCount,"provide one binding per emitter vertex");
+  let state=seed>>>0;
+  const random=()=>{state=(Math.imul(state,1664525)+1013904223)>>>0; return state/4294967296;};
+  // Sample triangles in proportion to area. Zero-area triangles at the poles of
+  // a UV sphere have zero probability.
+  const cumulative:number[]=[];
+  let area=0;
+  for (let i=0;i<indices.length;i+=3) {
+    const a=vertex(surface,indices[i]),b=vertex(surface,indices[i+1]),c=vertex(surface,indices[i+2]);
+    area+=length(cross(sub(b,a),sub(c,a))) / 2;
+    cumulative.push(area);
+  }
+  check(Number.isFinite(area) && area>0,"groom needs a surface with positive area");
+  const samples=guides.map(g=>guideSamples(g,segments));
+  const roots:Root[]=[], positions:Vec3[]=[], triangles:Vec3[]=[], uvs:[number,number][]=[];
+  const weights:Weights[]=[];
+  const lo:Vec3=[Infinity,Infinity,Infinity], hi:Vec3=[-Infinity,-Infinity,-Infinity];
+  const maxTrials=Math.min(5000000,Math.max(1000,count*128));
+  for(let attempts=0; roots.length<count; attempts++){
+    check(attempts<maxTrials,"density rejected too many roots; use an emitter with more covered area");
+    const choice=random()*area;
+    let first=0,last=cumulative.length-1;
+    while(first<last) {
+      const mid=(first+last)>>1;
+      if (choice<cumulative[mid]) last=mid;
+      else first=mid+1;
+    }
+    const ids=indices.slice(3*first,3*first+3);
+    const a=Math.sqrt(random()),b=random();
+    const barycentric:Vec3=[1-a,a*(1-b),a*b];
+    const attribute=(k:number)=>ids.reduce((v,id,j)=>v+barycentric[j]*vertices[8*id+k],0);
+    const face=cross(sub(vertex(surface,ids[1]),vertex(surface,ids[0])),
+      sub(vertex(surface,ids[2]),vertex(surface,ids[0])));
+    const normal=unit([attribute(4),attribute(5),attribute(6)],unit(face));
+    const point:Vec3=[attribute(0),attribute(1),attribute(2)];
+    const root:Root={point,normal,uv:[attribute(3),attribute(7)],triangle:first,barycentric};
+    const probability=options.density?.(root)??1;
+    check(Number.isFinite(probability)&&probability>=0&&probability<=1,"density must be 0 to 1");
+    if (random()>=probability) continue;
+    const strand=roots.length;
+    roots.push(root);
+    let attachment:Weights | undefined;
+    if (options.weights) {
+      const w:Weights=Object.create(null);
+      ids.forEach((id,j)=>{
+        for(const [name,amount] of Object.entries(normalized(options.weights![id]))){
+          w[name]=(w[name]??0)+barycentric[j]*amount;
+        }
+      });
+      attachment=normalized(w);
+    }
+    const nearest=guides.map((g,i)=>{
+      const offset=sub(g[0],point);
+      return {i,offset,d:dot(offset,offset)};
+    }).sort((a,b)=>a.d-b.d).slice(0,3);
+    const total=nearest.reduce((v,n)=>v+1/(1e-15+n.d),0);
+    const varied=()=>1+variation*(2*random()-1);
+    const extent=(typeof options.length==="function" ? options.length(root) : options.length ?? (nearest.length?1:0))*varied();
+    check(extent>1e-10 && Number.isFinite(extent),"supply positive strand lengths or guides");
+    const width=radius*varied();
+    const phase=random()*Math.PI*2;
+    const path:Vec3[]=[point];
+    let radial=ortho(normal);
+    for(let i=1;i<=segments;i++) {
+      const t=i/segments;
+      let growth=normal;
+      if(nearest.length) {
+        let delta=zero;
+        for(const n of nearest) delta=add(delta,mul(samples[n.i][i],1/(total*(1e-15+n.d))));
+        growth=mul(delta,1/t);
+      }
+      let center=add(point,mul(growth,t*extent));
+      if(clump>0){
+        const attract=add(guides[nearest[0].i][0],mul(samples[nearest[0].i][i],extent));
+        center=mix(center,attract,clump*t*t*(3-2*t));
+      }
+      if(options.comb) center=options.comb(root,t,center);
+      const tangent=unit(sub(center,path[i-1]),normal);
+      radial=unit(sub(radial,mul(tangent,dot(radial,tangent))),ortho(tangent));
+      const axis=cross(tangent,radial);
+      const theta=phase+turns*2*Math.PI*t;
+      const amplitude=curl*Math.min(1,t*5);
+      const p=add(center,add(mul(radial,amplitude*Math.cos(theta)+frizz*t*(2*random()-1)),
+        mul(axis,amplitude*Math.sin(theta)+frizz*t*(2*random()-1))));
+      check(p.every(Number.isFinite) && length(sub(p,path[i-1]))>1e-10,"degenerate groom segment");
+      path.push(p);
+    }
+    // Rotation-minimizing transport avoids frame flips at vertical tangents.
+    let previous=unit(sub(path[1],point));
+    radial=ortho(previous);
+    for(let i=0;i<=segments;i++) {
+      const t=i/segments;
+      const tangent=unit(sub(path[Math.min(segments,i+1)],path[Math.max(0,i-1)]),previous);
+      radial=unit(turn(fromTo(previous,tangent),radial),ortho(tangent));
+      const axis=cross(tangent,radial);
+      previous=tangent;
+      const r=width*(1-t*(1-taper));
+      const base=positions.length;
+      for(let j=0;j<sides;j++) {
+        const theta=j*2*Math.PI/sides+phase;
+        const p=add(path[i],add(mul(radial,r*Math.cos(theta)),mul(axis,r*Math.sin(theta))));
+        positions.push(p);
+        uvs.push([t,(strand+j/sides)/count]);
+        if(attachment) weights.push(attachment);
+        for(let k=0;k<3;k++) {lo[k]=Math.min(lo[k],p[k]);hi[k]=Math.max(hi[k],p[k]);}
+        if(i>0){
+          const c=base+j,d=base+(j+1)%sides;
+          triangles.push([c-sides,d-sides,c],[c,d-sides,d]);
+        }
+      }
+    }
+  }
+  return {
+    part:{shape:{kind:"mesh",positions,triangles,uvs},position:mul(add(lo,hi),0.5),
+      ...(weights.length ? {rigBind:{weights}} : {})},
+    roots,
+    simulate:settings=>simulateGroom(roots,positions,segments,sides,settings),
+    sway:(by,weight,exponent=2)=>{
+      check(exponent>0&&Number.isFinite(exponent)&&by.every(Number.isFinite),"invalid sway parameters");
+      const deltas:[number,Vec3][]=[];
+      uvs.forEach(([t],i)=>{if (t>0) deltas.push([i,mul(by,Math.pow(t,exponent))]);});
+      return {weight,deltas};
+    },
+  };
+}
+
+// ---------------------------------------------------------------- secondary strand motion
+
+export type GroomCollider = {radius:number} & (
+  | {kind:"sphere"; center:Track<Vec3>}
+  | {kind:"capsule"; a:Track<Vec3>; b:Track<Vec3>}
+);
+export interface GroomDynamics {
+  duration:number;
+  /** Requested cache frames per second. Both endpoints are included. */
+  rate?:number;
+  /** Integration steps per frame and projection sweeps per step. */
+  substeps?:number;
+  iterations?:number;
+  /** Simulation-space acceleration and air velocity, in m/s² and m/s. */
+  gravity?:Track<Vec3>;
+  wind?:Track<Vec3>;
+  /** Per-second rates. Bend controls recovery toward the groom's rest curvature. */
+  damping?:number;
+  drag?:number;
+  bend?:number;
+  colliders?:GroomCollider[];
+  /** Source-to-simulation rigid transform. It is removed again before skinning. */
+  frame?:(time:number,root:Root)=>Frame;
+}
+export interface GroomMotion {
+  deform:{kind:"cache";rate:number;frames:Vec3[][]};
+  /** Worst residuals after projection, over all solver steps. Distances in meters. */
+  stats:{maxRelativeStretch:number; maxPenetration:number; maxTipOffset:number; projections:number};
+}
+
+type Capsule = {a:Vec3; axis:Vec3; square:number; radius:number; lo:Vec3; hi:Vec3};
+
+/** Closest pair on two finite line segments. The obstacle can have zero
+ * length. Move the two strand endpoints by the minimum joint displacement
+ * that corrects the contact, respecting the immobile root. */
+function contact(points:Vec3[], i:number, radius:number, obstacle:Capsule, project:boolean):number {
+  const p=points[i-1], q=points[i];
+  for(let k=0;k<3;k++){
+    if (Math.max(p[k],q[k])+radius<obstacle.lo[k] ||
+        Math.min(p[k],q[k])-radius>obstacle.hi[k]) return 0;
+  }
+  const edge=sub(q,p), w=sub(p,obstacle.a);
+  const {axis,square}=obstacle;
+  const a=dot(edge,edge), b=dot(edge,axis), d=dot(edge,w), e=dot(axis,w);
+  const det=a*square-b*b;
+  let s=det>1e-12*a*square ? clamp((b*e-square*d)/det) : 0;
+  const t=square>1e-24 ? clamp((s*b+e)/square) : 0;
+  s=a>1e-24 ? clamp((t*b-d)/a) : 1;
+  const separation=add(sub(w,mul(axis,t)),mul(edge,s));
+  const depth=obstacle.radius+radius-length(separation);
+  if (!project || depth<=0) return Math.max(0,depth);
+  const wa=i===1?0:1-s, wb=s;
+  const sum=wa*wa+wb*wb;
+  if (sum<1e-12) return 0;
+  const normal=unit(separation,unit(cross(edge,axis),ortho(edge)));
+  // A proxy enclosing a pin is unsatisfiable. Bound the correction near
+  // that pin and leave the remaining overlap visible in the diagnostics.
+  const offset=mul(normal,Math.min(depth/sum,Math.sqrt(a)));
+  if (wa>0) points[i-1]=add(p,mul(offset,wa));
+  points[i]=add(points[i],mul(offset,wb));
+  return depth;
+}
+
+// In-place projection avoids allocating temporary vectors on every sweep.
+// Each unpinned point has equal inverse mass.
+function restoreLength(points:Vec3[],i:number,rest:number,bindEdge:Vec3) {
+  const p=points[i-1], q=points[i];
+  const x=q[0]-p[0], y=q[1]-p[1], z=q[2]-p[2];
+  const d=Math.sqrt(x*x+y*y+z*z);
+  for(let k=0;k<3;k++) {
+    const delta=q[k]-p[k];
+    const error=delta-(d>1e-10 ? delta*rest/d : bindEdge[k]);
+    if (i===1) q[k]-=error;
+    else { p[k]+=0.5*error; q[k]-=0.5*error; }
+  }
+}
+
+function simulateGroom(roots:Root[], positions:Vec3[], segments:number, sides:number, options:GroomDynamics):GroomMotion {
+  const {duration,rate=30,substeps=Math.max(1,Math.ceil(120/rate)),iterations=12,
+    gravity=[0,-9.81,0],wind=zero,damping=2,drag=6,bend=55,colliders=[]}=options;
+  check(Number.isFinite(duration)&&duration>0&&rate>0&&rate<=480 &&
+    Number.isInteger(substeps)&&substeps>=1&&substeps<=32 &&
+    Number.isInteger(iterations)&&iterations>=1&&iterations<=64,
+    "strand dynamics needs positive duration, 0 < rate <= 480, 1–32 substeps and 1–64 iterations");
+  check([damping,drag,bend].every(v=>Number.isFinite(v)&&v>=0),"strand drag, damping and bend must be finite and nonnegative");
+  const intervals=Math.ceil(duration*rate);
+  check(intervals>=1 && positions.length*(intervals+1)<=1_000_000,
+    "groom cache exceeds one million vertex samples, reduce duration, rate, count, sides or segments");
+  check(colliders.length<=64 && roots.length*segments*(intervals*substeps+1)*iterations*(2+colliders.length)<=16_000_000,
+    "groom simulation exceeds 64 proxies or 16 million constraint visits");
+  for (const proxy of colliders) {
+    check((proxy.kind==="sphere"||proxy.kind==="capsule")&&Number.isFinite(proxy.radius)&&proxy.radius>0,
+      "groom collider needs a sphere or capsule and a positive radius");
+  }
+  const finite=(v:Vec3,name:string)=>{
+    check(v?.length===3&&v.every(x=>Number.isFinite(Math.fround(x))),"non-finite groom "+name);
+    return v;
+  };
+  const atFrame=(t:number,root:Root):Frame=>{
+    if(!options.frame) return {position:zero,rotation:identity};
+    const f=options.frame(t,root);
+    return {position:finite(f.position,"frame position"),rotation:normalize(f.rotation)};
+  };
+  const dt=duration/(intervals*substeps);
+  const decay=Math.exp(-damping*dt), air=-Math.expm1(-drag*dt), recover=-Math.expm1(-((bend*dt)**2));
+  const stats={maxRelativeStretch:0,maxPenetration:0,maxTipOffset:0,projections:0};
+  const strands=roots.map((root,index)=>{
+    const first=index*(segments+1)*sides;
+    const center=Array.from({length:segments+1},(_,i)=>{
+      if (!i) return root.point;
+      let p=zero;
+      for(let j=0;j<sides;j++) p=add(p,positions[first+i*sides+j]);
+      return mul(p,1/sides);
+    });
+    const radius=center.map((p,i)=>length(sub(positions[first+i*sides],p)));
+    const edge=center.map((p,i)=>i ? sub(p,center[i-1]) : zero);
+    const lengths=edge.map(length);
+    check(lengths.slice(1).every(v=>v>1e-10&&Number.isFinite(v)),"degenerate groom centerline");
+    const bind=atFrame(0,root);
+    const points=center.map(p=>transformPoint(bind,p));
+    return {first,root,center,radius,edge,lengths,bind,points,last:points.slice()};
+  });
+  const frames:Vec3[][]=[];
+  for (let step=0;step<=intervals*substeps;step++) {
+    const time=step===intervals*substeps ? duration : step*dt;
+    const acceleration=finite(atTime(gravity,time),"gravity"), flow=finite(atTime(wind,time),"wind");
+    const obstacles=colliders.map(c=>{
+      const a=finite(atTime(c.kind==="sphere"?c.center:c.a,time),"collider");
+      const b=c.kind==="sphere"?a:finite(atTime(c.b,time),"collider");
+      const axis=sub(b,a);
+      const lo=a.map((x,i)=>Math.min(x,b[i])-c.radius) as Vec3;
+      const hi=a.map((x,i)=>Math.max(x,b[i])+c.radius) as Vec3;
+      return {a,axis,square:dot(axis,axis),radius:c.radius,lo,hi};
+    });
+    const output=step%substeps===0 ? new Array<Vec3>(positions.length) : undefined;
+    for (const {first,root,center,radius,edge,lengths,bind,points,last} of strands) {
+      const frame=step ? atFrame(time,root) : bind;
+      if (step) {
+        // Verlet displacement, with exponential damping and drag only
+        // perpendicular to the strand. Use the complete previous configuration.
+        for(let i=segments;i>0;i--) {
+          const p=points[i], tangent=unit(sub(p,points[i-1]));
+          const motion=mul(sub(p,last[i]),decay);
+          const relative=sub(mul(flow,dt),motion);
+          const force=mul(sub(relative,mul(tangent,dot(relative,tangent))),air);
+          last[i]=p;
+          points[i]=add(add(p,motion),add(force,mul(acceleration,dt*dt)));
+        }
+        points[0]=transformPoint(frame,root.point);
+        // Carry the rest bend into each parent's new orientation. A rigid
+        // turn of the chain leaves its interior curvature unchanged.
+        let turnTo=frame.rotation;
+        if(recover>0) for(let i=1;i<=segments;i++){
+          const goal=turn(turnTo,edge[i]);
+          points[i]=mix(points[i],add(points[i-1],goal),recover);
+          turnTo=normalize(product(fromTo(goal,sub(points[i],points[i-1])),turnTo));
+        }
+      }
+      for(let round=0;round<iterations;round++) {
+        for(let i=segments;i>0;i--) restoreLength(points,i,lengths[i],edge[i]);
+        for(let i=1;i<=segments;i++) restoreLength(points,i,lengths[i],edge[i]);
+        for(const obstacle of obstacles) for(let i=1;i<=segments;i++) {
+          if(contact(points,i,Math.max(radius[i-1],radius[i]),obstacle,true)>0) stats.projections++;
+        }
+      }
+      if (!step) for(let i=1;i<=segments;i++) last[i]=points[i];
+      for(let i=1;i<=segments;i++) {
+        finite(points[i],"point");
+        const stretch=Math.abs(length(sub(points[i],points[i-1]))/lengths[i]-1);
+        stats.maxRelativeStretch=Math.max(stats.maxRelativeStretch,stretch);
+        for(const obstacle of obstacles) stats.maxPenetration=Math.max(stats.maxPenetration,
+          contact(points,i,Math.max(radius[i-1],radius[i]),obstacle,false));
+      }
+      stats.maxTipOffset=Math.max(stats.maxTipOffset,length(sub(points[segments],transformPoint(frame,center[segments]))));
+      if(!output) continue;
+      // Return to authored coordinates before skinning. Keep the entire
+      // original root ring fixed. Transport the remaining sections by the
+      // change in their centerline frames to retain their taper and twist.
+      const moved=points.map(p=>turn(inv(frame.rotation),sub(p,frame.position)));
+      moved[0]=center[0];
+      for(let j=0;j<sides;j++) output[first+j]=positions[first+j];
+      let before=unit(edge[1]), after=unit(sub(moved[1],moved[0]),before);
+      let q=fromTo(before,after);
+      for(let i=1;i<=segments;i++) {
+        const next=Math.min(i+1,segments);
+        const u=unit(sub(center[next],center[i-1]),before);
+        const v=unit(sub(moved[next],moved[i-1]),after);
+        q=normalize(product(fromTo(after,v),product(q,fromTo(u,before))));
+        before=u;
+        after=v;
+        for(let j=0;j<sides;j++) {
+          const index=first+i*sides+j;
+          output[index]=finite(add(moved[i],turn(q,sub(positions[index],center[i]))),"ring");
+        }
+      }
+    }
+    if(output) frames.push(output);
+  }
+  return {deform:{kind:"cache",rate:intervals/duration,frames},stats};
 }

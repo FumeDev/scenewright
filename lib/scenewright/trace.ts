@@ -13,6 +13,7 @@
  * light the scene, depth of field, motion blur (the shutter), and participating fog.
  */
 import { buffer, compute, derive, hardwareRays, image, layerOf, traceMeshes, type Buf, type Kernel, type LiveGroup, type Signal, type Tex } from "scenewright";
+import type { Spectrum, SensorResponse } from "scenewright/scene";
 
 type V3 = [number, number, number];
 
@@ -67,7 +68,10 @@ export interface FogOptions {
 }
 
 export interface TraceSetup {
+  sensorResponse?: SensorResponse;
+  sunSpectrum?: Spectrum;
   primaryPasses?: boolean;
+  caustics?: { radius: number; photons?: number };
   id: string;
   size: [number, number];
   items: TraceItem[];
@@ -164,6 +168,18 @@ struct Surface {
     coat: f32, coatRoughness: f32, coatIor: f32, anisotropy: f32, tangent: vec3f,
     conductorEta: vec3f, conductorK: vec3f, absorption: vec3f,
     abbe: f32, filmNm: f32, filmIor: f32, occlusion: f32,
+    scattering: vec3f, scatterAnisotropy: f32, coefficientWalk: bool,
+}
+
+// Vector spectra fit a packet. A scalar wavelength-dependent parameter
+// (such as refractive index) requests three separate propagation walks.
+var<private> tr_waves: vec3f = vec3f(610.0, 550.0, 460.0);
+var<private> tr_disperse: bool;
+var<private> tr_nm: f32 = 587.56;
+fn sw_wavelengths() -> vec3f { return tr_waves; }
+fn sw_wavelength() -> f32 {
+    tr_disperse = true;
+    return tr_nm;
 }
 
 // The raster view and diagnostic passes use the mean parameters. During a
@@ -330,17 +346,57 @@ fn sw_spec_lambda(v: vec3f, axes: vec2f) -> f32 {
 }
 
 
-// The scene packs square image pyramids side by side with their base layer.
-// All taps stay inside the requested tile, even at the single texel level.
-// A custom stage can still use scene_image() with an ordinary image.
-fn sw_mip_rect(rect: vec4f, level: f32) -> vec4f {
-    let k = exp2(-level);
-    let offset = select(vec2f(1.0, 1.0 - 2.0*k), vec2f(0.0), level < 0.5);
-    return vec4f(offset + rect.xy*k, rect.zw*k) * vec4f(2./3., 1., 2./3., 1.);
+// Virtual material pages. The descriptor table is stored in unfiltered
+// half-float texels. Integers over 1024 use two words to retain every bit.
+fn sw_directory(i: u32) -> vec4u {
+//IMAGES    let width = textureDimensions(SURFACE_IMAGES).x;
+//IMAGES    if (true) { return vec4u(textureLoad(SURFACE_IMAGES, vec2i(vec2u(i % width, i / width)), 0)); }
+    return vec4u(0);
 }
-fn sw_mip_image(rect: vec4f, uv: vec2f, dx: vec2f, dy: vec2f, levels: f32) -> vec4f {
-    var extent = vec2f(1.);
-//IMAGES    extent = vec2f(textureDimensions(SURFACE_IMAGES)) * vec2f(2./3., 1.) * rect.zw;
+fn sw_page_word(p: vec2u) -> u32 { return p.x + p.y * 1024u; }
+fn sw_page_filter(table: u32, size: vec2u, uv: vec2f) -> vec4f {
+    let p = uv * vec2f(size);
+    let block = min(vec2u(p), size - 1u) / 126u;
+    let page = table + block.y * ((size.x + 125u) / 126u) + block.x;
+    let address = vec2f(sw_directory(page).xy * 8u + 1u) + p - vec2f(block * 126u);
+//IMAGES    if (true) { return textureSampleLevel(SURFACE_IMAGES, linear_sampler, address / vec2f(textureDimensions(SURFACE_IMAGES)), 0.0); }
+    return vec4f(1.0);
+}
+// Resolve an exact UV boundary to an existing adjacent tile. Samples
+// shifted for a texture derivative stay in the central hit's tile.
+fn sw_udim_lookup(rect: vec4f, cell: vec2i) -> u32 {
+    if (cell.x < 0 || cell.x >= 10 || cell.y < 0 || cell.y >= 100) { return 0xffffffffu; }
+    let tile = u32(1001 + cell.x + cell.y * 10);
+    var first = u32(rect.x);
+    var end = first + u32(rect.y);
+    for (var i=0; i<10 && first<end; i++) {
+        let middle = (first + end) >> 1u;
+        if (sw_directory(middle*18u + 1u).w < tile) { first=middle+1u; } else { end=middle; }
+    }
+    if (first >= u32(rect.x + rect.y) || sw_directory(first*18u + 1u).w != tile) { return 0xffffffffu; }
+    return first;
+}
+fn sw_mip_anchor(rect: vec4f, uv: vec2f, dx: vec2f, dy: vec2f, levels: f32, anchor: vec2f) -> vec4f {
+    var first = u32(rect.x);
+    let tiled = rect.z != 0.;
+    var cell = floor(anchor);
+    if (tiled) {
+        first = sw_udim_lookup(rect, vec2i(cell));
+        if (first == 0xffffffffu && any(anchor == cell)) {
+            let low = ceil(anchor) - 1.;
+            let high = cell;
+            for (var i=1u; i<4u; i++) {
+                cell = select(high, low, (vec2u(i) & vec2u(2,1)) != vec2u(0));
+                first = sw_udim_lookup(rect, vec2i(cell));
+                if (first != 0xffffffffu) { break; }
+            }
+        }
+        if (first == 0xffffffffu) { return vec4f(1.,0.,1.,1.); }
+    }
+    let record = first * 18u;
+    let shape = sw_directory(record);
+    let dims = vec2u(sw_page_word(shape.xy), sw_page_word(shape.zw));
+    let extent = vec2f(dims);
     let x = dx * extent;
     let y = dy * extent;
     // Principal axes of the UV footprint in texels, from the eigenvalues of J J^T.
@@ -354,10 +410,12 @@ fn sw_mip_image(rect: vec4f, uv: vec2f, dx: vec2f, dy: vec2f, levels: f32) -> ve
     // axis too when capped so the taps never leave gaps in the footprint.
     let width = max(1., max(minor, major * 0.125));
     let taps = i32(clamp(ceil(major / width), 1., 8.));
-    let limit = min(levels, floor(log2(max(1., min(extent.x, extent.y))) + 0.0001));
+    let limit = min(levels, f32(sw_directory(record+1u).z));
     let lod = min(limit, log2(width));
-    let fine = sw_mip_rect(rect, floor(lod));
-    let coarse = sw_mip_rect(rect, ceil(lod));
+    let fine = sw_page_word(sw_directory(record + 1u + u32(floor(lod))).xy);
+    let coarse = sw_page_word(sw_directory(record + 1u + u32(ceil(lod))).xy);
+    let size0 = max(vec2u(1), dims >> vec2u(u32(floor(lod))));
+    let size1 = max(vec2u(1), dims >> vec2u(u32(ceil(lod))));
     var span = vec2f(0.);
     if (taps > 1) {
         let angle = 0.5 * atan2(2.*b, a - c);
@@ -366,13 +424,18 @@ fn sw_mip_image(rect: vec4f, uv: vec2f, dx: vec2f, dy: vec2f, levels: f32) -> ve
     var sum = vec4f(0.);
     for (var i = 0; i < taps; i++) {
         let q = uv + span * ((f32(i) + 0.5) / f32(taps) - 0.5);
-        var sample_rgb = scene_image(fine, q);
+        let local = clamp(q - cell, vec2f(0.), vec2f(1.));
+        let coord = select(fract(q), vec2f(local.x, 1.-local.y), tiled);
+        var sample_rgb = sw_page_filter(fine, size0, coord);
         if (fract(lod) > 0.001) {
-            sample_rgb = mix(sample_rgb, scene_image(coarse, q), fract(lod));
+            sample_rgb = mix(sample_rgb, sw_page_filter(coarse, size1, coord), fract(lod));
         }
         sum += sample_rgb;
     }
     return sum / f32(taps);
+}
+fn sw_mip_image(rect: vec4f, uv: vec2f, dx: vec2f, dy: vec2f, levels: f32) -> vec4f {
+    return sw_mip_anchor(rect, uv, dx, dy, levels, uv);
 }
 `;
 
@@ -442,7 +505,7 @@ struct TraceObject {
     metallic: f32, roughness: f32, transmission: f32, ior: f32,
     node: f32, tri: f32, hook: f32, shadow: f32,
     visible: f32, index: f32, light: f32, translucency: f32,
-    scatter: f32, pad2: f32, pad3: f32, pad4: f32,
+    scatter: f32, passes_light: f32, pad3: f32, pad4: f32,
 }
 struct BvhNode { lo: vec3f, a: u32, hi: vec3f, b: u32 }
 struct BvhTri { v0: vec4f, e1: vec4f, e2: vec4f, n0: vec4f, n1: vec4f, n2: vec4f }
@@ -451,7 +514,7 @@ var<storage, read> tr_nodes: array<BvhNode>;
 var<storage, read> tr_tris: array<BvhTri>;
 
 /// The same types the real-time stage gives a surface() hook, so one hook serves both renderers.
-${SURFACE_WGSL.replace("SURFACE_IMAGES", "tr_images")}
+${SURFACE_WGSL.replace(/SURFACE_IMAGES/g, "tr_images")}
 var<private> object_origin: vec3f;
 var<private> object_turn: mat3x3f;
 //IMAGES var tr_images: texture_2d<f32>;
@@ -603,6 +666,8 @@ fn tr_scale(i: i32) -> vec3f {
 }
 
 //GEOMETRY
+//PHOTONS
+var<private> tr_photon_width: f32;
 
 //HOOKS
 
@@ -648,7 +713,7 @@ fn tr_surface(hit: TrHit, o: vec3f, d: vec3f, time: f32, p: Params) -> TrSurf {
     base.tangent = sw_uv_tangent(n, rot*(s*left), rot*(s*right), du, dv);
     let minor = sw_tangent(ng, cross(ng, d));
     let pixel_angle = 2.0 * tan(0.5 * radians(p.cam_fov)) / max(sw.physical.y, 1.);
-    let diameter = pixel_angle * (tr_travel + hit.t) + tr_cone_spread * hit.t;
+    let diameter = select(pixel_angle * (tr_travel + hit.t) + tr_cone_spread * hit.t, tr_photon_width, tr_photon_width > 0.0);
     let dx = minor * diameter;
     let dy = cross(ng, minor) * (diameter / max(1e-4, abs(dot(d,ng))));
     let lx = (transpose(rot) * dx) / s;
@@ -851,7 +916,7 @@ fn tr_coat_reflect(m: Surface, c: f32) -> vec3f {
     let k = max(1.00001, m.coatIor);
     let b = sqrt(1.0 - (1.0 - a*a)/(n*n));
     let d = sqrt(1.0 - (1.0 - a*a)/(k*k));
-    let phase = cos(12.5663706 * n * b * min(m.filmNm, 1e5) / vec3f(610.0, 550.0, 460.0));
+    let phase = cos(12.5663706 * n * b * min(m.filmNm, 1e5) / tr_waves);
     let es = tr_airy((a - n*b)/(a + n*b), (n*b - k*d)/(n*b + k*d), phase);
     let ep = tr_airy((n*a - b)/(n*a + b), (k*b - n*d)/(k*b + n*d), phase);
     return clamp(0.5 * (es + ep), vec3f(0.0), vec3f(1.0));
@@ -930,7 +995,7 @@ fn tr_env(d: vec3f, p: Params) -> vec3f {
         c += vec3f(0.9, 0.95, 1.05) * tr_softbox(d, vec3f(0.75, 0.3, 0.45), 0.3, 0.06);
         c += vec3f(1.3, 1.3, 1.3) * tr_softbox(d, vec3f(0.0, 1.0, -0.15), 0.3, 0.06);
     } else {
-        c += p.sun_color * 0.08 * pow(1.0 - abs(d.y), 6.0);
+        c += p.sun_color * tr_sun_power * 0.08 * pow(1.0 - abs(d.y), 6.0);
     }
     return c * p.env_intensity;
 }
@@ -1073,10 +1138,20 @@ fn tr_fog_scatter(o: vec3f, d: vec3f, tmax: f32, rng: ptr<function, u32>, time: 
     let span = tr_fog_span(o, d, tmax, p);
     if (span.x >= span.y) { return -1.0; }
     var t = span.x;
-    for (var i = 0; i < 64; i++) {
+    for (var i = 0; i < 128; i++) {
         t += -log(1.0 - tr_rand(rng)) / p.fog_density;
         if (t >= span.y) { return -1.0; }
         if (p.fog_uniform > 0.5 || tr_rand(rng) < fog_density(o + d * t, time)) { return t; }
+    }
+    // A sparse, high-majorant volume can use up all null-collision trials.
+    // Invert its remaining optical depth instead of treating it as empty.
+    let dt = (span.y - t) / 128.0;
+    var goal = -log(1.0 - tr_rand(rng));
+    for (var i = 0; i < 128; i++) {
+        let x = t + f32(i)*dt;
+        let extinction = p.fog_density * clamp(fog_density(o + d*(x + tr_rand(rng)*dt), time), 0.0, 1.0);
+        if (goal < extinction*dt) { return x + goal / extinction; }
+        goal -= extinction*dt;
     }
     return -1.0;
 }
@@ -1087,20 +1162,24 @@ fn tr_fog_through(o: vec3f, d: vec3f, tmax: f32, rng: ptr<function, u32>, time: 
     let span = tr_fog_span(o, d, tmax, p);
     if (span.x >= span.y) { return 1.0; }
     if (p.fog_uniform > 0.5) { return exp(-p.fog_density * (span.y - span.x)); }
-    // Measure how much fog lies along the ray at ten jittered points: smooth, and cheap enough
-    // to do for every shadow ray (a random walk here would cost more and leave specks).
-    let dt = (span.y - span.x) / 10.0;
-    let jitter = tr_rand(rng);
-    var amount = 0.0;
-    for (var i = 0; i < 10; i++) {
-        amount += clamp(fog_density(o + d * (span.x + (f32(i) + jitter) * dt), time), 0.0, 1.0);
+    // Integrate shadow transmittance in independently jittered strata.
+    // Allocate more evaluations to optically thick segments, and stop once
+    // the path has become opaque at display precision.
+    let width = span.y - span.x;
+    let count = i32(clamp(ceil(width*p.fog_density*6.0), 12.0, 96.0));
+    let dt = width / f32(count);
+    var tau = 0.0;
+    for (var i = 0; i < count; i++) {
+        let sample_at = span.x + (f32(i) + tr_rand(rng)) * dt;
+        tau += p.fog_density * dt * clamp(fog_density(o + d * sample_at, time), 0.0, 1.0);
+        if (tau > 16.0) { return 0.0; }
     }
-    return exp(-p.fog_density * amount * dt);
+    return exp(-tau);
 }
 
 /// Henyey–Greenstein: how much light turning by this cosine keeps (integrates to 1 over the sphere).
 fn tr_phase(cos_t: f32, g: f32) -> f32 {
-    let d = 1.0 + g * g - 2.0 * g * cos_t;
+    let d = max(1e-7, 1.0 + g * g - 2.0 * g * clamp(cos_t, -1.0, 1.0));
     return (1.0 - g * g) / (12.5663706 * d * sqrt(max(d, 1e-6)));
 }
 
@@ -1110,6 +1189,7 @@ fn tr_phase_sample(d: vec3f, g: f32, u: vec2f) -> vec3f {
         let s = (1.0 - g * g) / (1.0 - g + 2.0 * g * u.x);
         c = (1.0 + g * g - s * s) / (2.0 * g);
     }
+    c = clamp(c, -1.0, 1.0);
     let sn = sqrt(max(0.0, 1.0 - c * c));
     let a = 6.2831853 * u.y;
     return tr_basis(d) * vec3f(sn * cos(a), sn * sin(a), c);
@@ -1206,7 +1286,7 @@ fn tr_first(o_in: vec3f, d_in: vec3f, time: f32, p: Params) -> TrFirst {
         if (hit.obj < 0 || s.mat.roughness > 0.25 || (s.mat.metallic < 0.5 && s.mat.transmission < 0.5)) { break; }
         var n = s.mat.normal;
         if (dot(n, d) > 0.0) { n = -n; }
-        let eps = 2e-4 * (1.0 + hit.t);
+        let eps = select(2e-4 * (1.0 + hit.t), tr_ray_bias(s.pos, hit.t), s.mat.transmission > 0.0);
         if (s.mat.metallic >= 0.5) {
             d = reflect(d, n);
             o = s.pos + n * eps;
@@ -1252,20 +1332,236 @@ fn tr_cache_read(pos: vec3f, ng: vec3f, rng: ptr<function, u32>, p: Params) -> v
 
 // ---- the integrator ----
 
+// A few ray-space ULPs plus a short minimum for small tabletop scenes.
+// In particular, a skip cannot routinely jump over a thin glass wall.
+fn tr_ray_bias(x: vec3f, t: f32) -> f32 {
+    return max(0.000004, 2.0e-6 * max(t, tr_max3(abs(x))));
+}
+
+// Each path integrates over three continuous, overlapping sensor responses.
+// Inverting their triangular CDFs keeps a white spectrum neutral even at 1 spp.
+fn tr_sensor(u: f32, lo: f32, peak: f32, hi: f32) -> f32 {
+    let span = hi - lo;
+    if (span*u < peak-lo) { return lo + sqrt(u * span * (peak-lo)); }
+    return hi - sqrt((1.0-u) * span * (hi-peak));
+}
+//SPECTRAL
+var<private> tr_sun_power: vec3f = vec3f(1.0);
+fn tr_index_at(ior: f32, abbe: f32, nm: f32) -> f32 {
+    if (abbe <= 0.0 || nm < 1.0) { return ior; }
+    // Fit n(lambda) = A + B / lambda² from n_d and the F-C interval.
+    let spread = (ior - 1.0) / max(abbe, 1.0);
+    let factor = (1.0/(nm*nm) - 1.0/(587.56*587.56)) / (1.0/(486.13*486.13) - 1.0/(656.27*656.27));
+    return max(1.0, ior + spread * factor);
+}
+
+// Explicit coefficient fields remain ballistic in spectral regions with
+// zero scattering. A hand-written hook can also enable this zero limit.
+fn tr_solid_body(m: Surface) -> bool {
+    return TR_SOLID && (m.coefficientWalk || any(m.scattering > vec3f(0.0)));
+}
+
+// Homogeneous coefficients sampled at the entry. A separate bounded walk
+// keeps interior collisions from exhausting the scene's surface bounce budget.
+struct TrSolidExit {
+    pos: vec3f, normal: vec3f, outgoing: vec3f, energy: vec3f,
+    distance: f32, scattered: bool,
+}
+
+fn tr_solid_walk(id: i32, entry: vec3f, direction: vec3f, m: Surface,
+                 initial: vec3f, rng: ptr<function, u32>, time: f32, p: Params) -> TrSolidExit {
+    var result: TrSolidExit;
+    let sigma_s = clamp(m.scattering, vec3f(0.0), vec3f(1e6));
+    let sigma_t = sigma_s + clamp(m.absorption, vec3f(0.0), vec3f(1e9));
+    let g = clamp(m.scatterAnisotropy, -0.999, 0.999);
+    var energy = initial;
+    var at = entry;
+    var dir = direction;
+    for (var k = 0; k < 128; k++) {
+        // Choose a flight from a mixture of three exponentials. Proposal
+        // weights follow the surviving packet, so a near-black channel
+        // cannot drive large weights on later flights.
+        let total = dot(energy, vec3f(1.0));
+        if (total <= 1e-12) { break; }
+        let probability = energy / total;
+        let pick = tr_rand(rng);
+        let rate = select(select(sigma_t.b, sigma_t.g, pick < probability.r + probability.g),
+                          sigma_t.r, pick < probability.r);
+        var flight = 1e30;
+        if (rate > 0.0) { flight = min(1e30, -log(max(1.0 - tr_rand(rng), 5e-8)) / rate); }
+        let h = tr_scene(at, dir, flight, p);
+        let boundary = h.obj != -1;
+        if (boundary && h.obj != id) { break; }
+        let distance = select(flight, h.t, boundary);
+        let survive = exp(-sigma_t * distance);
+        // The PDF is a survival probability at an interface and a density
+        // at a collision. Sigma_s / sigma_t is the local scattering albedo.
+        let normalizer = select(sigma_t * survive, survive, boundary);
+        let mass = dot(probability, normalizer);
+        if (mass <= 1e-30) { break; }
+        energy = energy * select(sigma_s * survive, survive, boundary) / mass;
+        if (tr_max3(energy) <= 1e-12) { break; }
+        result.distance += distance;
+        if (boundary) {
+            let s = tr_surface(h, at, dir, time, p);
+            if (dot(s.ng, dir) <= 0.0) { break; }
+            let cosine = clamp(dot(s.ng, dir), 1e-6, 1.0);
+            let exit_dir = refract(dir, -s.ng, m.ior);
+            if (tr_rand(rng) >= tr_fresnel(cosine, m.ior) && dot(exit_dir, exit_dir) > 0.5) {
+                result.pos = s.pos;
+                result.normal = s.ng;
+                result.energy = energy;
+                result.outgoing = normalize(exit_dir);
+                return result;
+            }
+            // A Fresnel reflection (including total internal reflection)
+            // leaves the packet inside the solid. Its probability paid for it.
+            dir = reflect(dir, s.ng);
+            at = s.pos - s.ng * tr_ray_bias(s.pos, h.t);
+        } else {
+            result.scattered = true;
+            at += dir * flight;
+            dir = normalize(tr_phase_sample(dir, g, vec2f(tr_rand(rng), tr_rand(rng))));
+        }
+        if (k >= 3) {
+            let keep = clamp(tr_max3(energy), 0.05, 1.0);
+            if (tr_rand(rng) >= keep) { break; }
+            energy /= keep;
+        }
+    }
+    // Zero residual energy for an invalid, absorbed or truncated path.
+    return result;
+}
+
+// Direct connections to a fixed light sample keep their straight visibility
+// segment. A separate Snell direction provides the local Fresnel angle at
+// subsequent interfaces, including oblique rays through a parallel slab.
+// The photon estimator replaces this approximation for concentrated sunlight.
+fn tr_shadow(o: vec3f, d: vec3f, tmax: f32, p: Params, time: f32, opaque_glass: bool) -> vec3f {
+    if (d.y < -1e-6 && o.y > 0.0 && p.floor_mode > 0.5 && p.floor_mode < 2.5) {
+        let t = -o.y / d.y;
+        if (t < tmax && distance((o + d*t).xz, p.floor_center.xz) < p.floor_radius*5.5) { return vec3f(0.0); }
+    }
+    if (!TR_GLASS) {
+        return vec3f(select(1.0, 0.0, tr_shadow_hit(o, d, tmax, true).obj >= 0));
+    }
+    var through = vec3f(1.0);
+    var medium = vec4f(0.0, 0.0, 0.0, 1.0);
+    var outer: array<vec4f, 8>;
+    var layers = 0;
+    var direction = d;
+    var last = 0.0;
+    var cursor = 0.0;
+    for (var k = 0; k < 48; k++) {
+        var h = tr_shadow_hit(o + d*cursor, d, tmax - cursor, false);
+        if (h.obj < 0) {
+            // The source can itself be inside a dielectric.
+            if (layers > 0 && tmax < 1e29) { through *= exp(-medium.rgb * (tmax-last)); }
+            return through;
+        }
+        if (tr_objects[h.obj].passes_light < 0.5) { return vec3f(0.0); }
+        h.t += cursor;
+        let s = tr_surface(h, o, d, time, p);
+        var m = s.mat;
+        // Direct rays through scattering solids carry only ballistic light.
+        let solid = tr_solid_body(m);
+        if (solid) {
+            m.transmission = 1.0;
+            m.absorption = max(m.absorption, vec3f(0.0)) + clamp(m.scattering, vec3f(0.0), vec3f(1e6));
+            m.color = vec3f(1.0);
+        }
+        if (TR_DISPERSE && m.abbe > 0.0 && m.transmission > 0.0) {
+            m.ior = tr_index_at(m.ior, m.abbe, tr_nm);
+            tr_disperse = true;
+        }
+        let glass = clamp(m.transmission * (1.0 - m.metallic), 0.0, 1.0);
+        if (layers > 0) { through *= exp(-medium.rgb * (h.t-last)); }
+        if (glass <= 0.0) {
+            through *= m.color * clamp(m.translucency * (1.0-m.metallic), 0.0, 1.0);
+        } else {
+            if (opaque_glass && !solid) { return vec3f(0.0); }
+            let enter = dot(d, s.ng) < 0.0;
+            var ni = medium.a;
+            var nt = max(m.ior, 0.0001);
+            if (enter) {
+                if (layers >= 8) { return vec3f(0.0); }
+                outer[layers] = medium;
+                layers++;
+                medium = vec4f(max(m.absorption, vec3f(0.0)), nt);
+            } else if (layers > 0) {
+                layers--;
+                medium = outer[layers];
+                nt = medium.a;
+            } else {
+                // Shadow origin inside a transparent object.
+                ni = nt;
+                nt = 1.0;
+                through *= exp(-max(m.absorption, vec3f(0.0)) * (h.t-last));
+            }
+            var normal = m.normal;
+            if (dot(direction, normal) > 0.0) { normal = -normal; }
+            let eta = ni/nt;
+            let fresnel = tr_fresnel(clamp(-dot(direction, normal), 1e-5, 1.0), eta);
+            through *= m.color * (glass * (1.0 - fresnel));
+            direction = refract(direction, normal, eta);
+        }
+        if (tr_max3(through) <= 1e-6) { return vec3f(0.0); }
+        last = h.t;
+        cursor = h.t + tr_ray_bias(s.pos, h.t);
+        if (cursor >= tmax) { return through; }
+    }
+    // An exhausted walk must never leak light through additional blockers.
+    return vec3f(0.0);
+}
+
+// Multiple importance sampling for volume scattering. A small light or
+// bright region in a panorama is rarely found by sampling the phase alone.
+fn tr_volume_weight(phase: f32, pdf: f32, follow: bool) -> f32 {
+    if (pdf <= 0.0) { return 0.0; }
+    if (!follow) { return phase / pdf; }
+    return phase * pdf / (pdf*pdf + phase*phase);
+}
+
+fn tr_volume_direct(x: vec3f, d: vec3f, rng: ptr<function, u32>, time: f32,
+                    p: Params, environment: bool, follow: bool) -> vec3f {
+    var radiance = vec3f(0.0);
+    if (environment) {
+        let ed = tr_direct_dir(vec2f(tr_rand(rng), tr_rand(rng)), tr_rand(rng));
+        let pe = tr_direct_pdf(ed);
+        let phase = tr_phase(dot(d, ed), p.fog_anisotropy);
+        let reach = tr_shadow(x, ed, 1e30, p, time, false) * tr_fog_through(x, ed, 1e30, rng, time, p);
+        radiance += tr_env(ed, p) * reach * tr_volume_weight(phase, pe, follow);
+    }
+    if (p.lights > 0.5) {
+        let ld = tr_light_dir(x, vec2f(tr_rand(rng), tr_rand(rng)), rng, p);
+        if (dot(ld,ld) > 0.5) {
+            let hit = tr_nearest_light(x, ld, p);
+            if (hit.obj >= 0) {
+                let emitter = tr_surface(hit, x, ld, time, p);
+                let end = max(0.0, hit.t - tr_ray_bias(emitter.pos, hit.t));
+                let reach = tr_shadow(x, ld, end, p, time, false) * tr_fog_through(x, ld, hit.t, rng, time, p);
+                let phase = tr_phase(dot(d,ld), p.fog_anisotropy);
+                radiance += emitter.mat.emissive * reach * tr_volume_weight(phase, tr_light_pdf(x, ld, p), follow);
+            }
+        }
+    }
+    return radiance;
+}
+
 /// An invisible floor shows only how much light the objects take away from it.
-fn tr_catcher(x: vec3f, rng: ptr<function, u32>, p: Params) -> f32 {
+fn tr_catcher(x: vec3f, rng: ptr<function, u32>, p: Params, time: f32) -> f32 {
     let up = vec3f(0.0, 1.0, 0.0);
     let o = x + up * 2e-3;
     let sun = normalize(p.sun_dir);
-    let es = luma(p.sun_color) * max(sun.y, 0.0);
+    let es = luma(p.sun_color * tr_sun_power) * max(sun.y, 0.0);
     var vs = 0.0;
     if (es > 0.0) {
         let ls = tr_cone(sun, cos(radians(max(p.sun_angle, 0.05))), vec2f(tr_rand(rng), tr_rand(rng)));
-        vs = luma(tr_shadow(o, ls, 1e30, p));
+        vs = luma(tr_shadow(o, ls, 1e30, p, time, false));
     }
     let dir = tr_cosine(up, vec2f(tr_rand(rng), tr_rand(rng)));
     let ea = 3.14159265 * luma(tr_env(dir, p));
-    let ve = luma(tr_shadow(o, dir, 1e30, p));
+    let ve = luma(tr_shadow(o, dir, 1e30, p, time, false));
 //ENVMAP    // A panorama is bright in some directions and dark in others, so each direction counts by
 //ENVMAP    // its share of all the light the floor receives (the blurred panorama, looking up, is that total).
 //ENVMAP    let all = es + 3.14159265 * luma(textureSampleLevel(tr_envsoft, repeat_sampler, vec2f(0.5, 0.0), 0.0).rgb) * p.env_intensity;
@@ -1274,9 +1570,13 @@ fn tr_catcher(x: vec3f, rng: ptr<function, u32>, p: Params) -> f32 {
 }
 
 /// Light arriving along one camera ray: premultiplied color and coverage.
-var<private> tr_disperse: bool;
-var<private> tr_nm: f32;
 fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Params) -> vec4f {
+    if (TR_WAVE) {
+        let count = max(1u, tr_total);
+        let perm = tr_permute(tr_index, count, tr_pattern ^ 0x36223b15u);
+        tr_waves = tr_wavelengths((f32(perm) + tr_jitter(tr_index, tr_pattern ^ 0x21d23b15u)) / f32(count));
+    }
+    tr_sun_power = tr_illuminant(tr_waves);
     if (!TR_DISPERSE) { return tr_trace_band(o_in, d_in, rng, time, p); }
     let seed_in = *rng;
     var result = vec4f(0.0);
@@ -1285,7 +1585,7 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
     // Reuse all the random decisions up to the first dispersive boundary.
     // An ordinary ray costs a single walk even with dispersive objects in view.
     for (var band = 0u; band < 3u; band++) {
-        tr_nm = vec3f(610.0,550.0,460.0)[band];
+        tr_nm = tr_waves[band];
         *rng = seed_in;
         let sample_rgb = tr_trace_band(o_in, d_in, rng, time, p);
         if (!tr_disperse) { return sample_rgb; }
@@ -1304,13 +1604,17 @@ fn tr_trace_band(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p
     // Beer-Lambert absorption in nested dielectric solids. Leave the state
     // unchanged on internal reflection. The exterior is air, without a tint.
     var medium = vec4f(0.0, 0.0, 0.0, 1.0);
-    var outer: array<vec4f, 4>;
+    var outer: array<vec4f, 8>;
     var layers = 0;
     // How the previous step chose this ray, which decides how light found by flying into it counts:
     // 0 = camera or mirror-like (count it fully), 1 = a surface that also sampled lights directly
-    // (weigh the two against each other by prev_pdf), 2 = a fog particle (it sampled the sun only).
+    // (weigh the two against each other by prev_pdf), 2 = a fog particle with phase sampling.
     var prev_kind = 0;
     var prev_pdf = 0.0;
+    // A diffuse bounce followed by transmission is sampled by the sun
+    // photon map. Do not count the same path again when it hits the sun.
+    var from_diffuse = false;
+    var photon_path = false;
     // Cavity maps describe unresolved indirect visibility. Keep explicit
     // lights, including emissive surfaces, unattenuated.
     var prev_occlusion = 1.0;
@@ -1351,13 +1655,24 @@ fn tr_trace_band(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p
                 prev_occlusion = 1.0;
                 if (depth == 0) { all_other = true; }
                 let x = o + d * ts;
-                let ls = tr_cone(sun, cos_max, vec2f(tr_rand(rng), tr_rand(rng)));
-                let reach = tr_shadow(x, ls, 1e30, p) * tr_fog_through(x, ls, 1e30, rng, time, p);
-                light += tr_clamp(thr * p.fog_color * tr_phase(dot(d, ls), p.fog_anisotropy) * p.sun_color * reach, depth + 1, p);
-                d = tr_phase_sample(d, p.fog_anisotropy, vec2f(tr_rand(rng), tr_rand(rng)));
+                if (tr_max3(p.fog_color) <= 0.0) { break; }
+                var scatter_light = tr_volume_direct(x, d, rng, time, p, sample_env, depth < max_depth);
+                if (tr_max3(p.sun_color) > 0.0) {
+                    let ls = tr_cone(sun, cos_max, vec2f(tr_rand(rng), tr_rand(rng)));
+                    let reach = tr_shadow(x, ls, 1e30, p, time, false) * tr_fog_through(x, ls, 1e30, rng, time, p);
+                    scatter_light += tr_phase(dot(d, ls), p.fog_anisotropy) * p.sun_color * tr_sun_power * reach;
+                }
+                light += tr_clamp(thr * p.fog_color * scatter_light, depth + 1, p);
+                let turned = tr_phase_sample(d, p.fog_anisotropy, vec2f(tr_rand(rng), tr_rand(rng)));
+                prev_pdf = tr_phase(dot(d,turned), p.fog_anisotropy);
+                tr_travel += ts;
+                tr_cone_spread = 0.25;
+                d = turned;
                 o = x;
                 thr *= p.fog_color;
                 prev_kind = 2;
+                from_diffuse = false;
+                photon_path = false;
                 see_through = false;
                 if (depth >= 2) {
                     let q = clamp(tr_max3(thr), 0.05, 1.0);
@@ -1376,16 +1691,16 @@ fn tr_trace_band(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p
             var arriving = tr_env(d, p) * prev_occlusion;
             // (Straight from the cache's surface: the sun and the softboxes are its reader's to add.)
             let direct_only = tr_indirect && depth == 1 && prev_kind == 1;
-            if (sample_env && prev_kind == 1) {
+            if (sample_env && prev_kind != 0) {
                 // The softboxes were also sampled directly at the last surface: share the credit.
                 let pe = tr_direct_pdf(d);
                 arriving *= prev_pdf * prev_pdf / (prev_pdf * prev_pdf + pe * pe);
                 if (direct_only && pe > 0.0) { arriving = vec3f(0.0); }
             }
-            if (dot(d, sun) > cos_max && prev_kind != 2 && !direct_only) {
+            if (dot(d, sun) > cos_max && prev_kind != 2 && !direct_only && !photon_path) {
                 var w = 1.0;
                 if (prev_kind == 1) { w = prev_pdf * prev_pdf / (prev_pdf * prev_pdf + 1.0 / (omega * omega)); }
-                arriving += p.sun_color / omega * w;
+                arriving += p.sun_color * tr_sun_power / omega * w;
             }
             light += tr_clamp(thr * arriving, depth, p);
             break;
@@ -1397,16 +1712,13 @@ fn tr_trace_band(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p
         if (placed) { s = tr_start_surf; } else { s = tr_surface(hit, o, d, time, p); }
         sw_lobe_sample = false;
         var m = s.mat;
-        if (TR_DISPERSE && m.abbe > 0.0 && m.transmission > 0.0) {
-            // Two-term Cauchy model fitted from n_d and the F-C Abbe interval.
-            let spread = (m.ior - 1.0) / max(m.abbe, 1.0);
-            let factor = (1.0/(tr_nm*tr_nm) - 1.0/(587.56*587.56)) / (1.0/(486.13*486.13) - 1.0/(656.27*656.27));
-            m.ior = max(1.0, m.ior + spread * factor);
+        if (TR_DISPERSE && m.abbe > 0.0 && (m.transmission > 0.0 || tr_solid_body(m))) {
+            m.ior = tr_index_at(m.ior, m.abbe, tr_nm);
             tr_disperse = true;
         }
         if (hit.obj == -2 && see_through) {
             if (p.floor_mode < 1.5 || p.floor_mode > 2.5) {
-                let shade = tr_catcher(s.pos, rng, p);
+                let shade = tr_catcher(s.pos, rng, p, time);
                 tr_other = light;
                 return vec4f(light, 1.0 - clamp(luma(thr), 0.0, 1.0) * (1.0 - shade));
             }
@@ -1424,7 +1736,49 @@ fn tr_trace_band(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p
         var n = m.normal;
         if (dot(n, ng) < 0.0) { n = -n; }
         if (dot(n, v) <= 1e-4) { n = ng; }
-        var eps = 2e-4 * (1.0 + hit.t);
+        var eps = select(2e-4 * (1.0 + hit.t), tr_ray_bias(s.pos, hit.t), m.transmission > 0.0);
+
+        // Coefficient-driven subsurface transport. Keep the dielectric skin's
+        // glossy lobe apart from the random walk (one sample, two estimators).
+        if (tr_solid_body(m) && entering && hit.obj >= 0) {
+            m.ior = clamp(m.ior, 1.0, 16.0);
+            let fin = tr_fresnel(clamp(dot(n, v), 1e-5, 1.0), 1.0 / m.ior);
+            let skin = select(0.0, clamp(fin, 0.08, 0.96), m.ior > 1.0);
+            m.scatter = 0.0;
+            eps = tr_ray_bias(s.pos, hit.t);
+            if (tr_rand(rng) < skin) {
+                m.color = vec3f(0.0);
+                m.scattering = vec3f(0.0);
+                m.coefficientWalk = false;
+                thr /= skin;
+            } else {
+                var inside = refract(-v, n, 1.0 / m.ior);
+                if (dot(inside, ng) >= 0.0) { inside = refract(-v, ng, 1.0 / m.ior); }
+                let energy = thr * ((1.0 - fin) / (1.0 - skin));
+                let walk = tr_solid_walk(hit.obj, s.pos - ng * eps, normalize(inside), m, energy, rng, time, p);
+                if (tr_max3(walk.energy) <= 0.0) { break; }
+                thr = walk.energy;
+                ng = walk.normal;
+                eps = tr_ray_bias(walk.pos, walk.distance);
+                tr_travel += walk.distance;
+                if (!walk.scattered) {
+                    // Unscattered light preserves the Snell direction, including
+                    // possible internal reflections. No diffuse exit for clear paths.
+                    o = walk.pos + ng * eps;
+                    d = walk.outgoing;
+                    tr_travel += hit.t;
+                    if (depth == 0) { all_other = true; }
+                    continue;
+                }
+                // Diffusion approximation only for the angular distribution
+                // after escape. Direct lights are sampled at the exit point.
+                n = ng;
+                v = ng;
+                m = sw_base(vec3f(1.0), 0.0, 1.0, vec3f(0.0), n, 1.0, 0.0, 1.0, 0.0, 0.0);
+                s = TrSurf(walk.pos, ng, m);
+                tr_cone_spread = 0.25;
+            }
+        }
 
         // A body light goes into: wax, fruit, marble, skin. What does not bounce off its skin
         // enters, wanders inside — a step, a change of direction, a little color taken each time —
@@ -1472,7 +1826,7 @@ fn tr_trace_band(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p
 
         if (tr_max3(m.emissive) > 0.0) {
             var w = 1.0;
-            if (prev_kind == 1 && hit.obj >= 0 && p.lights > 0.5) {
+            if (prev_kind != 0 && hit.obj >= 0 && p.lights > 0.5) {
                 if (tr_is_light(hit.obj, p)) {
                     let pl = tr_light_pdf(o, d, p);
                     w = prev_pdf * prev_pdf / (prev_pdf * prev_pdf + pl * pl);
@@ -1514,12 +1868,12 @@ fn tr_trace_band(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p
                     // answer as tr_scene's, found cheaply: the nearest hit among the (few) lights,
                     // then a test that stops at the first other thing in the way.
                     var lh = tr_nearest_light(start, ld, p);
-                    if (lh.obj >= 0 && tr_blocked(start, ld, lh.t, p)) { lh.obj = -1; }
+                    let end = max(0.0, lh.t - tr_ray_bias(start + ld*lh.t, lh.t));
                     if (lh.obj >= 0) {
                         if (tr_is_light(lh.obj, p)) {
                             let ls2 = tr_surface(lh, start, ld, time, p);
                             let pl = tr_light_pdf(s.pos, ld, p);
-                            let reach = tr_fog_through(start, ld, lh.t, rng, time, p);
+                            let reach = tr_shadow(start, ld, end, p, time, false) * tr_fog_through(start, ld, lh.t, rng, time, p);
                             var share = pl / (pl * pl + e2.pdf * e2.pdf);
                             if (stop) { share = 1.0 / pl; }
                             let add = tr_clamp(thr * e2.f * ls2.mat.emissive * (reach * share), depth, p);
@@ -1547,7 +1901,7 @@ fn tr_trace_band(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p
                     open = distance(reach_floor.xz, p.floor_center.xz) >= p.floor_radius * 5.5;
                 }
                 if (open) {
-                    let reach = tr_shadow(start, ed, 1e30, p) * tr_fog_through(start, ed, 1e30, rng, time, p);
+                    let reach = tr_shadow(start, ed, 1e30, p, time, false) * tr_fog_through(start, ed, 1e30, rng, time, p);
                     // Weighed against the chance a bounce would have gone this way. Written so that a
                     // direction that falls a hair outside every softbox (pe = 0) counts for nothing
                     // instead of dividing by zero.
@@ -1561,15 +1915,26 @@ fn tr_trace_band(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p
             }
         }
 
+        // Gather incoming irradiance under the local diffuse BRDF. This
+        // contribution can arrive even when the sun is behind this surface.
+        let diffuse_receiver = TR_PHOTONS && m.transmission <= 0.0 && m.metallic < 1.0 && m.translucency < 1.0;
+        if (diffuse_receiver && lit && tr_max3(p.sun_color) > 0.0) {
+            let fv = tr_fres(tr_f0(m.ior), clamp(dot(n, v), 0.0, 1.0));
+            let response = m.color * ((1.0-m.metallic) * (1.0-m.translucency) * (1.0-fv) / 3.14159265);
+            let coat_pass = tr_film_pass(m, max(dot(n,v), 0.0), 0.67);
+            let caustic = response * coat_pass * p.sun_color * tr_irradiance(s.pos, ng, hit.obj);
+            light += tr_clamp(thr * caustic, depth, p);
+        }
+
         // The sun, sampled directly.
         let ls = tr_cone(sun, cos_max, tr_pair(dim, rng));
         let e = tr_eval(m, n, v, ls);
         if (e.pdf > 0.0 && (dot(ng, ls) > 0.0 || m.translucency > 0.0) && tr_max3(p.sun_color) > 0.0 && lit) {
             let start = s.pos + ng * eps * sign(dot(ng, ls));
-            let reach = tr_shadow(start, ls, 1e30, p) * tr_fog_through(start, ls, 1e30, rng, time, p);
+            let reach = tr_shadow(start, ls, 1e30, p, time, diffuse_receiver) * tr_fog_through(start, ls, 1e30, rng, time, p);
             var w = 1.0 / (1.0 + e.pdf * e.pdf * omega * omega);
             if (stop) { w = 1.0; }
-            let add = tr_clamp(thr * e.f * p.sun_color * reach * w, depth, p);
+            let add = tr_clamp(thr * e.f * p.sun_color * tr_sun_power * reach * w, depth, p);
             light += add;
             if (depth == 0) { other0 += add * tr_highlight_share(e); }
         }
@@ -1592,8 +1957,13 @@ fn tr_trace_band(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p
             rest_other = !next.diffuse;
         }
         if (!next.ok) { break; }
+        if (!next.delta) {
+            from_diffuse = diffuse_receiver && next.diffuse;
+            photon_path = false;
+        }
         if (next.delta && dot(next.dir, ng) < 0.0 && hit.obj >= 0) {
-            if (entering && layers < 4) {
+            photon_path = from_diffuse;
+            if (entering && layers < 8) {
                 outer[layers] = medium;
                 medium = vec4f(max(m.absorption, vec3f(0.0)), max(m.ior, 1e-4));
                 layers += 1;
@@ -1778,61 +2148,18 @@ fn tr_nearest_light(o: vec3f, d: vec3f, p: Params) -> TrHit {
     return lh;
 }
 
-/// Does anything that is not a light-giving object (or the floor) lie along o→d before tmax?
-/// Stops at the first thing it finds, unlike tr_scene, which must find the nearest.
-fn tr_blocked(o: vec3f, d: vec3f, tmax: f32, p: Params) -> bool {
-    let count = i32(arrayLength(&tr_objects));
-    for (var i = i32(p.lights); i < count; i++) {
-        if (tr_objects[i].visible < 0.5) { continue; }
-        var ro = o - (tr_objects[i].position.xyz + tr_objects[i].offset.xyz);
-        var rd = d;
-        let rot = tr_objects[i].rotate.xyz;
-        if (any(rot != vec3f(0.0))) {
-            let m = transpose(tr_rotation(rot));
-            ro = m * ro;
-            rd = m * rd;
-        }
-        let s = tr_scale(i);
-        ro = ro / s;
-        rd = rd / s;
-        if (tr_box(tr_objects[i].lo.xyz, tr_objects[i].hi.xyz, ro, 1.0 / rd, tmax) >= 1e30) { continue; }
-        if (tr_mesh(u32(tr_objects[i].node), u32(tr_objects[i].tri), ro, rd, tmax, true).x > 0.0) { return true; }
-    }
-    if (p.floor_mode > 0.5 && d.y < -1e-6 && o.y > 0.0) {
-        let t = -o.y / d.y;
-        if (t < tmax && distance((o + d * t).xz, p.floor_center.xz) < p.floor_radius * 5.5) { return true; }
-    }
-    return false;
-}
-
-/// How much light gets from o along d (0 = blocked). Glass tints instead of blocking.
-fn tr_shadow(o: vec3f, d: vec3f, tmax: f32, p: Params) -> vec3f {
-    var through = vec3f(1.0);
-    let count = i32(arrayLength(&tr_objects));
-    for (var i = 0; i < count; i++) {
-        if (tr_objects[i].visible < 0.5 || tr_objects[i].shadow < 0.5) { continue; }
-        var ro = o - (tr_objects[i].position.xyz + tr_objects[i].offset.xyz);
-        var rd = d;
-        let rot = tr_objects[i].rotate.xyz;
-        if (any(rot != vec3f(0.0))) {
-            let m = transpose(tr_rotation(rot));
-            ro = m * ro;
-            rd = m * rd;
-        }
-        let s = tr_scale(i);
-        ro = ro / s;
-        rd = rd / s;
-        if (tr_box(tr_objects[i].lo.xyz, tr_objects[i].hi.xyz, ro, 1.0 / rd, tmax) >= 1e30) { continue; }
-        let h = tr_mesh(u32(tr_objects[i].node), u32(tr_objects[i].tri), ro, rd, tmax, true);
-        if (h.x > 0.0) {
-            let glass = tr_objects[i].transmission * (1.0 - tr_objects[i].metallic);
-            // Glass tints; a thin translucent sheet lets its share through, colored; anything else blocks.
-            let thin = tr_objects[i].translucency * (1.0 - tr_objects[i].metallic);
-            if (glass < 0.5 && thin <= 0.0) { return vec3f(0.0); }
-            through *= tr_objects[i].color.rgb * select(thin, glass, glass >= 0.5);
+/// Nearest shadow caster, skipping invisible meshes and non-casting lights.
+fn tr_shadow_hit(o: vec3f, d: vec3f, tmax: f32, any_hit: bool) -> TrHit {
+    var result = TrHit(tmax, -1, 0u, vec2f(0.0));
+    for (var i = 0; i < i32(arrayLength(&tr_objects)); i++) {
+        if (tr_objects[i].shadow < 0.5) { continue; }
+        let h = tr_object(i, o, d, result.t);
+        if (h.obj >= 0) {
+            if (any_hit) { return h; }
+            result = h;
         }
     }
-    return through;
+    return result;
 }
 
 `;
@@ -1870,40 +2197,212 @@ fn tr_nearest_light(o: vec3f, d: vec3f, p: Params) -> TrHit {
     return tr_query(o, d, 1e30, 2u, RAY_FLAG_NONE);
 }
 
-/// Does anything that is not a light-giving object (or the floor) lie along o→d before tmax?
-fn tr_blocked(o: vec3f, d: vec3f, tmax: f32, p: Params) -> bool {
-    if (tr_query(o, d, tmax, 4u, RAY_FLAG_TERMINATE_ON_FIRST_HIT).obj >= 0) { return true; }
-    if (p.floor_mode > 0.5 && d.y < -1e-6 && o.y > 0.0) {
-        let t = -o.y / d.y;
-        if (t < tmax && distance((o + d * t).xz, p.floor_center.xz) < p.floor_radius * 5.5) { return true; }
-    }
-    return false;
+fn tr_shadow_hit(o: vec3f, d: vec3f, tmax: f32, any_hit: bool) -> TrHit {
+    return tr_query(o, d, tmax, 8u, select(RAY_FLAG_NONE, RAY_FLAG_TERMINATE_ON_FIRST_HIT, any_hit));
 }
 
-/// How much light gets from o along d (0 = blocked). Glass tints instead of blocking.
-fn tr_shadow(o: vec3f, d: vec3f, tmax: f32, p: Params) -> vec3f {
-    // No glass anywhere: the first thing in the way settles it.
-    if (!TR_GLASS) { return vec3f(select(1.0, 0.0, tr_query(o, d, tmax, 8u, RAY_FLAG_TERMINATE_ON_FIRST_HIT).obj >= 0)); }
-    // With glass: walk the surfaces in order; each glass object tints once, anything else blocks.
-    var through = vec3f(1.0);
-    var gone = 0.0;
-    var last = -1;
-    for (var k = 0; k < 24; k++) {
-        let h = tr_query(o + d * gone, d, tmax - gone, 8u, RAY_FLAG_NONE);
-        if (h.obj < 0) { break; }
-        let i = h.obj;
-        let glass = tr_objects[i].transmission * (1.0 - tr_objects[i].metallic);
-        let thin = tr_objects[i].translucency * (1.0 - tr_objects[i].metallic);
-        if (glass < 0.5 && thin <= 0.0) { return vec3f(0.0); }
-        // A sheet tints at every crossing (each leaf is its own surface); a glass object once.
-        if (glass < 0.5) { through *= tr_objects[i].color.rgb * thin; } else if (i != last) { through *= tr_objects[i].color.rgb * glass; }
-        last = i;
-        gone += h.t + 1e-4 * (1.0 + gone + h.t);
-        if (gone >= tmax) { break; }
+`;
+
+// Sunlight that passes through dielectric surfaces can concentrate far away
+// from the straight shadow. Store its irradiance on world-space receiver
+// planes, independent of the camera, so mirrors and glass see the same pool.
+const PHOTON_GRID = `
+// Quantize a surface by dominant projection. At each of the four projected
+// nodes evaluate depth on the tangent plane. This keeps tilted flat surfaces
+// continuous across depth slices. Include the mesh and side in the key.
+struct TrGrid {
+    keys: vec4u,
+    weights: vec4f,
+    cosine: f32,
+}
+fn tr_grid(pos: vec3f, normal: vec3f, obj: i32) -> TrGrid {
+    var x = pos / TR_PITCH;
+    var n = normal;
+    var axis = 0u;
+    if (abs(n.y) > abs(n.z) && abs(n.y) > abs(n.x)) {
+        axis = 1u; n = n.xzy; x = x.xzy;
+    } else if (abs(n.x) > abs(n.z)) {
+        axis = 2u; n = n.yzx; x = x.yzx;
     }
-    return through;
+    let base = hash_u32(bitcast<u32>(obj) ^ ((axis + select(0u, 3u, n.z < 0.0)) * 309981177u));
+    let origin = floor(x.xy);
+    let f = fract(x.xy);
+    var grid: TrGrid;
+    grid.cosine = abs(n.z);
+    for (var j = 0u; j < 4u; j++) {
+        let corner = vec2f(f32(j&1u), f32(j>>1u));
+        let coeff = vec2f(1.0) - abs(corner-f);
+        grid.weights[j] = coeff.x * coeff.y;
+        let depth = x.z - dot(corner-f, n.xy) / n.z;
+        let q = bitcast<vec3u>(vec3i(vec3f(origin + corner, floor(depth*0.5 + 0.5))));
+        // Hash each signed coordinate before combining. XOR of odd multiples
+        // aliases (i,j) and (-i,-j) at mirrored nodes near the origin.
+        let key = hash_u32(base ^ hash_u32(q.x ^ hash_u32(q.y ^ hash_u32(q.z))));
+        grid.keys[j] = max(1u, key);
+    }
+    return grid;
+}
+`;
+
+const PHOTON_CLEAR = `
+var<storage, read_write> tr_flux: array<atomic<u32>>;
+fn step(i: u32) {
+    for (var j = 0u; j < 4u; j++) { atomicStore(&tr_flux[i*4u+j], 0u); }
+}`;
+
+const PHOTON_READ = `
+var<storage, read> tr_flux: array<u32>;
+fn tr_irradiance(pos: vec3f, normal: vec3f, obj: i32) -> vec3f {
+    let grid = tr_grid(pos, normal, obj);
+    var total = vec3f(0.0);
+    for (var j = 0u; j < 4u; j++) {
+        let key = grid.keys[j];
+        for (var k = 0u; k < 8u; k++) {
+            let at = 4u * ((key + k) % TR_BUCKETS);
+            let found = tr_flux[at];
+            if (found == 0u) { break; }
+            if (found == key) {
+                total += grid.weights[j] * vec3f(f32(tr_flux[at+1u]), f32(tr_flux[at+2u]), f32(tr_flux[at+3u]));
+                break;
+            }
+        }
+    }
+    return total / 16384.0;
+}
+`;
+
+const PHOTON_FILL = `
+var<storage, read> tr_casters: array<f32>;
+var<storage, read_write> tr_flux: array<atomic<u32>>;
+
+fn tr_deposit(pos: vec3f, normal: vec3f, obj: i32, energy: vec3f, rng: ptr<function, u32>) {
+    let grid = tr_grid(pos, normal, obj);
+    // Photons arrive with flux. Divide by surface area (a tilted surface
+    // covers less area in projection). Stochastic rounding retains dim flux.
+    let density = energy * (grid.cosine / (TR_PITCH * TR_PITCH));
+    for (var j = 0u; j < 4u; j++) {
+        let key = grid.keys[j];
+        let level = min(density * grid.weights[j], vec3f(1024.0));
+        let q = vec3u(level * 16384.0 + vec3f(tr_rand(rng)));
+        if (all(q == vec3u(0u))) { continue; }
+        for (var k = 0u; k < 8u; k++) {
+            let at = ((key + k) % TR_BUCKETS) * 4u;
+            let r = atomicCompareExchangeWeak(&tr_flux[at], 0u, key);
+            if (r.exchanged || r.old_value == key) {
+                atomicAdd(&tr_flux[at + 1u], q.x);
+                atomicAdd(&tr_flux[at + 2u], q.y);
+                atomicAdd(&tr_flux[at + 3u], q.z);
+                break;
+            }
+        }
+    }
 }
 
+// One parallel beam per source plane sample. A photon can belong only to
+// the first sunlit caster in its path. This rule also covers nested glass.
+fn tr_shoot(i: u32, time: f32, p: Params) {
+    if (tr_max3(p.sun_color) <= 0.0) { return; }
+    let count = arrayLength(&tr_casters);
+    let slot = i % count;
+    let shots = 1u + (TR_SHOTS - 1u - slot) / count;
+    let index = i32(tr_casters[slot]);
+    if (tr_objects[index].visible < 0.5) { return; }
+    let ball = tr_ball(index);
+    if (ball.w <= 0.0) { return; }
+    // Reuse source-plane samples each frame to avoid distracting shimmer.
+    let seed = hash_u32(slot + 707u);
+    let disk = tr_disk(tr_spread(i / count, shots, seed));
+    let pair = tr_spread(i / count, shots, seed ^ 0x6d237aceu);
+    let sun = tr_cone(normalize(p.sun_dir), cos(radians(max(p.sun_angle, 0.05))), pair);
+    let origin = ball.xyz + tr_basis(sun) * vec3f(disk*ball.w, ball.w + 2.0*tr_ray_bias(ball.xyz, ball.w));
+    if (tr_shadow_hit(origin, sun, 1e30, true).obj >= 0) { return; }
+    let first = tr_scene(origin, -sun, 2.01 * ball.w + 0.001, p);
+    if (first.obj != index) { return; }
+    camera_eye = origin;
+    tr_waves = tr_wavelengths(tr_jitter(i, seed));
+    let spectral_power = tr_illuminant(tr_waves);
+    // Each beam carries its area of the projected disk. The sun color,
+    // already integrated over its angular extent, is applied at lookup.
+    let area = 3.14159265 * ball.w * ball.w / f32(shots);
+    let bands = select(1u, 3u, TR_DISPERSE);
+    for (var band = 0u; band < bands; band++) {
+        var rng = hash_u32(i * 977u + 31337u);
+        tr_nm = tr_waves[band];
+        var power = vec3f(area);
+        if (TR_DISPERSE) { power = vec3f(0.0); power[band] = area; }
+        power *= spectral_power;
+        var medium = vec4f(0.0, 0.0, 0.0, 1.0);
+        var outer: array<vec4f, 8>;
+        var layers = 0;
+        var o = origin;
+        var d = -sun;
+        var h = first;
+        var crossed = false;
+        tr_travel = 0.0;
+        tr_cone_spread = 0.0;
+        tr_photon_width = sqrt(area);
+        for (var depth = 0; depth < 24; depth++) {
+            if (depth > 0) {
+                h = tr_scene(o, d, 1e30, p);
+                if (h.obj == -1) { break; }
+            }
+            if (layers > 0) {
+                power *= exp(-medium.rgb * h.t);
+            } else if (p.fog_density > 0.0) {
+                if (depth == 0) {
+                    power *= tr_fog_through(o + d*h.t, -d, 1e30, &rng, time, p);
+                } else {
+                    power *= tr_fog_through(o, d, h.t, &rng, time, p);
+                }
+            }
+            let s = tr_surface(h, o, d, time, p);
+            let m = s.mat;
+            let entering = dot(s.ng, d) < 0.0;
+            let ng = select(-s.ng, s.ng, entering);
+            if (m.transmission <= 0.0 || h.obj < 0) {
+                if (crossed && m.metallic < 1.0) { tr_deposit(s.pos, ng, h.obj, power, &rng); }
+                break;
+            }
+            let index_at = tr_index_at(m.ior, m.abbe, tr_waves[band]);
+            var eta = medium.a / index_at;
+            if (!entering) {
+                if (layers == 0) { break; }
+                eta = medium.a / outer[layers-1].a;
+            }
+            var n = select(-m.normal, m.normal, dot(m.normal, ng) >= 0.0);
+            if (dot(n, d) >= -1e-4) { n = ng; }
+            if (m.roughness > 0.0001) {
+                let basis = sw_spec_frame(n, m.tangent);
+                let axes = sw_spec_axes(max(m.roughness*m.roughness, 0.0001), m.anisotropy);
+                n = basis * tr_vndf(transpose(basis) * (-d), axes, vec2f(tr_rand(&rng), tr_rand(&rng)));
+            }
+            let transmitted = refract(d, n, eta);
+            let eps = tr_ray_bias(s.pos, h.t);
+            if (dot(transmitted, transmitted) < 0.5) {
+                d = reflect(d, n);
+                if (dot(d, ng) <= 0.0) { break; }
+                o = s.pos + ng*eps;
+                continue;
+            }
+            if (dot(transmitted, ng) >= 0.0) { break; }
+            let fresnel = tr_fresnel(clamp(-dot(d,n), 0.00001, 1.0), eta);
+            power *= m.color * ((1.0-fresnel) * (1.0-m.metallic) * m.transmission);
+            if (tr_max3(power) < area * 1e-5) { break; }
+            if (entering) {
+                if (layers == 8) { break; }
+                outer[layers] = medium;
+                layers++;
+                medium = vec4f(max(vec3f(0.0), m.absorption), index_at);
+            } else {
+                layers--;
+                medium = outer[layers];
+            }
+            crossed = true;
+            o = s.pos - ng*eps;
+            d = normalize(transmitted);
+        }
+    }
+}
 `;
 
 /** How many times the measured grain two neighbors may differ by and still be averaged (first pass). */
@@ -2034,7 +2533,7 @@ fn tr_tint_of(hit: TrHit, o: vec3f, d: vec3f, time: f32, p: Params) -> vec4f {
         let ls = tr_cone(normalize(p.sun_dir), cos(radians(max(p.sun_angle, 0.05))), vec2f(radial, spin));
         let eps = 2e-4 * (1.0 + hit.t);
         let start = s.pos + s.ng * eps * sign(dot(ls, s.ng));
-        visibility = clamp(luma(tr_shadow(start, ls, 1e30, p)), 0.0, 1.0);
+        visibility = clamp(luma(tr_shadow(start, ls, 1e30, p, time, false)), 0.0, 1.0);
     }
     return vec4f(tint, visibility);
 }
@@ -2575,12 +3074,14 @@ struct Params { step: f32, reach: f32 }
 var src: texture_2d<f32>;
 var guide: texture_2d<f32>;
 var noise: texture_2d<f32>;
+var object_ids: texture_2d<f32>;
 fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
     let size = vec2i(textureDimensions(src));
     let px = vec2i(uv * vec2f(size));
     let c0 = texel(src, px);
     let g0 = texel(guide, px);
-    let l0 = luma(c0.rgb) + c0.a;
+    let id = texel(object_ids, px).a;
+    let l0 = luma(c0.rgb);
     let allowed = p.reach * texel(noise, px).r + 1e-5;
     var k = array<f32, 3>(0.375, 0.25, 0.0625);
     var sum = vec4f(0.0);
@@ -2600,7 +3101,15 @@ fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
                 w *= pow(max(dot(g0.xyz, g.xyz), 0.0), 48.0);
                 w *= exp(-abs(g0.a - g.a) / (0.04 * g0.a + 1e-4));
             }
-            w *= exp(-abs(luma(c.rgb) + c.a - l0) / allowed);
+            // Never blend independent objects just because their faces
+            // line up. Separate RGB and coverage edges. The chromatic term
+            // keeps iso-luminant spectral fringes and colored glass intact.
+            if (abs(texel(object_ids, q).a - id) > 0.5) { continue; }
+            let delta = c.rgb-c0.rgb;
+            let l = luma(c.rgb)-l0;
+            let chroma = luma(abs(delta-vec3f(l)));
+            let diff = abs(l) + 0.45*chroma + abs(c.a-c0.a);
+            w *= exp(-diff / allowed);
             sum += c * w;
             total += w;
         }
@@ -2751,6 +3260,82 @@ function groupsOf(rows: Record<string, Signal>[], lists: number[][]): LiveGroup[
   });
 }
 
+// Compile a piecewise-linear spectral power function and sample each
+// channel's normalized response by inverting its piecewise-quadratic CDF.
+// Knots are allowed at nonuniform wavelengths. All values are linear.
+function spectralSource(response?: SensorResponse, sun?: Spectrum): string {
+  const check = (points: Spectrum, field: string) => {
+    if (!Array.isArray(points) || points.length < 2 || points.length > 512) {
+      throw new Error(field + " requires 2 to 512 [wavelengthNm,value] pairs");
+    }
+    let last = 0, peak = 0;
+    for (const point of points) {
+      if (!Array.isArray(point) || point.length !== 2 || !(point[0] >= 250 && point[0] <= 2500) ||
+          !(Math.fround(point[0]) > last) || !(point[1] >= 0 && point[1] <= 1e9) ||
+          !Number.isFinite(point[0]) || !Number.isFinite(point[1])) {
+        throw new Error(field + " requires increasing wavelengths in 250..2500 nm and linear values in 0..1e9");
+      }
+      peak = Math.max(peak, point[1]);
+      last = Math.fround(point[0]);
+    }
+    if (peak < 1e-20) throw new Error(field + " requires a nonzero response (peak at least 1e-20)");
+  };
+  const f = (x: number) => Math.fround(x).toExponential(9);
+  const curve = (points: Spectrum, channel: string) => {
+    check(points, "sensorResponse." + channel);
+    let total = 0;
+    const area = points.map(([nm, y], i) => {
+      if (i) total += (nm - points[i - 1][0]) * (y + points[i - 1][1]) * 0.5;
+      return total;
+    });
+    const table = points.map(([nm, y], i) => `vec3f(${f(nm)},${f(y / total)},${f(area[i] / total)})`);
+    return `
+fn tr_sample_${channel}(u: f32) -> f32 {
+    let knots = array<vec3f, ${points.length}>(${table.join(",")});
+    var left = 0u;
+    var right = ${points.length - 1}u;
+    while (right - left > 1u) {
+        let mid = (left + right) / 2u;
+        if (u < knots[mid].z) { right = mid; } else { left = mid; }
+    }
+    let a = knots[left];
+    let b = knots[right];
+    let area = max(u - a.z, 0.0) / (b.x - a.x);
+    let d = sqrt(max(0.0, a.y*a.y + 2.0*(b.y-a.y)*area));
+    let t = min(1.0, 2.0*area / max(1e-30, a.y+d));
+    return mix(a.x,b.x,t);
+}`;
+  };
+  let shader = response
+    ? [curve(response.red, "red"), curve(response.green, "green"), curve(response.blue, "blue")].join("\n") +
+      "\nfn tr_wavelengths(u: f32) -> vec3f {return vec3f(tr_sample_red(u),tr_sample_green(u),tr_sample_blue(u));}\n"
+    : `fn tr_wavelengths(u: f32) -> vec3f {
+    return vec3f(tr_sensor(u,540.0,610.0,695.0), tr_sensor(u,470.0,550.0,605.0),
+                 tr_sensor(u,395.0,460.0,525.0));
+}\n`;
+  if (!sun) return shader + "fn tr_illuminant(nm: vec3f) -> vec3f { return vec3f(1.0); }\n";
+  check(sun, "sun.spectrum");
+  const knots = sun.map(([nm, y]) => `vec2f(${f(nm)},${f(y)})`);
+  shader += `
+fn tr_illuminant(nm: vec3f) -> vec3f {
+    let knots = array<vec2f, ${sun.length}>(${knots.join(",")});
+    var power = vec3f(0.0);
+    for (var band = 0u; band < 3u; band++) {
+        var left = 0u;
+        var right = ${sun.length - 1}u;
+        while (right - left > 1u) {
+            let mid = (left + right) / 2u;
+            if (nm[band] < knots[mid].x) { right = mid; } else { left = mid; }
+        }
+        let a = knots[left];
+        let b = knots[right];
+        power[band] = mix(a.y,b.y,clamp((nm[band]-a.x)/(b.x-a.x),0.,1.));
+    }
+    return power;
+}\n`;
+  return shader;
+}
+
 /** Build the nodes that path-trace a scene. */
 export function pathtrace(setup: TraceSetup): TraceResult {
   const { id } = setup;
@@ -2785,10 +3370,26 @@ export function pathtrace(setup: TraceSetup): TraceResult {
   const fogCode = setup.fog?.shader?.code;
   // Glass (anything that may let light through) makes shadow rays walk every surface in order.
   const hard = hardwareRays();
-  const glass = items.some((it) => typeof it.transmission !== "number" || it.transmission > 0 || (it.translucency !== undefined && (typeof it.translucency !== "number" || it.translucency > 0)));
+  const refracting = (it: TraceItem) => typeof it.transmission !== "number" || it.transmission > 0 || /\.transmission\s*[-+*\/]?=/.test(it.shader ?? "");
+  const subsurface = (it: TraceItem) => /\.(?:scattering|coefficientWalk)\b/.test(it.shader ?? "");
+  const passesLight = (it: TraceItem) => refracting(it) || subsurface(it) || (it.translucency !== undefined && (typeof it.translucency !== "number" || it.translucency > 0)) || /\.translucency\s*[-+*\/]?=/.test(it.shader ?? "");
+  const glass = items.some(passesLight);
+  const caster = (it: TraceItem) => it.castShadow && refracting(it);
+  const caustics = items.some(caster) ? setup.caustics : undefined;
+  const shots = caustics?.photons ?? 262144;
+  const buckets = shots > 524288 ? 1048576 : 524288;
+  if (caustics) {
+    if (!(caustics.radius >= 0.00001 && caustics.radius <= 10000)) throw new Error("caustics.radius must be 0.00001 to 10000 meters");
+    if (!(Number.isInteger(shots) && shots >= 1024 && shots <= 2097152)) throw new Error("caustics.photons must be an integer in 1024..2097152");
+    const count = items.filter(caster).length;
+    if (count > shots) throw new Error(`caustics: ${count} potential glass casters. Set photons to at least ${count}.`);
+  }
+  const disperse = hookCodes.some(s => /\bsw_wavelength\s*\(|\.abbe\s*=\s*(?!\s*mix\()/.test(s));
+  const wave = disperse || !!setup.sunSpectrum || hookCodes.some(s => /\bsw_wavelengths\s*\(|\.filmNm\s*=\s*(?!\s*mix\()/.test(s));
   let lib = (hard ? "enable wgpu_ray_query;\n" : "") + TRACE_WGSL
-    .replace("//GEOMETRY", hard ? `const TR_GLASS = ${glass};\n${GEOMETRY_HARD}` : GEOMETRY_SOFT)
-    .replace("//HOOKS", `const TR_DISPERSE = ${hookCodes.some(s => /\.abbe\s*=\s*(?!\s*mix\()/.test(s))};\n${hooks}`).replace("//FOGHOOK", fogCode && /\bfn\s+fog_density\s*\(/.test(fogCode) ? fogCode : DEFAULT_FOG);
+    .replace("//SPECTRAL", spectralSource(setup.sensorResponse, setup.sunSpectrum))
+    .replace("//GEOMETRY", `const TR_SOLID = ${items.some(subsurface)};\nconst TR_GLASS = ${glass};\n` + (hard ? GEOMETRY_HARD : GEOMETRY_SOFT))
+    .replace("//HOOKS", `const TR_DISPERSE = ${disperse};\nconst TR_WAVE = ${wave};\n${hooks}`).replace("//FOGHOOK", fogCode && /\bfn\s+fog_density\s*\(/.test(fogCode) ? fogCode : DEFAULT_FOG);
   const cdf = setup.environment?.cdf;
   lib = lib.replace("//DIRECTION_SAMPLER", `const TR_PANORAMA = ${!!cdf};\n${cdf ? ENVIRONMENT_SAMPLER : ""}`);
   if (cdf) lib = lib.replace(/\/\/CDF/g, "");
@@ -2799,6 +3400,10 @@ export function pathtrace(setup: TraceSetup): TraceResult {
   // (Without ray-tracing hardware a walk costs far more: the first frame's extra walks are fewer,
   // so no single GPU job runs long.)
   const cells = `const TR_CELLS = ${CELLS}u;\nconst TR_WARM = ${hard ? WARM : 4}u;\nconst TR_FIRST_WALKS = ${hard ? 12 : 2};\nconst TR_ASPECT = ${(setup.size[0] / setup.size[1]).toFixed(6)};\n`;
+  const noGather = "const TR_PHOTONS = false;\nfn tr_irradiance(p: vec3f, n: vec3f, id: i32) -> vec3f { return vec3f(0.0); }\n";
+  const grid = caustics ? `const TR_PITCH = ${caustics.radius.toExponential(8)};\nconst TR_BUCKETS = ${buckets}u;\nconst TR_SHOTS = ${shots}u;\n` + PHOTON_GRID : "";
+  const shooting = caustics ? lib.replace("//CACHEDECL", cells).replace("//PHOTONS", noGather + grid) + PHOTON_FILL : "";
+  lib = lib.replace("//PHOTONS", caustics ? "const TR_PHOTONS = true;\n" + grid + PHOTON_READ : noGather);
   const reading = lib.replace("//CACHEDECL", `${cells}var<storage, read> tr_cache: array<u32>;`).replace("//CACHEREAD", CACHE_READ.replace(/CACHE\(([^)]*)\)/g, "tr_cache[$1]"));
   const filling = lib.replace("//CACHEDECL", `${cells}var<storage, read_write> tr_cache: array<atomic<u32>>;`).replace("//CACHEREAD", CACHE_READ.replace(/CACHE\(([^)]*)\)/g, "atomicLoad(&tr_cache[$1])"));
   lib = lib.replace("//CACHEDECL", cells);
@@ -2872,6 +3477,7 @@ export function pathtrace(setup: TraceSetup): TraceResult {
       lo: it.mesh.bounds[0].map((v) => v - (it.pad ?? 0)) as V3, hi: it.mesh.bounds[1].map((v) => v + (it.pad ?? 0)) as V3,
       metallic: it.metallic, roughness: it.roughness, transmission: it.transmission, ior: it.ior, translucency: it.translucency ?? 0, scatter: it.scatter ?? 0,
       node: m.node, tri: m.tri, hook: hookOf[n], shadow: it.castShadow ? 1 : 0,
+      passes_light: passesLight(it) ? 1 : 0,
       visible: d(it.visible), index: it.index, light: it.light ? 1 : 0,
     };
   };
@@ -2906,15 +3512,32 @@ export function pathtrace(setup: TraceSetup): TraceResult {
     sun_angle: setup.sunSize,
     floor_mode: setup.floor.mode, floor_color: setup.floor.color, floor_roughness: setup.floor.roughness, floor_metallic: setup.floor.metallic, floor_radius: setup.floor.radius, floor_center: setup.floor.center,
     fog_density: fog?.density ?? 0, fog_color: fog?.color ?? [0.92, 0.94, 0.97], fog_center: fog?.center ?? setup.sceneCenter,
-    fog_radius: fog?.radius ?? setup.sceneRadius * 3, fog_anisotropy: fog?.anisotropy ?? 0.3, fog_uniform: fogCode ? 0 : 1, watch_shadows: 0,
+    fog_radius: fog?.radius ?? setup.sceneRadius * 3, fog_anisotropy: Math.min(0.999, Math.max(-0.999, fog?.anisotropy ?? 0.3)), fog_uniform: fogCode ? 0 : 1, watch_shadows: 0,
     bounces: setup.bounces, clamp_indirect: setup.clamp, backdrop: setup.backdrop ? 1 : 0, seed: 0, pad: [0, 0],
     lights: items.filter((it) => it.light).length, shutter: setup.shutter, rolling_readout: setup.rollingReadout, readout_bands: setup.readoutBands,
     // (The cache: off except for the fast mode's light paths. Cells are 1/50 of the scene across.)
     cache: 0, cache_cell: Math.max(setup.sceneRadius / 50, 1e-3), cache_keep: 0,
     fresh: freshAt(setup.cuts ?? [], setup.fps),
   };
-  const bind = { tr_objects: objects, tr_tris: traced.tris, ...(hard ? { tr_world: objects } : { tr_nodes: traced.nodes }), ...(cdf ? { tr_cdf: cdf } : {}), ...(setup.environment ? { tr_envmap: setup.environment.map, tr_envsoft: setup.environment.soft } : {}), ...(setup.images ? { tr_images: setup.images } : {}) };
+  const baseBind = { tr_objects: objects, tr_tris: traced.tris, ...(hard ? { tr_world: objects } : { tr_nodes: traced.nodes }), ...(cdf ? { tr_cdf: cdf } : {}), ...(setup.environment ? { tr_envmap: setup.environment.map, tr_envsoft: setup.environment.soft } : {}), ...(setup.images ? { tr_images: setup.images } : {}) };
 
+  // Rebuild the receiver lattice each frame from its own live transforms,
+  // before any cached or uncached camera path. It carries no history.
+  let flux: Buf | undefined;
+  if (caustics) {
+    const sources = order.flatMap((n, row) => caster(items[n]) ? [row] : []);
+    const list = buffer(sources.length, { id: `${id}.photon-sources`, data: sources });
+    const gridBuffer = buffer(buckets * 4, { id: `${id}.photon-map` });
+    derive(() => {
+      compute(PHOTON_CLEAR, { id: `${id}.photon-clear`, bind: {tr_flux: gridBuffer}, count: buckets });
+      compute({ ...(setup.fog?.shader ?? {}), code: shooting } as Kernel, {
+        id: `${id}.photon-trace`, count: shots, step: "tr_shoot", params,
+        bind: { ...baseBind, tr_flux: gridBuffer, tr_casters: list },
+      });
+    });
+    flux = gridBuffer;
+  }
+  const bind = { ...baseBind, ...(flux ? { tr_flux: flux } : {}) };
   const scale = setup.resolution;
   const guide = image(kernel("guide"), { id: `${id}.guide`, params, bind, scale });
   const albedo = image(kernel("albedo"), { id: `${id}.albedo`, params, bind, scale });
@@ -2989,7 +3612,7 @@ export function pathtrace(setup: TraceSetup): TraceResult {
       : image(DENOISE_NOISE, { id: `${id}.${name}noise`, bind: { ...both, albedo: plain }, scale });
     let c = image(DENOISE_SPLIT, { id: `${id}.${name}denoise-in`, bind: { ...both, albedo: plain, noise }, scale });
     [1, 2, 4, 8].forEach((step, n) => {
-      c = image(DENOISE_PASS, { id: `${id}.${name}denoise${n + 1}`, bind: { src: c, guide, noise }, params: { step, reach: (REACH * strength) / (1 << n) }, scale });
+      c = image(DENOISE_PASS, { id: `${id}.${name}denoise${n + 1}`, bind: { src: c, guide, noise, object_ids: albedo }, params: { step, reach: (REACH * strength) / (1 << n) }, scale });
     });
     return setup.fast ? c : image(DENOISE_JOIN, { id: `${id}.denoised`, bind: { src: c, albedo }, scale });
   };

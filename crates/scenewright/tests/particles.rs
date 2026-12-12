@@ -114,13 +114,13 @@ fn budgets_and_inputs_are_validated_inside_script_runtime() {
 const base={duration:1,radius:0.04,rate:24,emitters:[{count:1,position:[0,1,0]}]};
 const bad=(fn,word)=>{let ok=false;try{fn()}catch(e){ok=String(e).includes(word)}check(ok,"expected rejection: "+word)};
 bad(()=>simulateParticles({...base,rate:0}),"rate");
-bad(()=>simulateParticles({...base,emitters:[{position:[0,0,0],count:2049}]}),"count");
+bad(()=>simulateParticles({...base,emitters:[{position:[0,0,0],count:32769}]}),"count");
 bad(()=>simulateParticles({...base,emitters:[{position:[0,0,0],count:6}],neighborLimit:2}),"neighborLimit");
-bad(()=>simulateParticles({...base,emitters:[{position:[0,0,0],count:600}],duration:50}),"sampled centers");
+bad(()=>simulateParticles({...base,emitters:[{position:[0,0,0],count:1700}],duration:50}),"sampled centers");
 bad(()=>simulateParticles({...base,colliders:[{kind:"plane",point:[0,0,0],normal:[0,0,0]}]}),"plane normal");
 bad(()=>simulateParticles({...base,fluid:{mass:1e6}}),"support");
 bad(()=>simulateParticles({...base,velocity:[0,0,0],wind:()=>[1,NaN,0]}),"wind");
-bad(()=>simulateParticles({...base,iterations:16,duration:100,emitters:[{position:[0,0,0],count:15}]}),"step budget");
+bad(()=>simulateParticles({...base,iterations:16,duration:100,emitters:[{position:[0,0,0],count:50}]}),"step budget");
 bad(()=>fluidSurface("liquid",simulateParticles(base),{origin:[0,0,0],size:[1,1],cells:[180,180]}),"point samples");
 export default [];
 "#,

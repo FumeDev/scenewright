@@ -5,6 +5,7 @@ use crate::graph::Signal;
 
 impl Object {
     pub(super) fn clear_samples(&mut self) {
+        self.clear_rig();
         if self.driven {
             for name in self.drivers.keys() {
                 match name.as_str() {

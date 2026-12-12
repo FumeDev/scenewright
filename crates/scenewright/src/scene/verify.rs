@@ -7,6 +7,7 @@ use super::{
     sequence::{self, Rig},
     Result, Scene, SceneError, V3,
 };
+mod simplex;
 mod visibility;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -66,6 +67,13 @@ pub struct Reference {
     pub samples: Option<u32>,
     pub weight: Option<f64>,
     pub max_rmse: f64,
+    /// Normalized top-left x, y, width, height.
+    pub region: Option<[f64; 4]>,
+    pub mask: Option<String>,
+    pub edge_weight: Option<f64>,
+    pub pyramid_levels: Option<u32>,
+    #[serde(default)]
+    pub linear: bool,
 }
 #[derive(Deserialize, Debug, Default)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -80,7 +88,16 @@ pub struct Spec {
     #[serde(default)]
     pub variables: Vec<Variable>,
     pub iterations: Option<usize>,
+    pub method: Option<Method>,
+    pub max_evaluations: Option<usize>,
 }
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Method {
+    Coordinate,
+    Simplex,
+}
+
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Measurement {
@@ -357,7 +374,17 @@ pub fn fit(
     spec: &Spec,
     mut compare: impl FnMut(&Scene, &Reference) -> Result<f64>,
 ) -> Result<Fit> {
-    let iterations = spec.iterations.unwrap_or(16);
+    let evaluations = spec.max_evaluations.unwrap_or(usize::MAX);
+    if evaluations == 0 {
+        return err("maxEvaluations must be at least 1");
+    }
+    let iterations = spec
+        .iterations
+        .unwrap_or(if matches!(spec.method, Some(Method::Simplex)) {
+            64
+        } else {
+            16
+        });
     if !(1..=512).contains(&iterations) || spec.variables.is_empty() || spec.variables.len() > 128 {
         return err("fit needs 1 to 128 variables and 1 to 512 iterations");
     }
@@ -389,6 +416,49 @@ pub fn fit(
         ops,
         report,
     };
+    if matches!(spec.method, Some(Method::Simplex)) {
+        let vars = &spec.variables;
+        let start: Vec<_> = vars
+            .iter()
+            .map(|v| {
+                (best.ops.pointer(&v.pointer).unwrap().as_f64().unwrap() - v.min) / (v.max - v.min)
+            })
+            .collect();
+        let mut cache = std::collections::HashMap::<Vec<u64>, f64>::new();
+        cache.insert(
+            start.iter().map(|x| x.to_bits()).collect(),
+            best.initial_loss,
+        );
+        simplex::search(start, best.initial_loss, iterations, |values| {
+            if best.report.passed || best.evaluations + best.rejected >= evaluations {
+                return Ok(None);
+            }
+            let key: Vec<_> = values.iter().map(|v| v.to_bits()).collect();
+            if let Some(score) = cache.get(&key) {
+                return Ok(Some(*score));
+            }
+            let mut candidate = best.ops.clone();
+            for (v, x) in vars.iter().zip(values) {
+                let value = (v.min + x * (v.max - v.min)).clamp(v.min, v.max);
+                *candidate.pointer_mut(&v.pointer).unwrap() = Value::from(value);
+            }
+            let Ok(a) = apply(s, candidate.as_array().unwrap()) else {
+                best.rejected += 1;
+                cache.insert(key, f64::INFINITY);
+                return Ok(Some(f64::INFINITY));
+            };
+            best.evaluations += 1;
+            let m = verify(&a.scene, &a.resolved, spec, &mut compare)?;
+            let loss = m.loss;
+            cache.insert(key, loss);
+            if loss < best.report.loss {
+                best.ops = candidate;
+                best.report = m;
+            }
+            Ok(Some(loss))
+        })?;
+        return Ok(best);
+    }
     for _ in 0..iterations {
         for (var, step) in spec.variables.iter().zip(&mut steps) {
             if best.report.passed {
@@ -397,6 +467,9 @@ pub fn fit(
             let x = best.ops.pointer(&var.pointer).unwrap().as_f64().unwrap();
             let loss = best.report.loss;
             for sign in [-1., 1.] {
+                if best.evaluations + best.rejected >= evaluations {
+                    return Ok(best);
+                }
                 let next = (x + sign * *step).clamp(var.min, var.max);
                 if next == x {
                     continue;

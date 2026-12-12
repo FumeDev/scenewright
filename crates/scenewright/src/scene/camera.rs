@@ -174,8 +174,8 @@ impl<'a> Subject<'a> {
             let shape = s.objects[path].shape.as_ref()?;
             let w = world_at(s, r, path, t);
             let b = match (&s.objects[path].deform, &s.objects[path].skin) {
-                (Some(d), _) => d.bounds(shape, &w, t)?,
-                (_, Some(skin)) => skin.bounds(shape, r.nodes[path].shape_size?, &w, t)?,
+                (deform, Some(skin)) => skin.bounds(shape, r.nodes[path].shape_size?, &w, t, deform.as_ref())?,
+                (Some(d), None) => d.bounds(shape, &w, t)?,
                 _ => shape_box(shape, r.nodes[path].shape_size?, &w),
             };
             bounds = Some(bounds.map_or(b, |prev| prev.join(&b)));

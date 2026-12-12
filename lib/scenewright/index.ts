@@ -924,6 +924,15 @@ export function picture(src: string, options: { id?: string; when?: [number, num
   return { id, kind: "picture", size: [info.width, info.height] };
 }
 
+/** @internal Resident virtual pages and their address table are packed together by the native loader. */
+export function materialPages(pages: {src:string; data:boolean; udim?:number; maxSize?:number; priority?:number}[], id: string, budget?:number): Tex {
+  if (!pages.length) throw new Error("Empty material page set");
+  id = nodeId("picture", id);
+  nodes.push({id, kind:"picture", stack:stack(), t0:origin, when:whenOf(undefined), src:pages[0].src, pages, budget});
+  // Consumers use textureDimensions at draw time. The layout depends on the GPU.
+  return {id, kind:"picture", size:[1,1]};
+}
+
 export interface AudioOptions {
   /** When it starts, seconds in the current time scope. Default 0. */
   start?: number;

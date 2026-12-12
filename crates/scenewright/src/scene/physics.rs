@@ -128,6 +128,9 @@ pub struct Baked {
     pub resumed_at: f64,
     checkpoints: Vec<replay::Checkpoint>,
     identity: Option<u64>,
+    /// Jointly integrated surfaces live in the in-memory sample cache.
+    #[serde(skip)]
+    surfaces: cloth::Tracks,
     /// Things that could not take part, and why.
     pub notes: Vec<String>,
     pub seconds: f64,
@@ -1083,7 +1086,7 @@ fn simulate(scene: &Scene, resolved: &Resolved, until: f64, identity: Option<u64
     }
     // Everything else with a shape is in the way.
     for (name, obj) in &scene.objects {
-        // Deforming surfaces receive one-way contacts. Their rest poses
+        // Deforming surfaces resolve their own contacts. Their rest poses
         // must not leave invisible rigid obstacles in the world.
         if obj.cloth.is_some() || obj.deform.is_some() || obj.skin.is_some() {
             continue;
@@ -1127,6 +1130,7 @@ fn simulate(scene: &Scene, resolved: &Resolved, until: f64, identity: Option<u64
     sim.refresh_links();
     sim.release_due(0.);
     let n = (until * RATE).ceil() as usize;
+    let mut coupled = cloth::Coupled::new(&sim, n + 1);
     let mut samples = Vec::with_capacity(n + 1);
     let mut facts: Vec<Fact> = sim.bodies.iter().zip(&names).map(|(b, name)| Fact { path: name.clone(), mass: 1.0 / b.inv_mass, from: b.com0, ..Fact::default() }).collect();
     let pose = |b: &Body| -> [f64; 12] { [b.x[0], b.x[1], b.x[2], b.r[0][0], b.r[0][1], b.r[0][2], b.r[1][0], b.r[1][1], b.r[1][2], b.r[2][0], b.r[2][1], b.r[2][2]] };
@@ -1149,6 +1153,7 @@ fn simulate(scene: &Scene, resolved: &Resolved, until: f64, identity: Option<u64
         }
     }
     for k in start..=n {
+        coupled.save();
         samples.push(sim.bodies.iter().map(pose).collect::<Vec<_>>());
         if k == n || (k > 0 && k % interval == 0) {
             checkpoints.push(replay::Checkpoint::save(k, total_steps, drives.prefix(k as f64 / RATE), &sim, &facts));
@@ -1159,7 +1164,7 @@ fn simulate(scene: &Scene, resolved: &Resolved, until: f64, identity: Option<u64
         }
         // Steps short enough that nothing moves more than four millimeters between looks.
         let fastest = sim.bodies.iter().filter(|b| !b.frozen()).map(|b| len(b.v) + len(b.w) * b.reach + len(gravity) / RATE).fold(0.0, f64::max);
-        let min_steps = wp.substeps.unwrap_or(4);
+        let min_steps = wp.substeps.unwrap_or(4).max(coupled.min_steps);
         let max_steps = if wp.max_travel.is_some() { 256 } else { 64.max(min_steps) };
         let steps = ((fastest / wp.max_travel.unwrap_or(0.004) / RATE).ceil() as usize).clamp(min_steps, max_steps);
         let h = 1.0 / RATE / steps as f64;
@@ -1170,6 +1175,7 @@ fn simulate(scene: &Scene, resolved: &Resolved, until: f64, identity: Option<u64
                 let interval = if split < 16 && sim.next_release < t + remaining - 1e-10 { sim.next_release - t } else { remaining };
                 let dt = if sim.sweeps && split < 16 { sim.swept_interval(t, interval) } else { interval };
                 sim.step(t, dt);
+                coupled.advance(&mut sim, &mut facts, t, dt);
                 sim.release_due(t + dt);
                 total_steps += 1;
                 for (i, b) in sim.bodies.iter().enumerate() {
@@ -1219,7 +1225,8 @@ fn simulate(scene: &Scene, resolved: &Resolved, until: f64, identity: Option<u64
         (f.shake, f.shake_at, f.shake_for) = shaking(&samples, i, b.reach);
     }
     let com = sim.bodies.iter().map(|b| b.com0).collect();
-    Baked { until: n as f64 / RATE, bodies: names, com, samples, facts, notes, seconds: began.elapsed().as_secs_f64(),
+    let surfaces = coupled.finish(&mut notes);
+    Baked { until: n as f64 / RATE, bodies: names, com, samples, facts, surfaces, notes, seconds: began.elapsed().as_secs_f64(),
         joints: sim.joint_facts, steps: total_steps, resumed_at: start as f64 / RATE, checkpoints, identity }
 }
 

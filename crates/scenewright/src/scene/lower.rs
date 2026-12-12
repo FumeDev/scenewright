@@ -162,11 +162,16 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
         let shape_json = match shape {
             super::Shape::Model { src, height } => json!({ "kind": "model", "src": scene.dir.join(src).canonicalize().unwrap_or_else(|_| scene.dir.join(src)).to_string_lossy(), "height": height }),
             // The grid the document's own arithmetic measured the solid on, so both mesh it alike.
-            super::Shape::Solid { tree, cell } => json!({ "kind": "solid", "tree": tree, "cell": super::eval::solid_size(&tree.to_string(), *cell).map(|s| s.1).unwrap_or(0.005) }),
+            super::Shape::Solid { tree, cell } if m.displacement.is_none() => json!({ "kind": "solid", "tree": tree, "cell": super::eval::solid_size(&tree.to_string(), *cell).map(|s| s.1).unwrap_or(0.005) }),
             // Sheets and meshes are built here and handed over as triangles.
-            super::Shape::Sheet { .. } | super::Shape::Mesh { .. } | super::Shape::Tube { .. } | super::Shape::Isosurface { .. } | super::Shape::Loft { .. } | super::Shape::Cage(_) | super::Shape::Patch(_) | super::Shape::Sweep { .. } | super::Shape::Geometry { .. } => {
+            _ if m.displacement.is_some() || matches!(shape, super::Shape::Sheet { .. } | super::Shape::Mesh { .. } | super::Shape::Tube { .. } | super::Shape::Isosurface { .. } | super::Shape::Loft { .. } | super::Shape::Cage(_) | super::Shape::Patch(_) | super::Shape::Sweep { .. } | super::Shape::Geometry { .. }) => {
                 use base64::Engine as _;
-                let mut built = super::mesh::build(shape).map_err(super::SceneError)?.expect("a mesh shape");
+                // Keep authored normals and UVs on native meshes. Only shapes normally
+                // built in stage.ts need an equivalent triangle source for true relief.
+                let mut built = match super::mesh::build(shape).map_err(super::SceneError)? {
+                    Some(mesh) => mesh,
+                    None => std::sync::Arc::new(super::mesh::primitive_for_relief(shape).map_err(super::SceneError)?),
+                };
                 if let (Some(track), Some(levels)) = (&cloth, obj.cloth.as_ref().and_then(|c| c.subdivision).filter(|n| *n > 0)) {
                     let (refined, weights) = track.refine(&built, levels)?;
                     built = std::sync::Arc::new(refined);
@@ -184,11 +189,17 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
                         built = super::mesh::for_view(shape, pixels, built);
                     }
                 }
+                if m.displacement.is_some() {
+                    let view = super::micromesh::View{world:&node.world,camera:&detail_pose,height:size[1],
+                        fixed:view.rest || moving_camera || node.moves || obj.rows.is_some()};
+                    built=std::sync::Arc::new(super::micromesh::build(&built,&m,scene,view)
+                        .map_err(|e|super::SceneError(format!("{path}.displacement: {e}")))?);
+                }
                 let b64 = |bytes: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(bytes);
                 if !payloads.insert(built.key.clone()) {
-                    json!({"kind":"mesh","key":built.key})
+                    json!({"kind":"mesh","key":built.key,"preserveOrigin":m.displacement.is_some()})
                 } else {
-                    json!({ "kind": "mesh", "key": built.key, "vertices": b64(built.vertices.iter().flat_map(|v| v.to_le_bytes()).collect()), "indices": b64(built.indices.iter().flat_map(|v| v.to_le_bytes()).collect()) })
+                    json!({ "kind": "mesh", "key": built.key, "preserveOrigin":m.displacement.is_some(), "vertices": b64(built.vertices.iter().flat_map(|v| v.to_le_bytes()).collect()), "indices": b64(built.indices.iter().flat_map(|v| v.to_le_bytes()).collect()) })
                 }
             }
             other => serde_json::to_value(other).expect("serializable"),
@@ -284,7 +295,9 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
             out["clothStats"] = json!(track.stats);
             out["lint"] = json!(false);
         }
-        if let (false, Some(skin)) = (view.rest, &obj.skin) {
+        // Cloth used the skin as initial conditions and kinematic boundary
+        // pins. Its solved vertices already include the rig motion.
+        if let (false, Some(skin)) = (view.rest || obj.cloth.is_some(), &obj.skin) {
             if out.get("motion").is_none() {
                 return Err(super::SceneError(format!("{path}.skin: remove shear from the parent transform")));
             }
@@ -351,6 +364,9 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
         "denoiseStrength":render.denoise_strength,
         "adaptiveThreshold":render.adaptive_threshold,
         "indirectClamp":render.indirect_clamp,
+        "caustics":render.caustics,
+        "sensorResponse":render.sensor_response,
+        "textureBudgetMiB":render.texture_budget_mib,
         "shutter": shutter,
         "rollingReadout": readout,
         "readoutBands": c.readout_bands,

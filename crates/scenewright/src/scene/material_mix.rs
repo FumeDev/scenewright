@@ -88,9 +88,12 @@ impl Graph {
     }
     fn emit(&mut self, scene: &Scene, m: &Material) -> Result<usize> {
         if m.shader.is_some()
+            || m.displacement.is_some()
             || m.image.is_some()
             || m.textures.is_some()
             || m.scatter.is_some()
+            || m.channels.contains_key("scattering")
+            || m.channels.contains_key("scatterAnisotropy")
             || m.base.as_deref() == Some("glass")
             || m.transmission.is_some()
             || m.translucency.is_some()

@@ -541,6 +541,9 @@ pub fn describe_json(scene: &Scene, resolved: &Resolved) -> serde_json::Value {
                     "moves": n.moves,
                     "tags": obj.tags,
                 });
+            if let Some(summary) = &obj.rig_summary { facts["rig"] = summary.clone(); }
+            if let Some(mount) = &obj.joint { facts["joint"] = json!(mount)["name"].clone(); }
+            if obj.rig_bind.is_some() { facts["rigBind"] = json!(true); }
             if obj.cloth.is_some() {
                 // Only retain the endpoints here. The fixed solver clock
                 // covers the full interval at the same rate as a render.

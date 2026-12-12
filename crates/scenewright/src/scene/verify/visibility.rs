@@ -103,7 +103,7 @@ impl Source {
                 })
                 .collect()
         } else if let Some(skin) = &obj.skin {
-            let pose = skin.sampler(time);
+            let pose = skin.sampler(time, obj.shape.as_ref().unwrap(), base.center, obj.deform.as_ref());
             base.vertices
                 .chunks_exact(8)
                 .enumerate()

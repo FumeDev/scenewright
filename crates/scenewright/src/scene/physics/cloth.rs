@@ -1,11 +1,14 @@
 //! Mass-lumped triangle surfaces with stretch, bend, optional area and
-//! volume preservation, air loads, moving pins and one-way scene contacts.
+//! volume preservation, air loads, moving pins and optional two-way rigid contacts.
 //! Simulate in world meters. Move the sampled results back to mesh space
 //! only at the bridge to the renderer.
 use super::*;
 use crate::graph::Signal;
 use crate::scene::{err, eval::world_at, mesh, Result, SceneError};
 mod collision;
+mod coupled;
+mod solver;
+pub(super) use coupled::{Coupled, Tracks};
 mod project;
 mod smooth;
 use project::Topology;
@@ -27,6 +30,9 @@ pub struct Cloth {
     pub pins: Vec<Pin>,
     pub colliders: Option<Vec<String>>,
     pub self_collision: bool,
+    /// Project contacts and pin reactions against live rigid poses.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub two_way: bool,
     pub iterations: Option<usize>,
     pub substeps: Option<usize>,
     /// Render-only Loop subdivision after the particle solve.
@@ -37,6 +43,9 @@ pub struct Cloth {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Pin {
     pub target: Option<String>,
+    /// Drive selected particles from this surface's sampled bone palette.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skin: bool,
     pub vertices: Vec<usize>,
     pub edge: Option<String>,
     pub width: Option<f64>,
@@ -58,6 +67,11 @@ pub struct ClothFact {
     pub contact_corrections: usize,
     pub self_corrections: usize,
     pub steps: usize,
+    pub two_way: bool,
+    /// Net impulse delivered to simulated bodies, in world coordinates.
+    pub rigid_impulse_ns: V3,
+    pub pin_impulse_ns: f64,
+    pub contact_impulse_ns: f64,
 }
 
 pub struct ClothBake {
@@ -100,7 +114,8 @@ impl Cloth {
             if p.vertices.is_empty() == p.edge.is_none() {
                 return err(format!("{label}: specify either vertices or edge"));
             }
-            if p.width.is_some_and(|w| p.edge.is_none() || !(0.0..=1e6).contains(&w))
+            if p.width
+                .is_some_and(|w| p.edge.is_none() || !(0.0..=1e6).contains(&w))
                 || p.release.is_some_and(|t| !(0.0..=3600.).contains(&t))
             {
                 return err(format!("{label}: width needs an edge and a nonnegative distance, release needs seconds from 0 through 3600"));
@@ -114,12 +129,15 @@ impl Cloth {
                     "yMax" => (1, 1.),
                     "zMin" => (2, -1.),
                     "zMax" => (2, 1.),
-                    _ => {
-                        return err(format!("{label}.edge must be xMin, xMax, yMin, yMax, zMin or zMax in mesh space"))
-                    }
+                    _ => return err(format!(
+                        "{label}.edge must be xMin, xMax, yMin, yMax, zMin or zMax in mesh space"
+                    )),
                 };
-                let furthest =
-                    mesh.vertices.chunks_exact(8).map(|p| p[axis] as f64 * sign).fold(f64::NEG_INFINITY, f64::max);
+                let furthest = mesh
+                    .vertices
+                    .chunks_exact(8)
+                    .map(|p| p[axis] as f64 * sign)
+                    .fold(f64::NEG_INFINITY, f64::max);
                 for (v, &id) in mesh.vertices.chunks_exact(8).zip(map) {
                     if furthest - v[axis] as f64 * sign <= p.width.unwrap_or(0.) + 1e-7 {
                         ids.insert(id as usize);
@@ -128,13 +146,18 @@ impl Cloth {
             } else {
                 for &i in &p.vertices {
                     let Some(&id) = map.get(i) else {
-                        return err(format!("{label}: vertex index {i} is outside the mesh of {} vertices", map.len()));
+                        return err(format!(
+                            "{label}: vertex index {i} is outside the mesh of {} vertices",
+                            map.len()
+                        ));
                     };
                     ids.insert(id as usize);
                 }
             }
             if ids.iter().any(|&id| !claimed.insert(id)) {
-                return err(format!("{label}: another pin already controls one of its points"));
+                return err(format!(
+                    "{label}: another pin already controls one of its points"
+                ));
             }
             groups.push(ids.into_iter().collect());
         }
@@ -146,12 +169,19 @@ impl Cloth {
         if o.physics.is_some()
             || body_of(scene, path).is_some()
             || o.deform.is_some()
-            || o.skin.is_some()
             || o.instances.is_some()
         {
             return err(format!(
                 "{path}.cloth requires a single surface without a rigid body, instances or another deformation"
             ));
+        }
+        if self.pins.iter().any(|p| p.skin && p.target.is_some()) {
+            return err(format!(
+                "{path}.cloth: use either skin:true or target on a pin"
+            ));
+        }
+        if self.pins.iter().any(|p| p.skin) != o.skin.is_some() {
+            return err(format!("{path}.cloth: skin pins require a skin, rig or rigBind, and a skinned cloth needs at least one skin:true pin"));
         }
         for (name, x, lo, hi) in [
             ("density", self.density, 1e-5, 1e5),
@@ -171,14 +201,24 @@ impl Cloth {
         if self.iterations.is_some_and(|n| !(1..=64).contains(&n))
             || self.substeps.is_some_and(|n| !(1..=32).contains(&n))
         {
-            return err(format!("{path}.cloth needs 1 to 64 iterations and 1 to 32 substeps"));
+            return err(format!(
+                "{path}.cloth needs 1 to 64 iterations and 1 to 32 substeps"
+            ));
         }
-        for (label, s, n, max) in [("wind", &self.wind, 3, 300.), ("pressure", &self.pressure, 1, 1e6)] {
+        for (label, s, n, max) in [
+            ("wind", &self.wind, 3, 300.),
+            ("pressure", &self.pressure, 1, 1e6),
+        ] {
             if let Some(s) = s {
                 joints::check_input(&format!("{path}.cloth.{label}"), s, n, max)?;
             }
         }
-        for other in self.pins.iter().filter_map(|p| p.target.as_ref()).chain(self.colliders.iter().flatten()) {
+        for other in self
+            .pins
+            .iter()
+            .filter_map(|p| p.target.as_ref())
+            .chain(self.colliders.iter().flatten())
+        {
             if scene.object(other)?.cloth.is_some() {
                 return err(format!(
                     "{path}.cloth: {other} cannot be a pin target or collider because it also deforms"
@@ -187,13 +227,22 @@ impl Cloth {
         }
         let mesh = self.mesh(scene, path)?;
         let levels = self.subdivision.unwrap_or(0);
-        if levels > 2 || (levels > 0 && mesh.indices.len() / 3 * 4usize.pow(levels as u32) > 250_000) {
+        if levels > 2
+            || (levels > 0 && mesh.indices.len() / 3 * 4usize.pow(levels as u32) > 250_000)
+        {
             return err(format!(
                 "{path}.cloth.subdivision needs 0, 1 or 2 levels and at most 250000 resulting triangles"
             ));
         }
         let topology = Topology::make(path, self, &mesh, &Affine::IDENTITY)?;
         self.pin_groups(path, &mesh, &topology.map)?;
+        if self.two_way && has_bodies(scene) {
+            self.budget(
+                path,
+                topology.points.len(),
+                (scene.render.duration() * RATE).ceil() as usize + 1,
+            )?;
+        }
         self.budget(
             path,
             topology.points.len(),
@@ -218,7 +267,10 @@ fn load_surface(c: &Cloth, top: &Topology, x: &[V3], v: &[V3], t: f64, force: &m
         [a[0], a[1], a[2]]
     });
     let drag = c.drag.unwrap_or(1.);
-    let pressure = c.pressure.as_ref().map_or(0., |s| s.scalar(t) * top.rest_volume.signum());
+    let pressure = c
+        .pressure
+        .as_ref()
+        .map_or(0., |s| s.scalar(t) * top.rest_volume.signum());
     if drag == 0. && pressure == 0. {
         return;
     }
@@ -230,7 +282,10 @@ fn load_surface(c: &Cloth, top: &Topology, x: &[V3], v: &[V3], t: f64, force: &m
         }
         let speed = mul(add(add(v[i], v[j]), v[k]), 1. / 3.);
         let flow = dot(normal, sub(wind, speed)) / size;
-        let f = mul(normal, (pressure + 0.5 * 1.225 * drag * flow * flow.abs()) / 6.);
+        let f = mul(
+            normal,
+            (pressure + 0.5 * 1.225 * drag * flow * flow.abs()) / 6.,
+        );
         for ix in [i, j, k] {
             force[ix] = add(force[ix], f);
         }
@@ -238,100 +293,60 @@ fn load_surface(c: &Cloth, top: &Topology, x: &[V3], v: &[V3], t: f64, force: &m
 }
 
 /// Query the same sample tracks used by the renderers, without a GPU.
-pub fn cloth_track(scene: &Scene, resolved: &Resolved, path: &str, count: usize, rate: f64) -> Result<ClothBake> {
+pub fn cloth_track(
+    scene: &Scene,
+    resolved: &Resolved,
+    path: &str,
+    count: usize,
+    rate: f64,
+) -> Result<ClothBake> {
     let Some(c) = &scene.object(path)?.cloth else {
         return err(format!("{path} has no cloth"));
     };
     if !(rate.is_finite() && rate > 0.) || count == 0 || (count - 1) as f64 / rate > 3601. {
-        return err(format!("{path}.cloth: need positive fps and sample count for at most 3601 seconds"));
+        return err(format!(
+            "{path}.cloth: need positive fps and sample count for at most 3601 seconds"
+        ));
     }
-    let mesh = c.mesh(scene, path)?;
-    let world0 = world_at(scene, resolved, path, 0.);
-    let mut top = Topology::make(path, c, &mesh, &world0)?;
-    let n = top.points.len();
-    c.budget(path, n, count)?;
-    let pins = c.pin_groups(path, &mesh, &top.map)?;
-    let mut targets = Vec::new();
-    for p in &c.pins {
-        let name = p.target.as_deref().unwrap_or(path);
-        let inv = world_at(scene, resolved, name, 0.)
-            .inverse()
-            .ok_or_else(|| SceneError(format!("{path}.cloth pin {name} has zero scale")))?;
-        targets.push((name, inv));
+    if c.two_way && has_bodies(scene) {
+        let t = (count - 1) as f64 / rate;
+        let data = baked(scene, resolved, t)
+            .ok_or_else(|| SceneError(format!("{path}: missing rigid motion")))?;
+        let track = data
+            .surfaces
+            .get(path)
+            .ok_or_else(|| SceneError(format!("{path}: missing coupled cloth track")))?
+            .as_ref()
+            .map_err(|e| SceneError(e.clone()))?;
+        return track.sampled(scene, resolved, path, count, rate);
     }
-    let solid = c.pressure.is_some() || c.volume_compliance.is_some();
-    let mut stats = ClothFact {
-        path: path.into(),
-        particles: n,
-        triangles: top.triangles.len(),
-        stretch_edges: top.edges.len(),
-        bend_edges: top.hinges.len(),
-        total_mass: top.masses.iter().sum(),
-        start_volume: solid.then_some(top.rest_volume.abs()),
-        end_volume: solid.then_some(top.rest_volume.abs()),
-        ..Default::default()
-    };
-    let mut contacts = collision::Contacts::make(scene, resolved, c)?;
-    let mut x = top.points.clone();
-    let mut v = vec![[0.; 3]; n];
-    let mut previous = x.clone();
-    let mut force = vec![[0.; 3]; n];
-    let masses: Vec<_> = top.masses.iter().map(|m| 1. / m).collect();
-    let mut inverse = masses.clone();
-    let gravity = scene.world.physics.as_ref().and_then(|p| p.gravity).unwrap_or([0., -9.81, 0.]);
+    let mut solver = solver::Solver::new(scene, resolved, path, c, count, None)?;
+    let n = solver.x.len();
     let h = 1. / (RATE * c.substeps.unwrap_or(1) as f64);
-    let damping = (-h * c.damping.unwrap_or(0.2)).exp();
     let mut positions = Vec::with_capacity(count * n * 3);
     for k in 0..count {
         let time = k as f64 / rate;
-        while (stats.steps as f64) * h < time - 1e-10 {
-            let t = stats.steps as f64 * h;
-            previous.copy_from_slice(&x);
-            force.fill([0.; 3]);
-            inverse.copy_from_slice(&masses);
-            load_surface(c, &top, &x, &v, t, &mut force);
-            for i in 0..n {
-                let accel = add(gravity, mul(force[i], inverse[i]));
-                x[i] = add(x[i], mul(add(v[i], mul(accel, h)), h));
-            }
-            for ((p, group), (name, undo)) in c.pins.iter().zip(&pins).zip(&targets) {
-                if p.release.is_some_and(|end| t >= end) {
-                    continue;
-                }
-                let pose = world_at(scene, resolved, name, t + h).then(undo);
-                for &i in group {
-                    x[i] = pose.apply(top.points[i]);
-                    inverse[i] = 0.;
-                }
-            }
-            contacts.prepare(scene, resolved, t + h)?;
-            if c.self_collision {
-                contacts.prepare_self(&x, &top)?;
-            }
-            top.reset();
-            for _ in 0..c.iterations.unwrap_or(8) {
-                top.project(c, &mut x, &inverse, h);
-                contacts.project(&previous, &mut x, &inverse, &mut stats);
-            }
-            top.facts(&x, &mut stats);
-            for i in 0..n {
-                v[i] = mul(sub(x[i], previous[i]), damping / h);
-                if !v[i].iter().all(|v| v.is_finite() && v.abs() < 1e6) {
-                    return err(format!("{path}.cloth became unstable at {t:.5}s. Increase substeps or reduce the pressure or wind speed"));
-                }
-            }
-            stats.steps += 1;
+        while (solver.stats.steps as f64) * h < time - 1e-10 {
+            let t = solver.stats.steps as f64 * h;
+            solver.advance(scene, resolved, t, h, None)?;
         }
-        // Fixed simulation clock, independent of rendering rate. Interpolate
-        // the bracketing solve states when a requested frame lies between.
-        let f = (time / h + 1. - stats.steps as f64).clamp(0., 1.);
+        // Fixed simulation clock, independent of rendering rate.
+        let f = (time / h + 1. - solver.stats.steps as f64).clamp(0., 1.);
         let back = world_at(scene, resolved, path, time)
             .inverse()
             .ok_or_else(|| SceneError(format!("{path}.cloth cannot use zero scale at {time}s")))?;
         for i in 0..n {
-            let p = add(previous[i], mul(sub(x[i], previous[i]), f));
+            let p = add(
+                solver.previous[i],
+                mul(sub(solver.x[i], solver.previous[i]), f),
+            );
             positions.extend(back.apply(p).map(|a| a as f32));
         }
     }
-    Ok(ClothBake { stats, positions, map: top.map, rate })
+    Ok(ClothBake {
+        stats: solver.stats,
+        positions,
+        map: solver.top.map,
+        rate,
+    })
 }

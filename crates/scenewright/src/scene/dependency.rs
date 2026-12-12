@@ -33,6 +33,9 @@ fn material(m: &super::Material, refs: &mut Names) {
         }
         scan(&pair.weight, refs);
     }
+    if let Some(field)=m.displacement.as_ref().and_then(|d|d.field.as_ref()) {
+        scan(field,refs);
+    }
     for v in m.channels.values() {
         scan(v, refs)
     }
@@ -83,7 +86,7 @@ pub fn graph(s: &Scene) -> Graph {
                 }
             }
         }
-        if !o.drivers.is_empty() {
+        if !o.drivers.is_empty() || o.rig.is_some() {
             deps.insert("render".into());
             scan(&json!(o.drivers), &mut deps);
         }

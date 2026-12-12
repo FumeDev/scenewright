@@ -139,6 +139,10 @@ fabric layer. A closed, consistently wound mesh can act as a pressurized shell.
   `edge` set to `xMin`, `xMax`, `yMin`, `yMax`, `zMin` or `zMax`. An optional `width` includes
   a strip in local meters. Pins follow the owning object or a named `target` from the initial
   pose. `release` in seconds makes them free. Pin sets must be disjoint after welding.
+- For cloth bound to a [character rig](CHARACTER.md#layer-shapes-joints-and-fabric), give
+  at least one pin `"skin":true`, for example `{"edge":"yMax","skin":true}`. Each selected
+  point then follows its own weighted skin pose. Omit `target` on these pins. Give coincident
+  seam vertices identical bone weights since the simulation uses one representative per weld.
 - `wind` is an animated world velocity in m/s. Normal drag uses triangle area, relative air
   velocity and `drag` (default 1). `pressure` in Pa accepts a scalar or animated signal and
   acts outward for positive values. `damping` is an inverse-second coefficient (default 0.2).
@@ -147,8 +151,13 @@ fabric layer. A closed, consistently wound mesh can act as a pressurized shell.
   `world.ground` is false. `thickness` is the contact distance in meters (default 0.005).
   `friction` limits tangential correction (default 0.35). `selfCollision` resolves nonadjacent
   particle pairs using a spatial hash. Edges can cross between samples. Other deforming
-  objects and instance sets do not collide with cloth. Forces on cloth do not feed back to
-  rigid bodies.
+  objects and instance sets do not collide with cloth. By default, contact acts only on cloth.
+- Set `twoWay:true` on any participating cloth to transfer normal and friction impulses to live
+  rigid bodies, and transmit tension through pins attached to those bodies or their children.
+  The solver updates linear and angular motion. Pins on animated or skinned characters still
+  follow their authored poses. Release a pin to stop transmitting its load. A live pin skips
+  contact against its own attachment body. Its neighboring vertices still collide unless you
+  exclude that body with `colliders`.
 - `substeps` (1–32, default 1) subdivides the fixed 120 Hz simulation clock.
   `iterations` (1–64, default 8) controls XPBD sweeps. Increase substeps for fast motion or
   strong loading. Increase iterations if the surface stretches more than desired.
@@ -168,6 +177,26 @@ hold the coordinate, maximum positional and angular deviations, peak resultant c
 and peak motor effort. For a spring the positional deviation includes ordinary extension.
 Each simulated surface has `objects[PATH].cloth` statistics, including mass, particle count,
 peak relative strain, contact corrections and any enclosed volume.
+
+For a two-way surface the report also includes `twoWay`, `rigidImpulseNs` (the net world vector
+applied to rigid bodies), `pinImpulseNs` and `contactImpulseNs` (sums of absolute scalar impulses
+during the iterative solve, in N·s). These magnitudes can include opposing corrections. The
+surface statistics span the shared cached solve, even for a shorter playback request.
+
+[The sling study](examples/scenes/sling.ops.json) drops a metal ball onto suspended fabric.
+Run `sw describe sling.scene.json --json` after building it. Compare the ball's final height and
+velocity with a version where `cloth.twoWay` is false. In that case the ball falls through the
+fabric because contact only moves the cloth.
+
+With `twoWay:true` and rigid bodies present, both systems advance on the rigid substeps,
+including extra splits for swept contacts and releases. The largest requested substep count
+sets the minimum. Each surface stores 120 Hz world-space samples in memory within the same 64
+MiB budget. Render frames interpolate between them. A longer request recomputes the coupled
+history from time zero because the rigid checkpoints omit particle and pin state.
+Contacts are discrete, between points and signed-distance surfaces. Fast or very small
+objects can pass between the particles. Use more points or smaller substeps. The rigid solve
+runs first on each substep, followed by the coupled surfaces in path order. Large mass ratios
+and competing constraints can require more substeps.
 
 Rigid motion stores poses at 120 Hz and retains up to 32 restart points. Use
 `world.physics.checkpointSeconds` (0.1–600, default 1) to adjust the interval. Extending a
@@ -238,14 +267,16 @@ export default program(
   disables hard-core separation. Generated objects carry `physics.body: "none"`.
   There is no implicit feedback to independent scene rigid bodies.
 - Add `fluid: {}` to solve positive density errors with a compact 3D Poly6 kernel.
-  The spatial hash rebuilds each iteration and at the final velocity pass.
+  A spatial hash tests each occupied cell against itself and 13 forward neighbors.
+  The solver rebuilds it after positions change. A pass that moves no particles
+  reuses its pairs and densities for the final velocity response.
   `restDensity` defaults to 1000 kg/m³, `mass` to the density times a cube one particle
   diameter across, and `support` to four radii. `viscosity` sets the symmetric velocity
   mixing rate in inverse seconds, `relaxation` regularizes the pressure solve.
   Fluid particles allow closer contact than ordinary beads. The method resists
   compression and does not model a compressible gas, bubbles or surface tension.
 - `motion.at(i,t)` and `motion.active(i,t)` query a trajectory. `motion.stats` includes
-  peak neighbor count, broad-phase candidate tests, contact corrections, peak speed
+  peak neighbor count, candidate tests, accepted `neighborPairs`, contact corrections, peak speed
   and initial-to-final density behavior via `peakCompression` and `endCompression`.
 - `particleOperations(path,motion,look)` emits up to 256 sphere objects with packed
   f32 position signals. `fluidSurface(path,motion,{origin,size,cells,material})`
@@ -254,12 +285,85 @@ export default program(
   deposits each active particle's volume into vertical columns over the footprint.
   The integrated volume equals the active volume plus a uniform `film` (default
   1 mm). Use a matching container. The single-valued surface cannot depict airborne
-  spray, overturning waves or cavities. Use individual particles for those paths.
+  spray, overturning waves or cavities. Use `fluidVolume` for these.
 
-Each solve permits 2,048 particles, 300,000 sampled centers, 32 colliders, 650,000
-particle passes, three million boundary visits and eight million neighbor candidate tests.
-`neighborLimit` defaults to 64 and can be set up to 128. A surface allows 160,000
-vertex samples and eight million candidate kernel taps. Exceeding a budget raises
-a diagnostic before the script returns operations. Neighbor overflow never silently
-drops contacts. The [CPU tests](crates/scenewright/tests/particles.rs) exercise the
-embedded TypeScript runtime, trajectory math, budgets and volume integration.
+### Free surfaces and spray
+
+[The splash](examples/scenes/splash.ops.ts) sends two airborne ribbons into one another.
+At impact the sheet can turn over, tear and leave separate droplets.
+
+```sh
+sw new splash.scene.json
+sw do splash.scene.json -f examples/scenes/splash.ops.ts
+sw check splash.scene.json --pathtrace
+```
+
+```ts
+import { fluidMesh, fluidVolume, simulateParticles } from "scenewright/particles";
+import { program } from "scenewright/scene";
+
+const motion = simulateParticles({
+  duration: 0.4, rate: 30, radius: 0.014, fluid: {},
+  emitters: [{ count: 128, position: [0, 0.36, 0], velocity: [0.38, -1.0, 0],
+    shape: { kind: "grid", cells: [8, 4, 4], spacing: 0.028 } }],
+  colliders: [{ kind: "plane", point: [0, 0, 0], normal: [0, 1, 0] }],
+});
+export default program(
+  fluidVolume("splash", motion, { cell: 0.014, material: "glass" }),
+  { op: "render", duration: motion.duration, fps: motion.rate },
+);
+```
+
+`fluidMesh(motion, seconds, options)` returns world-space `positions`, indexed
+`triangles`, bounding-box `center`, signed `volume` in m³, `active` particle count
+and nonzero lattice `samples`. Empty samples produce empty arrays. Compare
+`volume` with `active * motion.stats.volume` when tuning the reconstruction.
+
+The extractor evaluates a sparse, world-aligned 3D field. Each active particle
+adds `max(0, 1 - distance² / support²)³`. Marching tetrahedra share lattice
+crossings across cells. A monotone cubic uses the field gradients to refine each
+crossing. Exterior shells and cavities receive opposite winding. The same lattice
+origin on every frame reduces flicker as the bounds move.
+
+- `cell` in meters defaults to one particle radius. Try half a radius in close-ups.
+  Coarse grids can miss isolated droplets and close thin gaps.
+- Meshing `support` defaults to 2.7 radii. This controls how far droplets can
+  bridge, independently of the fluid solver's pressure kernel.
+- `threshold` defaults to 0.56 in units of one particle's peak. Raise it to thin
+  the liquid. `smooth` sets 0–3 pairs of Taubin smoothing passes, default 1.
+  Both affect apparent volume. The mesh has no exact volume or collision constraint
+  and can extend through a nearby wall. Empty cavities have no gas dynamics.
+
+`fluidVolume(path, motion, options)` returns scene operations. Pass `at: 0.16` to
+freeze a single mesh at that time in seconds. Omit `at` for a sequence, optionally
+setting `stride: 2` to sample every second output tick. The first and final times
+are included. Each nonempty frame creates an editable mesh in `path/frame.N` with
+step visibility. Empty frames hide the preceding surface. This accommodates changing
+topology, with no interpolation or velocity motion blur between snapshots. Every
+snapshot resides in the scene, so prefer `at` for detailed stills or a small stride
+study before committing to a long sequence.
+
+### Cost and diagnostics
+
+A solve accepts up to 32,768 particles, 2,048 emitters, two million sampled centers,
+32 colliders, nine million particle passes, 30 million boundary visits and 160 million
+neighbor candidate tests. Each time step budgets one pass per iteration and a final
+velocity pass for every particle. A dense three-dimensional fluid typically reaches
+the neighbor budget first. Reduce duration, iterations or kernel support if needed.
+`neighborLimit` defaults to 64 and can be set up to 128. Overflow stops the solve
+with a diagnostic before it returns operations.
+
+The column surface allows 160,000 vertex samples and eight million candidate kernel
+taps. A free-surface request allows 128 snapshots, 24 million candidate kernel taps,
+1.2 million nonzero samples and 360,000 triangles **in total**. Lower `maxTriangles`
+to detect excessive document size sooner. Increase `cell` or `stride` to reduce cost.
+
+[Particle tests](crates/scenewright/tests/particles.rs) cover trajectory math, budgets
+and volume integration. [Free-surface tests](crates/scenewright/tests/liquid.rs)
+exercise the embedded runtime with 4,096 compressed particles, compare neighbors
+with exhaustive search, count oriented edges on a hollow shell and stacked droplets,
+check visibility at birth and death and compile the splash shaders. For an
+opt-in 32,768-particle test run
+`cargo test -p scenewright --test liquid full_particle_budget -- --ignored --nocapture`.
+It times a single 0.01 s step with two pressure iterations and one reconstruction,
+excluding document output and rendering.

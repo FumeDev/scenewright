@@ -1,6 +1,117 @@
 # Character motion
 
-Import `scenewright/character` from a TypeScript operations file. The [working example](examples/scenes/character.ops.ts) animates two flexible lamp stems and rigid attachments with the same rig. It puts linear skinning on the left and dual quaternions on the right. Regenerate the motion by applying the program to an empty document.
+## Put an editable rig on an object
+
+The [kinetic butterfly](examples/scenes/butterfly.ops.json) uses two named clips, hinged wings, a masked head gesture and rigid fittings. All motion controls survive in the scene document. Copy the group for independent edits.
+
+```sh
+sw new butterfly.scene.json
+sw do butterfly.scene.json -f examples/scenes/butterfly.ops.json
+sw do butterfly.scene.json '{"op":"set","path":"display/moth","rig":{"controls":{"left":{"rotation":[0,0,-8]}}}}'
+sw describe butterfly.scene.json --json
+```
+
+A flexible part can use the same chain as a rigid attachment. Here the sleeve spans two meters along the local Y axis. The tip reaches between two points in the arm's space.
+
+```json
+[
+  {"op":"add","path":"arm","position":[0,0,0],"rig":{
+    "joints":[
+      {"name":"base","offset":[0,0,0]},
+      {"name":"elbow","parent":"base","offset":[0,1,0]},
+      {"name":"tip","parent":"elbow","offset":[0,1,0],"influence":false}
+    ],
+    "ik":{"reach":{"chain":["base","elbow","tip"],
+      "target":{"keys":[[0,[1,1,0]],[2,[-1,1,0]]]},"pole":[0,0,1]}}
+  }},
+  {"op":"add","path":"arm/sleeve","position":[0,1,0],"rigBind":{},
+    "shape":{"kind":"tube","path":[[0,-1,0],[0,0,0],[0,1,0]],"straight":true,"radius":0.07}},
+  {"op":"add","path":"arm/tool","joint":{"name":"tip"},"shape":{"kind":"sphere","radius":0.06}},
+  {"op":"render","duration":2,"fps":24}
+]
+```
+
+Move a goal with one operation. `rig` merges named `pose`, `controls`, `clips`, `ik` and `correctives` entries, preserving sibling channels. Use `null` to delete a named entry or optional channel. Arrays, tracks and individual clips replace as a whole. The TypeScript equivalent is `editRig("arm", {ik:{reach:{target:[0.7,1,0]}}})` from `scenewright/character`.
+
+```json
+{"op":"set","path":"arm","rig":{"ik":{"reach":{"target":[0.7,1,0]}}}}
+```
+
+* A shaped rig owner deforms automatically. A group can drive any number of immediate children with `rigBind`. Each bound mesh can specify its own `method`, `weights` and `correctives`. Position it with a static local `position` in the rig's bind space. Apply any rotation, scaling or constraints to the whole rig.
+* Give a rigid child `joint:{name:"tip",offset:[0,0.1,0],rotation:[0,90,0]}`. Optional offset and Euler rotation accept vector tracks relative to the bone frame. They take the place of ordinary position, placement and rotation. Additional descendants inherit the motion.
+* A pose supplies local changes by joint name. Apply clip layers in array order. Each clip contains `[seconds,pose,ease?]` keys starting at zero. See [motion clips](#motion-clips-and-transfer) for timing and interpolation. A layer names its `clip`, optional `mode` (`"replace"` by default or `"add"`), a scalar `weight` track and a `mask` of joint weights in [0,1]. Omitted names in a mask receive zero. The layer plays from `start` to `end` in scene seconds. Its local time is `(t-start)*speed+offset`. It holds the endpoints unless given `loop:"repeat"` or `"pingpong"`.
+* After clips, `controls` add per-joint Euler `rotation` and XYZ `translation` tracks with optional scalar `weight`. Local hinges limit rotation. IK runs last in alphabetical control order. Each chain has consecutive parent-child joints. Supply vector tracks for `target` and optional `pole` in rig-local meters, a scalar `weight` and optionally `iterations` (1–128, default 24) for long chains. A two-segment solve is analytical. Longer chains use FABRIK. These inputs do not track paths on other objects.
+* Inspect `objects.arm.rig` in `sw describe --json` for joint and clip names, bindings, sample rate and `ik.reach.maxResidual` in meters with `at` in seconds. The residual compares the final tip against the target across active samples. Partial weights, limits, competing chains and unreachable goals can all cause a miss.
+* The compiler rebuilds motion from source after edits. It samples both endpoints at `rate` in Hz, rounded up to a whole number of intervals. By default it uses fps times motion substeps, capped at 240 Hz. Limits are 2,048 joints per rig, 1,000 Hz, one million intervals and a shared budget of 64 million joint steps plus 4,194,304 output rows. Choose a rate high enough for fast wrist turns and contacts.
+
+### Layer shapes, joints and fabric
+
+For a facial expression, use an indexed mesh with `deform` morph targets or a vertex cache. The engine applies those displacements first, then bind-space corrections, then bone transforms and finally the object transform. Normals follow changes to the surface. A correction has a radial shape in centered mesh coordinates or dense XYZ `offsets` in point order. A scalar `weight` track scales it. An optional `driver` peaks at the specified local joint rotations after solving and falls smoothly to zero at the given angular error. Multiple joints combine by root-sum-square.
+
+```json
+{"op":"set","path":"arm/sleeve","rigBind":{
+  "correctives":{"fold":{
+    "shape":{"center":[0,0,0.06],"radius":0.15,"delta":[0,0,0.025]},
+    "driver":{"rotations":{"elbow":[-90,0,0]},"widthDegrees":55}
+  }}
+}}
+```
+
+To animate a garment, put `cloth` and a binding on the same object and set `"skin":true` on one or more pins, e.g. `"pins":[{"edge":"yMax","skin":true,"release":0.8}]`. The cloth starts in the initial pose. These vertices follow their own weighted bone motion until release. Other vertices respond to the cloth solver. The renderer reads the solved positions once. A skin pin cannot also target an object. Use joint-mounted collider shapes for body contact. Cloth takes over the position track, so leave `deform` off that garment.
+
+### Groom a surface
+
+The [brush example](examples/scenes/brush.ops.ts) combines a guide groom, animated tip sway, skin weights and a rigid handle. `groom(surface, options)` takes a TypeScript mesh. It outputs a single indexed mesh centered for `add`, root records and a helper for sparse morph targets.
+
+```ts
+import { groom } from "scenewright/character";
+import { add } from "scenewright/scene";
+
+const tuft = groom(surface, {
+  count: 600, seed: 51, radius: 0.00012, length: 0.017, segments: 7, sides: 4,
+  taper: 0.15, curl: 0.0002, turns: 1.4, variation: 0.16,
+  density: r => Math.max(0, r.normal[1]), weights: surfaceWeights,
+});
+const fur = add("arm/tuft", {...tuft.part,
+  deform: {kind:"morph",targets:{wind:tuft.sway([0.004,0,0],{keys:[[0,0],[1,1]]})}},
+});
+```
+
+Supply `surface` in rig space with one `surfaceWeights` map per source vertex. The sampler distributes roots by triangle area. Each root records `point`, `normal`, `uv`, `triangle` and `barycentric`. With weights, the strand inherits its interpolated root binding and the returned part includes `rigBind`. Omit weights for a standalone prop. The `density` callback returns an acceptance probability. Use `length` as meters along the normal, or as a multiplier on user-authored `guides` (root-first polylines). Each strand blends its three nearest guides sampled by arc length. `clump` pulls tips toward the closest guide. `comb(root,t,center)` can redirect the centerline. Set `curl` and `frizz` in meters.
+
+Strands are tapered, open-ended tubes. U runs from root to tip and V identifies the strand and angular sample. The triangle budget is one million per groom. The generated mesh and targets persist in the document. Edit the generator to change density or guides. The renderer uses the mesh material, including optional anisotropy. There is no specialized fiber scattering.
+
+### Simulate a groom
+
+The [fringe example](examples/scenes/strand-motion.ops.ts) slides a support along a rail while a gust bends the hanging fibers against a brass crossbar. Its authoring script checks contact, length and motion before returning the operations.
+
+```sh
+sw new fringe.scene.json
+sw do fringe.scene.json -f examples/scenes/strand-motion.ops.ts
+sw check fringe.scene.json
+```
+
+```ts
+const {deform, stats} = tuft.simulate({
+  duration: 1, rate: 24, substeps: 5, iterations: 8,
+  gravity: [0, -9.81, 0], wind: t => [0.3 * Math.sin(6*t), 0, 0],
+  drag: 8, damping: 3, bend: 50,
+  colliders: [{kind: "sphere", center: [0.015, 0.02, 0], radius: 0.008}],
+});
+const moving = add("arm/tuft", {...tuft.part, deform});
+```
+
+`simulate` bakes an ordinary vertex cache. Use it in place of the sway morph. Each generated strand has its own centerline with the root ring pinned to the surface. Fixed substeps integrate Verlet motion and the solver projects segment lengths and nearest contacts on finite segments. The proxy radius includes the larger strand radius at each segment's ends. A capsule takes endpoints `a`, `b` and a radius. Endpoints, sphere centers, gravity (m/s²) and air velocity (m/s) each accept a vector or a time callback. `drag` couples motion to the air across the strand, `damping` removes velocity, and `bend` restores the original curvature. These rates are per second.
+
+By default the solver runs in the source mesh's coordinates. For inertia from a moving support, supply `frame(time,root)` returning a position and unit quaternion that map the source into simulation space. Supply gravity, air velocity and proxies in that same space. The solver removes this transform when writing the cache. Use matching rig motion or an object transform at playback. This keeps the roots attached when the renderer applies skinning. Rerun the authoring program after changing support motion or collider paths.
+
+Inspect `stats.maxRelativeStretch` for the largest absolute fractional change in link length and `stats.maxPenetration` for the largest residual overlap in meters after projection. `stats.maxTipOffset` measures displacement from the moving rest tip and `stats.projections` counts contact corrections. More iterations can reduce errors. Increase substeps for fast motion and the cache rate for close-ups. Contacts are sampled and one-way. Fast proxies can tunnel, interpolation can clip, and constraints can conflict near a pin. Strands do not collide with one another.
+
+The cache includes both endpoints, up to one million vertex samples. The requested rate is rounded up to fit a whole number of intervals. Each run accepts up to 480 Hz, 32 substeps, 64 iterations, 64 proxies and 16 million constraint visits. Use fewer segments or sides for longer shots.
+
+## Scripted rigs and baked motion
+
+For arbitrary callbacks, import `scenewright/character` from a TypeScript operations file. The [working example](examples/scenes/character.ops.ts) animates two flexible lamp stems and rigid attachments with the same rig. It puts linear skinning on the left and dual quaternions on the right. Regenerate the motion by applying the program to an empty document.
 
 ```sh
 sw new character.scene.json
@@ -71,11 +182,11 @@ Assume `walk`, `idle` and the rigs in this snippet are supplied by the author. C
 
 ## Document format and limits
 
-A skin contains `method`, `rate`, `bones` and `frames`. Each bone has `name`, `head`, `tail` and `radius`. Each frame has one [tx,ty,tz,qx,qy,qz,qw] row per bone. Apply the rotation about the mesh origin, then translation. These are bind-to-pose transforms. The editable rig, IK controls and clips remain in the operations program. Changing them requires regenerating the palettes. The serialized document alone can replay the motion.
+A baked `skin` contains `method`, `rate`, `bones` and `frames`. Each bone has `name`, `head`, `tail` and `radius`. Each frame has one [tx,ty,tz,qx,qy,qz,qw] row per bone. Apply the rotation about the mesh origin, then translation. These are bind-to-pose transforms. The document stores that palette for `bakeSkin` output. For `rig` and `rigBind` it stores the editable source and regenerates palettes in memory.
 
-The scene validator rejects combined skin, cloth, deformation cache or instance rows on one object. External model parts are unsupported. Animated camera targeting evaluates all skinned points on engine-built triangle meshes and estimates primitive bounds with samples. Scene placement uses the undeformed rest bounds. The solver does not detect contact, handle muscle volume or simulate cloth. Skinning transports corrected vertex normals and can show creases under extreme bending. The GPU trace path uses conservative padding around a moving mesh.
+Instances and external model parts cannot be skinned. Animated camera targeting evaluates skinned points on engine-built triangle meshes and estimates primitive bounds with samples. Scene placement uses the undeformed rest bounds. IK does not prevent penetration or conserve muscle volume. Skinning transports corrected vertex normals and can show creases under extreme bending. The GPU trace path uses conservative padding around a moving mesh.
 
-The CPU tests in `crates/scenewright/tests/character.rs` cover rig math, clip wraparound, reach residuals, twist preservation, correction timing, document replay and GPU kernel compilation.
+The CPU tests in `crates/scenewright/tests/character.rs` and `rig_document.rs` cover rig math, named edits, copy, clip wraparound, reach residuals, twist preservation, correction timing, deformation order, cloth pins, grooms, document replay and GPU kernel compilation.
 
 ## Walking, contacts and motion edits
 

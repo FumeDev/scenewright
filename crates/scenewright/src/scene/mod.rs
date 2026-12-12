@@ -19,11 +19,13 @@ pub mod deform;
 pub mod dependency;
 pub mod skin;
 pub mod textures;
+pub mod micromesh;
 pub mod sequence;
 pub mod verify;
 mod drivers;
 pub mod eval;
 pub mod field;
+pub mod spectrum;
 pub mod program;
 pub mod instances;
 pub mod export;
@@ -137,6 +139,17 @@ impl Default for Scene {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Object {
+    /// Editable bind hierarchy, clips and kinematic controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig: Option<Box<skin::rig::Rig>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig_bind: Option<skin::rig::Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint: Option<Box<skin::rig::Mount>>,
+    #[serde(skip)]
+    pub rig_sampled: bool,
+    #[serde(skip)]
+    pub rig_summary: Option<serde_json::Value>,
     /// Rigid bone palettes and optional corrective shape samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin: Option<skin::Skin>,
@@ -480,6 +493,9 @@ pub enum MaterialRef {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Material {
+    /// Actual ray-visible relief, refined before upload.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub displacement: Option<micromesh::Displacement>,
     /// Registered color, normal and scalar maps sharing imageMap and imageSize.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub textures: Option<textures::TextureSet>,
@@ -693,6 +709,9 @@ pub struct Sun {
     pub intensity: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Relative spectral power multiplying the sunlight, keyed by wavelength in nm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectrum: Option<spectrum::Spectrum>,
     /// Degrees across (path tracer): larger is softer shadows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<f64>,
@@ -707,6 +726,16 @@ pub struct Ambient {
     pub ground: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intensity: Option<f64>,
+}
+
+/// Estimate concentrated refracted sunlight on diffuse surfaces.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Caustics {
+    /// Receiver lattice pitch in meters.
+    pub radius: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photons: Option<u32>,
 }
 
 /// How pictures of the scene are made by default. Commands can override each.
@@ -742,6 +771,13 @@ pub struct Render {
     pub adaptive_threshold: Option<f64>,
     #[serde(default, rename="indirectClamp",skip_serializing_if="Option::is_none")]
     pub indirect_clamp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caustics: Option<Caustics>,
+    #[serde(default, rename = "sensorResponse", skip_serializing_if = "Option::is_none")]
+    pub sensor_response: Option<spectrum::SensorResponse>,
+    /// Limit resident material texture storage. Never silently shrink unrelated maps.
+    #[serde(default, rename="textureBudgetMiB",skip_serializing_if="Option::is_none")]
+    pub texture_budget_mib: Option<u32>,
     /// Path tracer: motion blur, the share of a frame the shutter is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutter: Option<f64>,
@@ -919,7 +955,7 @@ impl Scene {
             if MATERIAL_PRESETS.contains(&name.as_str()) {
                 return err(format!("material \"{name}\" has the name of a preset; give it another name and set `base: \"{name}\"`"));
             }
-            validate_material(&format!("material \"{name}\""), m)?;
+            validate_material(self,&format!("material \"{name}\""), m)?;
         }
         for (name, cam) in &self.cameras {
             self.validate_camera(name, cam)?;
@@ -986,8 +1022,25 @@ impl Scene {
                 return err(format!("render.engine is \"realtime\" or \"pathtrace\", got \"{e}\""));
             }
         }
+        if r.texture_budget_mib.is_some_and(|n| !(1..=2048).contains(&n)) {
+            return err("render.textureBudgetMiB must be in 1..2048");
+        }
         if r.indirect_clamp.is_some_and(|x|x<0.) || r.denoise_strength.is_some_and(|x|!(0.0..=4.0).contains(&x)) || r.adaptive_threshold.is_some_and(|x|!(0.0..=1.0).contains(&x)) {
             return err("render.indirectClamp must be nonnegative, denoiseStrength in 0..4 and adaptiveThreshold in 0..1");
+        }
+        if let Some(points) = self.world.sun.as_ref().and_then(|sun| sun.spectrum.as_ref()) {
+            spectrum::check("world.sun.spectrum", points, 0., 1e9, true)?;
+        }
+        if let Some(response) = &r.sensor_response {
+            response.validate()?;
+        }
+        if let Some(c) = &r.caustics {
+            if !(0.00001..=10000.).contains(&c.radius) {
+                return err("render.caustics.radius must be 0.00001 to 10000 meters");
+            }
+            if c.photons.is_some_and(|v| !(1024..=2_097_152).contains(&v)) {
+                return err("render.caustics.photons must be 1024 to 2097152");
+            }
         }
         let [w, h] = r.size();
         if !(16..=8192).contains(&w) || !(16..=8192).contains(&h) {
@@ -1031,8 +1084,8 @@ impl Scene {
     }
 
     fn validate_object(&self, path: &str, obj: &Object) -> Result<()> {
-        if [obj.deform.is_some(),obj.cloth.is_some(),obj.skin.is_some()].into_iter().filter(|v|*v).count()>1 {
-            return err(format!("{path}: choose one of deform, cloth or skin for this mesh"));
+        if obj.cloth.is_some() && obj.deform.is_some() {
+            return err(format!("{path}: cloth cannot share a surface with a separate deform track"));
         }
         if let Some(d) = &obj.deform { d.validate(obj, path)?; }
         if let Some(c) = &obj.cloth { c.validate(self, path)?; }
@@ -1099,8 +1152,16 @@ impl Scene {
                     return err(format!("{}: no material \"{n}\"{}", what("material"), hint(n, known)));
                 }
             }
-            Some(MaterialRef::Inline(m)) => validate_material(&what("material"), m)?,
+            Some(MaterialRef::Inline(m)) => validate_material(self,&what("material"), m)?,
             None => {}
+        }
+        if self.material_of(obj).displacement.is_some() {
+            if obj.deform.is_some() || obj.skin.is_some() || obj.cloth.is_some() || obj.rig_bind.is_some() {
+                return err(format!("{path}: adaptive displacement changes topology. Use a static surface or an animated transform"));
+            }
+            if matches!(obj.shape,Some(Shape::Model{..})){
+                return err(format!("{path}: displacement requires a native surface. Supply an indexed mesh"));
+            }
         }
         if let Some(p) = &obj.place {
             let target = match (&p.on, &p.beside) {
@@ -1290,7 +1351,7 @@ fn validate_shape(path: &str, shape: &Shape) -> Result<()> {
     Ok(())
 }
 
-fn validate_material(what: &str, m: &Material) -> Result<()> {
+fn validate_material(scene:&Scene, what: &str, m: &Material) -> Result<()> {
     if m.height_step.is_some() && !m.channels.contains_key("height") {
         return err(format!("{what}.heightStep needs channels.height"));
     }
@@ -1339,6 +1400,7 @@ fn validate_material(what: &str, m: &Material) -> Result<()> {
         return err(format!("{what}.imageBump is meters of relief, 0 to 0.05"));
     }
     if let Some(maps) = &m.textures { maps.validate(m, what)?; }
+    if let Some(d) = &m.displacement { d.validate(scene,m,what)?; }
     if m.image.is_none() && m.textures.is_none() && (m.image_size.is_some() || m.image_map.is_some() || m.image_bump.is_some()) {
         return err(format!("{what}: imageSize, imageMap and imageBump go with `image` or `textures`"));
     }

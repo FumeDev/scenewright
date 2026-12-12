@@ -12,6 +12,8 @@ mod pipeline;
 pub(super) mod query;
 pub use query::{closest, SurfaceQuery};
 pub use pipeline::{sample_shape, Cage, CageEdit, Continuation, Curve, Interpolation, Modifier, Patch, Project, Section, SurfaceSample, SurfaceTarget};
+pub use pipeline::{Repeat, RepeatMode, Transform};
+pub(super) use pipeline::primitive_for_relief;
 pub(crate) use pipeline::{CurveExpr, CurveQuery, Lookup, LookupExpr, MeasuredCurve, Prepared};
 
 /// Triangles as the renderers take them: 8 numbers per vertex (x, y, z, u, nx, ny, nz, v), centered on the middle of their box.

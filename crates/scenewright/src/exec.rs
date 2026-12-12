@@ -977,7 +977,11 @@ impl Program {
                     Ok(d) => loaded[i] = Some(Loaded::Clip(Box::new(d))),
                     Err(e) => diags.push(node_err(node, format!("{e:#}"))),
                 },
-                NodeKind::Picture(p) => match crate::media::load_picture_texture(std::path::Path::new(&p.src), p.data) {
+                NodeKind::Picture(p) => match if p.pages.is_empty() {
+                    crate::media::load_picture_texture(std::path::Path::new(&p.src), p.data)
+                } else {
+                    crate::pages::load(p, engine.gpu.device.limits().max_texture_dimension_2d)
+                } {
                     Ok(tex) => loaded[i] = Some(Loaded::Picture(tex)),
                     Err(e) => diags.push(node_err(node, format!("{e:#}"))),
                 },
@@ -1226,12 +1230,22 @@ impl Program {
                         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
                         view_formats: &[],
                     });
-                    engine.gpu.queue.write_texture(
-                        texture.as_image_copy(),
-                        &data,
-                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * if tex.hdr { 8 } else { 4 }), rows_per_image: Some(h) },
-                        texture.size(),
-                    );
+                    // A full material atlas can exceed the device's maximum staging
+                    // buffer length. Submit bounded rows so uploads can be recycled.
+                    let stride = w * if tex.hdr { 8 } else { 4 };
+                    let rows = ((64 * 1024 * 1024) / stride).max(1);
+                    for y in (0..h).step_by(rows as usize) {
+                        let height = rows.min(h - y);
+                        let mut dst = texture.as_image_copy();
+                        dst.origin.y = y;
+                        engine.gpu.queue.write_texture(
+                            dst,
+                            &data[(y * stride) as usize..((y + height) * stride) as usize],
+                            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(height) },
+                            wgpu::Extent3d { width: w, height, depth_or_array_layers: 1 },
+                        );
+                        if y + height < h { engine.gpu.queue.submit([]); }
+                    }
                     let view = texture.create_view(&Default::default());
                     Rt::Picture { tex: Tex { texture, view, logical: (w as f64, h as f64), format } }
                 }
@@ -2716,6 +2730,10 @@ fn describe(graph: &Graph, index: &HashMap<String, usize>, i: usize, rt: &Rt, ke
         (NodeKind::Picture(p), _) => {
             v["src"] = json!(p.src);
             if p.data { v["data"] = json!(true); }
+            if !p.pages.is_empty() {
+                v["pages"] = json!(p.pages);
+                v["budget"] = json!(p.budget);
+            }
         }
         _ => {}
     }

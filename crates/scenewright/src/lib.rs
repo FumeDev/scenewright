@@ -14,6 +14,7 @@ pub mod gpu;
 pub mod graph;
 pub mod lint;
 pub mod media;
+pub mod pages;
 pub mod model;
 pub mod package;
 pub mod perceive;
