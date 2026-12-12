@@ -10,6 +10,10 @@ use scenewright::exec::{Engine, Program};
 use scenewright::perceive::capture;
 use scenewright::script::{run_script, HARDWARE_RAYS};
 
+// The ray backend switch is process-wide. Keep both comparisons exclusive even
+// when the test harness is running test cases in parallel.
+static BACKEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const SCENE: &str = r##"
 import { box, key, lathe, orbit, sphere, stage, video } from "scenewright/std";
 export default video({ size: [320, 180], fps: 24, duration: 1 }, () => stage([
@@ -50,6 +54,7 @@ fn difference(a: &[[f32; 4]], b: &[[f32; 4]]) -> f32 {
 
 #[test]
 fn hardware_rays_and_the_fast_mode_show_the_same_scene() {
+    let _guard = BACKEND.lock().unwrap();
     let (reference, _) = render("soft", "", false, 12);
     assert!(reference.iter().any(|p| p[0] > 0.05), "the reference picture is empty");
 
@@ -72,4 +77,39 @@ fn hardware_rays_and_the_fast_mode_show_the_same_scene() {
     let (a, b) = (mean(&reference), mean(&fast));
     eprintln!("fast mode is {:+.2}% as bright", (b / a - 1.0) * 100.0);
     assert!((a - b).abs() < 0.04 * a, "the fast mode's picture is {:.1}% brighter than the final one", (b / a - 1.0) * 100.0);
+}
+
+#[test]
+fn rigid_children_and_gpu_skinned_meshes_share_the_same_frame() {
+    use scenewright::{scene::{ops::apply, Scene}, script::run_operations};
+    let _guard = BACKEND.lock().unwrap();
+    let mut engine = Engine::new().expect("gpu");
+    if !engine.gpu.ray_query {
+        return;
+    }
+    // Seeking directly to the middle of the action must place every rigid part
+    // before a changed vertex buffer triggers a rebuild of the ray hierarchy.
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/scenes/character.ops.ts");
+    let ops = run_operations(&path).unwrap();
+    let lamps = apply(&Scene::default(), ops.as_array().unwrap()).unwrap().scene;
+    let dir = std::env::temp_dir().join(format!("sw-rays-{}-rigged", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    lamps.save(&dir.join("lamps.scene.json")).unwrap();
+    let film = dir.join("test.ts");
+    std::fs::write(&film, r#"import { sceneFilm } from "scenewright/world";
+        export default sceneFilm("./lamps.scene.json", {engine:"pathtrace",size:[256,144],samples:8});"#).unwrap();
+    let mut draw = |hardware| {
+        HARDWARE_RAYS.store(hardware, Ordering::Relaxed);
+        let out = run_script(&film, &mut engine.fonts).unwrap();
+        let mut program = Program::compile(&mut engine, out.graph, 1.0).unwrap();
+        program.render_frame(&mut engine, 60).unwrap();
+        capture(&engine, &program, None).unwrap().linear
+    };
+    let reference = draw(false);
+    let hardware = draw(true);
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(reference.len(), 256 * 144);
+    let d = difference(&reference, &hardware);
+    eprintln!("rigged scene hardware difference {:.3}%", d * 100.);
+    assert!(d < 0.02, "skinned scene diverged between ray backends by {:.2}%", d * 100.);
 }

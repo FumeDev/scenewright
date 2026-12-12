@@ -1,0 +1,32 @@
+[
+  {"op":"field","name":"glow","expr":{
+    "add":[[0.24,0.28,0.36],{"mul":[[9,8,7],{"smoothstep":[0.90,0.94,{"dot":["position",{"normalize":[-0.7,0.9,0.6]}]}]}]}]
+  }},
+  {"op":"world","ground":{"color":"#474747","roughness":0.4},
+   "environment":{"field":{"field":"glow"},"width":512}},
+  {"op":"material","name":"ceramic","color":"#2e7574","roughness":0.21,"coat":{"weight":0.65,"roughness":0.09,"ior":1.5}},
+  {"op":"material","name":"foil","color":"#cf874e","metallic":0.91,"roughness":0.24},
+  {"op":"add","path":"vessel","shape":{
+    "kind":"cage","positions":[[-0.5,0,-0.4],[0.5,0,-0.4],[0.5,0.46,-0.4],[-0.5,0.46,-0.4],
+                              [-0.5,0,0.4],[0.5,0,0.4],[0.5,0.46,0.4],[-0.5,0.46,0.4]],
+    "faces":[[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[3,7,6,2],[0,4,7,3]],
+    "ops":[
+      {"op":"inset","faces":[4],"width":0.054,"depth":0.018},
+      {"op":"inset","faces":[4],"width":0.036,"depth":-0.055},
+      {"op":"inset","faces":[4],"width":0.06,"depth":-0.29},
+      {"op":"inset","faces":[4],"width":0.05,"depth":-0.015},
+      {"op":"loopCut","edge":[0,3],"at":0.15},
+      {"op":"catmullClark","levels":4}
+    ]},"place":{"on":"ground","at":[-0.64,0]},"material":"ceramic"},
+  {"op":"add","path":"ribbon","shape":{
+    "kind":"patch","degree":[3,2],"steps":[40,12],"flip":true,"chordError":0.001,
+    "control":[
+      [[0,0,-0.26],[0.2,0,-0.28],[0.4,0.35,-0.32],[0.6,0.4,-0.34]],
+      [[0,0.1,0],[0.2,0.1,0],[0.4,0.45,0],[0.6,0.5,0]],
+      [[0,0.3,0.22],[0.2,0.12,0.24],[0.4,0.18,0.28],[0.6,0.21,0.3]]
+    ],
+    "continueU":[{"continuity":2,"control":[[[1.2,0,-0.24]],[[1.2,0,0]],[[1.2,0,0.24]]]}]
+  },"place":{"on":"ground","at":[0.62,0]},"material":"foil"},
+  {"op":"camera","name":"main","target":["vessel","ribbon"],"azimuth":18,"fov":23,"elevation":26,"fill":0.77},
+  {"op":"render","camera":"main","size":[960,540],"samples":48,"bounces":5}
+]

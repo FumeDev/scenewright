@@ -529,9 +529,7 @@ pub fn describe_json(scene: &Scene, resolved: &Resolved) -> serde_json::Value {
         .map(|(path, obj)| {
             let n = &resolved.nodes[path];
             let b = n.tree;
-            (
-                path.clone(),
-                json!({
+            let mut facts = json!({
                     "kind": obj.shape.as_ref().map(|s| s.kind()).unwrap_or("group"),
                     "size": b.map(|b| b.size()),
                     "center": b.map(|b| b.center()),
@@ -542,8 +540,18 @@ pub fn describe_json(scene: &Scene, resolved: &Resolved) -> serde_json::Value {
                     "restsOn": n.rests_on,
                     "moves": n.moves,
                     "tags": obj.tags,
-                }),
-            )
+                });
+            if obj.cloth.is_some() {
+                // Only retain the endpoints here. The fixed solver clock
+                // covers the full interval at the same rate as a render.
+                let duration = scene.render.duration();
+                let (count,rate) = if duration > 0. { (2,1./duration) } else { (1,1.) };
+                facts["cloth"] = match super::physics::cloth_track(scene,resolved,path,count,rate) {
+                    Ok(track) => json!(track.stats),
+                    Err(error) => json!({"error": error.0}),
+                };
+            }
+            (path.clone(), facts)
         })
         .collect();
     let cameras: serde_json::Map<String, serde_json::Value> = scene
@@ -559,6 +567,10 @@ pub fn describe_json(scene: &Scene, resolved: &Resolved) -> serde_json::Value {
         "extent": resolved.extent.map(|e| json!({ "min": e.min, "max": e.max, "size": e.size() })),
         "objects": objects,
         "cameras": cameras,
+        "physics": physics_of(scene,resolved).map(|b| json!({
+            "until": b.until, "steps": b.steps, "resumedAt": b.resumed_at, "checkpoints": b.checkpoint_times(),
+            "bodies": b.facts, "joints": b.joints, "notes": b.notes,
+        })),
         "issues": found,
     })
 }
@@ -662,6 +674,12 @@ pub fn physics_lines(scene: &Scene, resolved: &Resolved) -> String {
             None => parts.push("touches nothing".into()),
         }
         parts.push(format!("top speed {} m/s", trim(f.top_speed, 2)));
+        if f.peak_impulse_ns > 0.0 {
+            parts.push(format!("peak impulse {} N·s", trim(f.peak_impulse_ns, 4)));
+        }
+        if f.ccd_splits > 0 {
+            parts.push(format!("{} swept impacts", f.ccd_splits));
+        }
         let moved = [f.to[0] - f.from[0], f.to[1] - f.from[1], f.to[2] - f.from[2]];
         let far = (moved[0] * moved[0] + moved[1] * moved[1] + moved[2] * moved[2]).sqrt();
         let on = if f.rests_on.is_empty() { String::new() } else { format!(" on {}", f.rests_on.join(", ")) };
@@ -669,6 +687,7 @@ pub fn physics_lines(scene: &Scene, resolved: &Resolved) -> String {
             (Some(t), _) => format!("falls out of the world by {} s", trim(t, 2)),
             (None, Some(t)) if far < 0.002 && f.turned < 0.5 => format!("stays where it is{on}{}", if t > 0.5 { String::new() } else { String::new() }),
             (None, Some(t)) => format!("at rest from {} s{on}, center ({}), {} from its start, turned {}°", trim(t, 2), triple(f.to), length(far), trim(f.turned, 0)),
+            (None, None) if f.end_speed < 0.03 && f.end_spin_deg.iter().any(|a| a.abs() > 5.) => format!("spinning at ({}) °/s, center ({})", triple(f.end_spin_deg), triple(f.to)),
             (None, None) if f.end_speed < 0.03 => format!("just coming to rest at the end{on}, center ({}), {} from its start, turned {}°", triple(f.to), length(far), trim(f.turned, 0)),
             (None, None) => format!("still moving at the end: {} m/s, center ({})", trim(f.end_speed, 2), triple(f.to)),
         };
@@ -680,6 +699,26 @@ pub fn physics_lines(scene: &Scene, resolved: &Resolved) -> String {
     }
     if done.facts.len() > 24 {
         out.push_str(&format!("  … and {} more bodies\n", done.facts.len() - 24));
+    }
+    if let Some(world) = &scene.world.physics {
+        for (j, f) in world.joints.iter().zip(&done.joints).take(24) {
+            use super::physics::JointKind;
+            let coordinate = match j.kind {
+                JointKind::Hinge => format!(" · {}°", trim(f.coordinate, 2)),
+                JointKind::Ball | JointKind::Weld => String::new(),
+                _ => format!(" · {} m", trim(f.coordinate, 4)),
+            };
+            let detached = match (f.detached_at, &f.detached_by) {
+                (Some(t), Some(mode)) => format!(" · detached at {} s ({mode})", trim(t, 4)),
+                _ => String::new(),
+            };
+            out.push_str(&format!("  {:?} {} to {}{} · peak error {} m / {}° · peak load {} N / {} N·m{detached}\n",
+                j.kind, j.a, j.b.as_deref().unwrap_or("world"), coordinate,
+                trim(f.peak_error, 6), trim(f.peak_angle_error, 3), trim(f.peak_force, 3), trim(f.peak_torque, 3)));
+        }
+        if done.joints.len() > 24 {
+            out.push_str(&format!("  … and {} more joints\n", done.joints.len() - 24));
+        }
     }
     out
 }

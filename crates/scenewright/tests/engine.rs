@@ -1462,3 +1462,50 @@ fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn shutter_resamples_pure_groups_and_restores_geometry_after_random_seeks() {
+    let (dir, path) = temp_script(
+        "shutter-derive",
+        r##"import { buffer, compute, derive, image, key, video, wgsl } from "scenewright";
+export default video({ size: [16,16], fps: 24, duration: 1 }, () => {
+  const control = buffer(1, { live: [{ v: key([0, 0], [1, 24]) }] });
+  const pos = buffer(1), packed = buffer(1), fixed = buffer(1);
+  derive(() => compute(`struct Row { v: f32 }
+var<storage,read> control: array<Row>;
+var<storage,read_write> pos: array<vec4f>;
+fn step(i: u32, t: f32) { pos[i] = vec4f(control[i].v, t * 24.0, 0.0, 1.0); }`,
+    { bind: { pos, control } }), { shutter: true });
+  derive(() => compute(`var<storage,read> pos: array<vec4f>;
+var<storage,read_write> packed: array<vec4f>;
+fn step(i: u32) { packed[i] = pos[i] * 2.0; }`,
+    { bind: { pos, packed } }), { shutter: true });
+  derive(() => compute(`var<storage,read_write> fixed: array<f32>;
+fn step(i: u32, t: f32) { fixed[i] = t * 24.0; }`, { bind: { fixed } }));
+  image(wgsl`
+var<storage,read> packed: array<vec4f>;
+var<storage,read> fixed: array<f32>;
+fn image(uv: vec2f) -> vec4f { return vec4f(packed[0].xy, fixed[0], 1.0); }`,
+    { id: "exposed", bind: { packed, fixed }, samples: 8, shutter: 1 });
+  return image(wgsl`
+var<storage,read> packed: array<vec4f>;
+fn image(uv: vec2f) -> vec4f { return packed[0]; }`,
+    { id: "restored", bind: { packed } });
+});"##,
+    );
+    let mut engine = Engine::new().unwrap();
+    let graph = run_script(&path, &mut engine.fonts).unwrap().graph;
+    let mut program = Program::compile_with_roots(&mut engine, graph, 1.0, &["exposed".into()]).unwrap();
+    for frame in [0, 7, 1] {
+        program.render_frame(&mut engine, frame).unwrap();
+        let exposed = capture(&engine, &program, Some("exposed")).unwrap().linear[0];
+        let restored = capture(&engine, &program, Some("restored")).unwrap().linear[0];
+        let f = frame as f32;
+        for k in 0..2 {
+            assert!((exposed[k] - (2.0 * f + 1.0)).abs() < 0.02, "frame {frame} exposure {exposed:?}");
+            assert!((restored[k] - 2.0 * f).abs() < 0.02, "frame {frame} nominal {restored:?}");
+        }
+        assert!((exposed[2] - f).abs() < 0.02, "frame {frame} opt-out {exposed:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

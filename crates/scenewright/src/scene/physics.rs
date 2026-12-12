@@ -19,9 +19,19 @@ use super::eval::{Aabb, Affine, Resolved};
 use super::settle::{add, cross, describe, dot, len, mm, mul, mv, spin, sub, transpose, turn, Field, ID, M3};
 use super::{within, Scene, V3};
 
+mod joints;
+pub use joints::{Joint, JointFact, JointKind, Motor};
+pub(super) use joints::{validate_body, validate_world};
+mod sweep;
+mod replay;
+mod deform;
+pub use deform::deformation;
+mod cloth;
+pub use cloth::{Cloth, ClothBake, ClothFact, Pin, cloth_track};
+
 /// Poses are kept this many times a second and read between.
 pub const RATE: f64 = 120.0;
-const VERSION: &str = "physics-29";
+const VERSION: &str = "physics-32";
 
 /// What happened to one body, as facts.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -51,6 +61,15 @@ pub struct Fact {
     /// How many half seconds it shook in.
     #[serde(default)]
     pub shake_for: f64,
+    /// Translational plus rotational kinetic energy in joules.
+    pub peak_kinetic_j: f64,
+    pub end_kinetic_j: f64,
+    pub peak_penetration_m: f64,
+    /// Largest normal impulse at any individual contact, in N s.
+    pub peak_impulse_ns: f64,
+    pub end_velocity: V3,
+    pub end_spin_deg: V3,
+    pub ccd_splits: usize,
 }
 
 /// Motion as it is seen: thirty looks a second.
@@ -103,12 +122,36 @@ pub struct Baked {
     /// [sample][body]: the middle (3) and the turn (9, rows).
     samples: Vec<Vec<[f64; 12]>>,
     pub facts: Vec<Fact>,
+    pub joints: Vec<JointFact>,
+    pub steps: usize,
+    /// Checkpoint time at which this solve resumed. Zero for a cold start.
+    pub resumed_at: f64,
+    checkpoints: Vec<replay::Checkpoint>,
+    identity: Option<u64>,
     /// Things that could not take part, and why.
     pub notes: Vec<String>,
     pub seconds: f64,
 }
 
 impl Baked {
+    pub fn checkpoint_times(&self) -> Vec<f64> {
+        self.checkpoints.iter().map(|p| p.k as f64 / RATE).collect()
+    }
+
+    /// Extend a solve, or redo its affected tail after a drive edit. A
+    /// structural or unsupported change falls back to the initial state.
+    pub fn resume(&self, scene: &Scene, resolved: &Resolved, until: f64) -> Self {
+        simulate(scene, resolved, until, replay::identity(scene), Some(self))
+    }
+
+    fn valid_for(&self, identity: Option<u64>, until: f64, scene: &Scene) -> bool {
+        identity.is_some() && self.identity == identity && (self.until - (until * RATE).ceil() / RATE).abs() < 1e-6
+            && !self.samples.is_empty() && self.com.len() == self.bodies.len()
+            && self.samples.iter().all(|s| s.len() == self.bodies.len())
+            && self.checkpoints.last().is_some_and(|p| p.k.checked_add(1) == Some(self.samples.len())
+                && p.drives == replay::Inputs::new(scene).prefix(self.until))
+    }
+
     /// How `body` has moved from where it started, at time `t`: applied after its place at rest.
     pub fn about(&self, body: &str, t: f64) -> Option<Affine> {
         let i = self.bodies.iter().position(|b| b == body)?;
@@ -284,9 +327,20 @@ enum Kind {
     Body(usize),
 }
 
+#[derive(Clone, Copy)]
+struct Filter { bit: u32, mask: u32 }
+
+impl Filter {
+    const DEFAULT: Filter = Filter { bit: 1, mask: u32::MAX };
+    fn accepts(self, other: Filter) -> bool {
+        (self.bit & other.mask) != 0 && (other.bit & self.mask) != 0
+    }
+}
+
 /// Something that takes up room: its shapes as fields and as points, as they stand at t = 0.
 struct Solid {
     name: String,
+    filter: Filter,
     parts: Vec<Part>,
     points: Vec<V3>,
     /// Round parts of a body, exactly: a middle and a radius. (Points on a ball make it a
@@ -326,9 +380,21 @@ struct Body {
     /// What it touched in the last step it touched anything (solid indices; MAX is the ground).
     touching: Vec<usize>,
     held: bool,
+    external: super::Physics,
+    attached: bool,
+    penetration: f64,
+    impulse: f64,
+    splits: usize,
 }
 
 impl Body {
+    fn kinetic(&self) -> f64 {
+        if self.frozen() {
+            return 0.;
+        }
+        let w = mv(&transpose(&self.r), self.w);
+        0.5 / self.inv_mass * (dot(self.v, self.v) + dot(self.inertia, w.map(|x| x*x)))
+    }
     fn frozen(&self) -> bool {
         !self.started || self.asleep || self.lost
     }
@@ -402,11 +468,25 @@ struct Sim<'a> {
     /// The last step's contacts: who, where, and what held them — a stack is held by nearly the
     /// same forces from one step to the next, so each step starts from the last one's answer.
     last: Vec<(usize, usize, usize, f64, V3)>,
+    names: std::collections::BTreeMap<String, usize>,
+    joints: Vec<Joint>,
+    joint_facts: Vec<JointFact>,
+    skip_pairs: std::collections::HashSet<(usize, usize)>,
+    iterations: usize,
+    sweeps: bool,
+    last_h: f64,
+    next_release: f64,
 }
 
 const GROUND: usize = usize::MAX;
 
 impl Sim<'_> {
+    fn can_hit(&self, mine: usize, other: usize) -> bool {
+        let filter = self.solids.get(other).map_or(Filter::DEFAULT, |s| s.filter);
+        self.solids[mine].filter.accepts(filter)
+            && (self.skip_pairs.is_empty() || !self.skip_pairs.contains(&(mine, other)))
+    }
+
     /// How far `p` is from the surface of solid `s` (negative inside).
     fn dist(&self, s: usize, p: V3) -> f64 {
         let solid = &self.solids[s];
@@ -419,8 +499,13 @@ impl Sim<'_> {
     }
 
     /// Which way is out of solid `s` at `p`.
-    fn out_of(&self, s: usize, p: V3, d: f64, e: f64) -> Option<V3> {
-        let g = [self.dist(s, add(p, [e, 0.0, 0.0])) - d, self.dist(s, add(p, [0.0, e, 0.0])) - d, self.dist(s, add(p, [0.0, 0.0, e])) - d];
+    fn out_of(&self, s: usize, p: V3, _d: f64, e: f64) -> Option<V3> {
+        // One-sided gradients add a spurious tangential impulse when a
+        // sphere strikes a face head-on. Center the finite difference.
+        let g = ID.map(|axis| {
+            let step = mul(axis, e);
+            self.dist(s, add(p, step)) - self.dist(s, sub(p, step))
+        });
         let l = len(g);
         (l > 1e-12).then(|| mul(g, 1.0 / l))
     }
@@ -462,7 +547,7 @@ impl Sim<'_> {
     fn speed_at(&self, s: usize, p: V3, h: f64) -> V3 {
         match self.solids.get(s).map(|s| (&s.kind, s)) {
             Some((Kind::Body(b), _)) => self.bodies[*b].speed_at(p),
-            Some((Kind::Moving(..), solid)) => mul(sub(p, solid.prev.apply(solid.back.apply(p))), 1.0 / h),
+            Some((Kind::Moving(..), solid)) => mul(sub(p, solid.prev.apply(solid.back.apply(p))), 1.0 / if self.last_h > 0. { self.last_h } else { h }),
             _ => [0.0; 3],
         }
     }
@@ -646,6 +731,16 @@ impl Sim<'_> {
             (b.pv, b.pw) = ([0.0; 3], [0.0; 3]);
             if !b.frozen() {
                 b.v = add(b.v, mul(g, h));
+                let vector = |s: &crate::graph::Signal| {
+                    let a = s.eval(t);
+                    [a[0], a[1], a[2]]
+                };
+                if let Some(s) = &b.external.force {
+                    b.v = add(b.v, mul(vector(s), h * b.inv_mass));
+                }
+                if let Some(s) = &b.external.torque {
+                    b.w = add(b.w, b.iinv(mul(vector(s), h)));
+                }
             }
         }
         for k in 0..self.solids.len() {
@@ -684,7 +779,7 @@ impl Sim<'_> {
             // Contacts are made a hair before things touch, and held to "come no nearer than the
             // gap": so what rests on something is in contact every step, not every other one.
             let skin = (self.bodies[i].reach * 0.02).clamp(0.0005, 0.002);
-            if self.ground.is_some() && !self.bodies[i].frozen() && self.bodies[i].x[1] - self.bodies[i].reach < skin {
+            if self.ground.is_some() && self.can_hit(mine, GROUND) && !self.bodies[i].frozen() && self.bodies[i].x[1] - self.bodies[i].reach < skin {
                 let b = &self.bodies[i];
                 hits.extend(b.local.iter().enumerate().map(|(k, q)| (k, add(b.x, mv(&b.r, *q)))).filter(|(_, p)| p[1] < skin).map(|(k, p)| (p, [0.0, 1.0, 0.0], -p[1], k)));
                 for (k, (c0, r)) in self.solids[mine].balls.iter().enumerate() {
@@ -696,7 +791,7 @@ impl Sim<'_> {
                 self.meet_all(i, GROUND, &mut hits, skin, h, &mut contacts);
             }
             for s in 0..self.solids.len() {
-                if s == mine {
+                if s == mine || !self.can_hit(mine, s) {
                     continue;
                 }
                 let other_body = self.body_of(s);
@@ -799,7 +894,9 @@ impl Sim<'_> {
         // (From the lowest up: what is underneath is settled before what stands on it.)
         let up = mul(g, -1.0 / len(g).max(1e-9));
         contacts.sort_by(|a, b| dot(a.p, up).total_cmp(&dot(b.p, up)));
-        for _ in 0..16 {
+        let mut rows = joints::compile(self, t, h);
+        for _ in 0..self.iterations {
+            rows.solve(&mut self.bodies);
             for c in 0..contacts.len() {
                 let (i, other, p) = (contacts[c].body, contacts[c].other, contacts[c].p);
                 let j = self.body_of(other);
@@ -824,6 +921,14 @@ impl Sim<'_> {
                 }
             }
         }
+        rows.record(self, t, h);
+        for c in &contacts {
+            for i in [Some(c.body), self.body_of(c.other)].into_iter().flatten() {
+                let b = &mut self.bodies[i];
+                b.penetration = b.penetration.max(c.depth);
+                b.impulse = b.impulse.max(c.done[0]);
+            }
+        }
         self.last = contacts.iter().map(|c| (c.body, c.other, c.id, c.done[0], add(mul(c.t[0], c.done[1]), mul(c.t[1], c.done[2])))).collect();
         // Overlap: undone by a motion of its own, a share each step, less a hair that is let be.
         for _ in 0..6 {
@@ -842,6 +947,7 @@ impl Sim<'_> {
             }
         }
 
+        self.last_h = h;
         // Move; air, and the give of real surfaces where it touches; then rest.
         let floor = self.floor;
         for b in self.bodies.iter_mut() {
@@ -850,10 +956,10 @@ impl Sim<'_> {
             }
             b.x = add(b.x, mul(add(b.v, b.pv), h));
             b.r = mm(&turn(mul(add(b.w, b.pw), h)), &b.r);
-            b.v = mul(b.v, 1.0 - 0.02 * h);
-            b.w = mul(b.w, 1.0 - if b.held { 0.15 } else { 0.02 } * h);
+            b.v = mul(b.v, b.external.linear_damping.map_or(1.0 - 0.02 * h, |d| (-d * h).exp()));
+            b.w = mul(b.w, b.external.angular_damping.map_or(1.0 - if b.held { 0.15 } else { 0.02 } * h, |d| (-d * h).exp()));
             let slow = len(b.v) < 0.03 && len(b.w) * b.reach < 0.03;
-            if b.held && slow {
+            if b.held && slow && !b.attached && b.external.force.is_none() && b.external.torque.is_none() {
                 // The last creep is stopped, as rolling resistance stops a real ball.
                 b.v = mul(b.v, 1.0 - 10.0 * h);
                 b.w = mul(b.w, 1.0 - 10.0 * h);
@@ -883,6 +989,10 @@ pub fn has_bodies(scene: &Scene) -> bool {
 
 /// Run the scene's physics from 0 to `until` seconds.
 pub fn run(scene: &Scene, resolved: &Resolved, until: f64) -> Baked {
+    simulate(scene, resolved, until, replay::identity(scene), None)
+}
+
+fn simulate(scene: &Scene, resolved: &Resolved, until: f64, identity: Option<u64>, previous: Option<&Baked>) -> Baked {
     let began = std::time::Instant::now();
     let mut cache = std::collections::HashMap::new();
     let mut notes = Vec::new();
@@ -890,12 +1000,15 @@ pub fn run(scene: &Scene, resolved: &Resolved, until: f64) -> Baked {
     let has_ground = scene.world.ground.as_ref().map(|g| g.as_bool() != Some(false)).unwrap_or(true);
     let stretch = |w: &Affine| (0..3).map(|j| (w.m[0][j].powi(2) + w.m[1][j].powi(2) + w.m[2][j].powi(2)).sqrt()).fold(f64::INFINITY, f64::min);
     // How a thing that is not a body takes a hit: its own word, or that of the nearest thing above it.
-    let surface = |path: &str| -> (f64, f64) {
-        let mut out = (0.5, 0.2);
+    let surface = |path: &str| -> (f64, f64, Filter) {
+        let mut out = (0.5, 0.2, Filter::DEFAULT);
         for (p, o) in scene.objects.iter().filter(|(p, _)| within(path, p)) {
             let _ = p;
             if let Some(ph) = &o.physics {
-                out = (ph.friction.unwrap_or(out.0), ph.bounce.unwrap_or(out.1));
+                out.0 = ph.friction.unwrap_or(out.0);
+                out.1 = ph.bounce.unwrap_or(out.1);
+                if let Some(layer) = ph.layer { out.2.bit = 1u32 << layer; }
+                if let Some(mask) = ph.mask { out.2.mask = mask; }
             }
         }
         out
@@ -937,7 +1050,7 @@ pub fn run(scene: &Scene, resolved: &Resolved, until: f64) -> Baked {
         let inertia = [((s[1] * s[1] + s[2] * s[2]) / 12.0).max(low), ((s[0] * s[0] + s[2] * s[2]) / 12.0).max(low), ((s[0] * s[0] + s[1] * s[1]) / 12.0).max(low)];
         let mass = ph.mass.unwrap_or_else(|| (volume * 500.0_f64).max(0.001));
         let (f, b) = (ph.friction.unwrap_or(0.5), ph.bounce.unwrap_or(0.2));
-        solids.push(Solid { name: path.to_string(), parts, points, balls, bounds, friction: f, bounce: b, kind: Kind::Body(bodies.len()), now: Affine::IDENTITY, back: Affine::IDENTITY, prev: Affine::IDENTITY });
+        solids.push(Solid { name: path.to_string(), filter: surface(path).2, parts, points, balls, bounds, friction: f, bounce: b, kind: Kind::Body(bodies.len()), now: Affine::IDENTITY, back: Affine::IDENTITY, prev: Affine::IDENTITY });
         let spin_rad = ph.spin.map(|s| [s[0].to_radians(), s[1].to_radians(), s[2].to_radians()]).unwrap_or([0.0; 3]);
         bodies.push(Body {
             solid: solids.len() - 1,
@@ -960,11 +1073,21 @@ pub fn run(scene: &Scene, resolved: &Resolved, until: f64) -> Baked {
             lost: false,
             touching: Vec::new(),
             held: false,
+            external: ph,
+            attached: false,
+            penetration: 0.,
+            impulse: 0.,
+            splits: 0,
         });
         names.push(path.to_string());
     }
     // Everything else with a shape is in the way.
     for (name, obj) in &scene.objects {
+        // Deforming surfaces receive one-way contacts. Their rest poses
+        // must not leave invisible rigid obstacles in the world.
+        if obj.cloth.is_some() || obj.deform.is_some() || obj.skin.is_some() {
+            continue;
+        }
         let (Some(shape), Some(size)) = (&obj.shape, resolved.nodes[name].shape_size) else { continue };
         if body_paths.iter().any(|b| within(name, b)) {
             continue;
@@ -977,9 +1100,9 @@ pub fn run(scene: &Scene, resolved: &Resolved, until: f64) -> Baked {
         let (Some(back), Some(bounds)) = (node.world.inverse(), node.own) else { continue };
         match describe(scene, name, &sharp(shape), size, &mut cache) {
             Ok((field, pts)) => {
-                let (friction, bounce) = surface(name);
+                let (friction, bounce, filter) = surface(name);
                 let kind = if node.moves { Kind::Moving(name.clone(), back) } else { Kind::Fixed };
-                solids.push(Solid { name: name.clone(), parts: vec![Part { field, back, scale: stretch(&node.world), brick: brick_of(shape, &node.world) }], points: pts.into_iter().map(|p| node.world.apply(p)).collect(), balls: Vec::new(), bounds, friction, bounce, kind, now: Affine::IDENTITY, back: Affine::IDENTITY, prev: Affine::IDENTITY });
+                solids.push(Solid { name: name.clone(), filter, parts: vec![Part { field, back, scale: stretch(&node.world), brick: brick_of(shape, &node.world) }], points: pts.into_iter().map(|p| node.world.apply(p)).collect(), balls: Vec::new(), bounds, friction, bounce, kind, now: Affine::IDENTITY, back: Affine::IDENTITY, prev: Affine::IDENTITY });
             }
             Err(e) => notes.push(format!("nothing collides with \"{name}\": {}", e.0)),
         }
@@ -987,39 +1110,91 @@ pub fn run(scene: &Scene, resolved: &Resolved, until: f64) -> Baked {
 
     let gravity = wp.gravity.unwrap_or([0.0, -9.81, 0.0]);
     let floor = resolved.extent.map(|e| e.min[1]).unwrap_or(0.0).min(0.0);
-    let mut sim = Sim { scene, resolved, solids, bodies, gravity, ground: has_ground.then_some((wp.friction.unwrap_or(0.5), wp.bounce.unwrap_or(0.2))), floor, last: Vec::new() };
+    let sweeps = bodies.iter().any(|b| b.external.ccd == Some(true));
+    if sweeps {
+        for b in &bodies {
+            if b.external.ccd == Some(true) && solids[b.solid].balls.is_empty() {
+                notes.push(format!("{}: ccd sweeps uniform spherical parts. Use a spherical collision proxy or smaller maxTravel.",solids[b.solid].name));
+            }
+        }
+    }
+    let mut sim = Sim { scene, resolved, solids, bodies, gravity, ground: has_ground.then_some((wp.friction.unwrap_or(0.5), wp.bounce.unwrap_or(0.2))), floor, last: Vec::new(),
+        names: names.iter().cloned().enumerate().map(|(i, n)| (n, i)).collect(),
+        joint_facts: (0..wp.joints.len()).map(|index| JointFact { index, ..Default::default() }).collect(),
+        joints: wp.joints, skip_pairs: Default::default(), next_release: f64::INFINITY,
+        iterations: wp.iterations.unwrap_or(16), sweeps, last_h: 0.,
+    };
+    sim.refresh_links();
+    sim.release_due(0.);
     let n = (until * RATE).ceil() as usize;
     let mut samples = Vec::with_capacity(n + 1);
     let mut facts: Vec<Fact> = sim.bodies.iter().zip(&names).map(|(b, name)| Fact { path: name.clone(), mass: 1.0 / b.inv_mass, from: b.com0, ..Fact::default() }).collect();
     let pose = |b: &Body| -> [f64; 12] { [b.x[0], b.x[1], b.x[2], b.r[0][0], b.r[0][1], b.r[0][2], b.r[1][0], b.r[1][1], b.r[1][2], b.r[2][0], b.r[2][1], b.r[2][2]] };
-    for k in 0..=n {
+    let mut total_steps = 0;
+    let mut start = 0;
+    let mut checkpoints = Vec::new();
+    let interval = (wp.checkpoint_seconds.unwrap_or(1.) * RATE).round().max(1.) as usize;
+    let drives = replay::Inputs::new(scene);
+    if let Some(old) = previous.filter(|b| identity.is_some() && b.identity == identity && b.bodies == names) {
+        for (slot, c) in old.checkpoints.iter().enumerate().rev() {
+            if c.k <= n && c.k < old.samples.len() && c.drives == drives.prefix(c.k as f64 / RATE)
+                && old.samples[..c.k].iter().all(|s| s.len() == names.len()) && c.restore(&mut sim, &old.samples[c.k]) {
+                start = c.k;
+                total_steps = c.steps;
+                facts.clone_from(&c.facts);
+                samples.extend_from_slice(&old.samples[..start]);
+                checkpoints.extend_from_slice(&old.checkpoints[..slot]);
+                break;
+            }
+        }
+    }
+    for k in start..=n {
         samples.push(sim.bodies.iter().map(pose).collect::<Vec<_>>());
+        if k == n || (k > 0 && k % interval == 0) {
+            checkpoints.push(replay::Checkpoint::save(k, total_steps, drives.prefix(k as f64 / RATE), &sim, &facts));
+            if checkpoints.len() > 32 { checkpoints.remove(0); }
+        }
         if k == n {
             break;
         }
         // Steps short enough that nothing moves more than four millimeters between looks.
         let fastest = sim.bodies.iter().filter(|b| !b.frozen()).map(|b| len(b.v) + len(b.w) * b.reach + len(gravity) / RATE).fold(0.0, f64::max);
-        let steps = ((fastest / 0.004 / RATE).ceil() as usize).clamp(4, 64);
+        let min_steps = wp.substeps.unwrap_or(4);
+        let max_steps = if wp.max_travel.is_some() { 256 } else { 64.max(min_steps) };
+        let steps = ((fastest / wp.max_travel.unwrap_or(0.004) / RATE).ceil() as usize).clamp(min_steps, max_steps);
         let h = 1.0 / RATE / steps as f64;
         for j in 0..steps {
-            let t = k as f64 / RATE + j as f64 * h;
-            sim.step(t, h);
-            for (i, b) in sim.bodies.iter().enumerate() {
-                let f = &mut facts[i];
-                if b.lost {
-                    f.lost.get_or_insert(t);
-                    continue;
+            let mut t = k as f64 / RATE + j as f64 * h;
+            let mut remaining = h;
+            for split in 0..=16 {
+                let interval = if split < 16 && sim.next_release < t + remaining - 1e-10 { sim.next_release - t } else { remaining };
+                let dt = if sim.sweeps && split < 16 { sim.swept_interval(t, interval) } else { interval };
+                sim.step(t, dt);
+                sim.release_due(t + dt);
+                total_steps += 1;
+                for (i, b) in sim.bodies.iter().enumerate() {
+                    let f = &mut facts[i];
+                    if b.lost {
+                        f.lost.get_or_insert(t);
+                        continue;
+                    }
+                    f.top_speed = f.top_speed.max(len(b.v));
+                    f.peak_kinetic_j = f.peak_kinetic_j.max(b.kinetic());
+                    if b.held && f.first_hit.is_none() && b.started {
+                        let who = b.touching.first().map(|s| sim.solids.get(*s).map(|s| s.name.clone()).unwrap_or_else(|| "ground".into())).unwrap_or_default();
+                        f.first_hit = Some((t, who));
+                    }
+                    match (b.asleep, f.rest_at) {
+                        (true, None) => f.rest_at = Some(t),
+                        (false, Some(_)) => f.rest_at = None,
+                        _ => {}
+                    }
                 }
-                f.top_speed = f.top_speed.max(len(b.v));
-                if b.held && f.first_hit.is_none() && b.started {
-                    let who = b.touching.first().map(|s| sim.solids.get(*s).map(|s| s.name.clone()).unwrap_or_else(|| "ground".into())).unwrap_or_default();
-                    f.first_hit = Some((t, who));
+                if dt == remaining {
+                    break;
                 }
-                match (b.asleep, f.rest_at) {
-                    (true, None) => f.rest_at = Some(t),
-                    (false, Some(_)) => f.rest_at = None,
-                    _ => {}
-                }
+                remaining -= dt;
+                t += dt;
             }
         }
     }
@@ -1027,6 +1202,12 @@ pub fn run(scene: &Scene, resolved: &Resolved, until: f64) -> Baked {
         let f = &mut facts[i];
         f.to = b.x;
         f.end_speed = if b.frozen() { 0.0 } else { len(b.v) };
+        f.end_kinetic_j = b.kinetic();
+        f.end_velocity = b.v;
+        f.end_spin_deg = b.w.map(f64::to_degrees);
+        f.peak_penetration_m = b.penetration;
+        f.peak_impulse_ns = b.impulse;
+        f.ccd_splits = b.splits;
         f.turned = len(spin(&b.r)).to_degrees();
         if !b.started {
             f.rest_at = None;
@@ -1038,19 +1219,17 @@ pub fn run(scene: &Scene, resolved: &Resolved, until: f64) -> Baked {
         (f.shake, f.shake_at, f.shake_for) = shaking(&samples, i, b.reach);
     }
     let com = sim.bodies.iter().map(|b| b.com0).collect();
-    Baked { until: n as f64 / RATE, bodies: names, com, samples, facts, notes, seconds: began.elapsed().as_secs_f64() }
+    Baked { until: n as f64 / RATE, bodies: names, com, samples, facts, notes, seconds: began.elapsed().as_secs_f64(),
+        joints: sim.joint_facts, steps: total_steps, resumed_at: start as f64 / RATE, checkpoints, identity }
 }
 
-fn cache_file(scene: &Scene) -> Option<std::path::PathBuf> {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (VERSION, serde_json::to_string(&scene.objects).ok()?, serde_json::to_string(&scene.world).ok()?, scene.dir.to_string_lossy()).hash(&mut h);
+fn cache_file(identity: u64) -> Option<std::path::PathBuf> {
     let dir = std::env::var_os("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(if cfg!(target_os = "macos") { "Library/Caches" } else { ".cache" })))?
         .join("scenewright")
         .join("physics");
-    Some(dir.join(format!("{:016x}.json", h.finish())))
+    Some(dir.join(format!("{identity:016x}.json")))
 }
 
 /// The scene's physics up to at least `until`, from memory, from disk, or worked out now.
@@ -1064,12 +1243,13 @@ pub fn baked(scene: &Scene, resolved: &Resolved, until: f64) -> Option<Arc<Baked
     }
     // Asked for a moment at a time, it is run well past the moment, so it is not run again for the next.
     let want = until.max(scene.render.duration()).max(if held.is_some() { until * 1.5 } else { 0.0 }).clamp(1.0 / RATE, 600.0);
-    let file = cache_file(scene);
-    let from_disk = file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice::<Baked>(&b).ok()).filter(|b| b.until + 1e-6 >= want.min(until.max(scene.render.duration())));
+    let identity = replay::identity(scene);
+    let file = identity.and_then(cache_file);
+    let from_disk = file.as_ref().filter(|_| held.is_none()).and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice::<Baked>(&b).ok());
     let out = Arc::new(match from_disk {
-        Some(b) => b,
-        None => {
-            let b = run(scene, resolved, want);
+        Some(b) if b.valid_for(identity, want, scene) => b,
+        old => {
+            let b = simulate(scene, resolved, want, identity, held.as_deref().or(old.as_ref()));
             if let Some(f) = &file {
                 if let Some(dir) = f.parent() {
                     let _ = std::fs::create_dir_all(dir);

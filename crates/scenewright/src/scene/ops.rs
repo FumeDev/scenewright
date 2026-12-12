@@ -27,6 +27,9 @@ define    {"op":"define","name":"part","params":{"r":"length"},"shape":{"kind":"
           {"op":"add","path":"example","definition":"part","params":{"r":{"mm":40}}}
           Definitions may include an objects map by relative path. Change params on the instance or redefine the source.
 field     {"op":"field","name":"grain","expr":{"noise":{"mul":["position",40]}}}
+          CPU geometry fields can query a target shape or path in local coordinates:
+          {"op":"field","name":"distance","expr":{"surface":{"target":{"kind":"sphere","radius":1},"channel":"signedDistance"}}}
+          {"op":"field","name":"falloff","expr":{"curve":{"target":[[0,0,0],[1,0,1]],"channel":"distance"}}}
           {"op":"material","name":"finish","channels":{"roughness":{"mix":[0.2,0.8,{"field":"grain"}]}}}
           {"op":"remove","field":"grain"} or {"op":"remove","definition":"part"} when unused.
 
@@ -45,6 +48,15 @@ add       {"op":"add", "path":"table/top", "shape":{"kind":"box","size":[1.6,0.0
                        tube{path:[[x,y,z],…],radius}: a round tube curving through the points — stems, cables, handles;
                          radius one number or one per point (tapering); straight:true for straight runs
                        mesh{positions:[[x,y,z],…],triangles:[[a,b,c],…],flat,uvs}: your own triangles
+                       cage{positions,faces,cornerUvs,creases,weights,flat,ops}: indexed polygons. See GEOMETRY.md
+                         {"kind":"cage","positions":[[0,0,0],[1,0,0],[1,1,0],[0,1,0]],"faces":[[0,1,2,3]],"ops":[{"op":"solidify","thickness":0.04},{"op":"round","width":0.01}]}
+                         catmullClark{levels,linear} · crease{edges,clear} · loopCut{edge,at} · inset{faces,width,depth}
+                         bridge{from,to,steps} · deleteFaces{faces} · round{width,segments} · mirror{normal,offset,weld}
+                         solidify{thickness,offset,rimCrease} · lattice{grid,moves,bounds,selection} · select{name,field}
+                         selectFeatures{name,from,boundary,creases,valence,minAngle,radius} · mapPoints{field,selection}
+                         offset{by,selection} · relax{iterations,amount,selection,preserveVolume}
+                       patch{control,degree,weights,knotsU,knotsV,steps,chordError,continueU,flip}: rational B-spline surface
+                         {"kind":"patch","control":[[[0,0,0],[1,0,0]],[[0,1,0],[1,1,0.3]]],"steps":[16,16]}
                        isosurface{field,size,cells,level}: sample a scalar on a centered grid, values below level are inside
                        loft{sections:[{z,width,height,x?,y?,twist?},…],sides,profile,interpolation,steps,caps}
                        sweep{path:[[x,y,z],…],profile:[[x,y],…],up,caps}: carry a closed profile along a curve
@@ -52,9 +64,17 @@ add       {"op":"add", "path":"table/top", "shape":{"kind":"box","size":[1.6,0.0
                          select{name,field} · selectEdges{name,minAngle,boundary} · translate{by,selection}
                          subdivide{levels,smooth,pixelSize} · smooth{iterations,amount,selection} · displace{field,amount,direction,selection}
                          extrude{by,field,cap} · bevel{width,minAngle,selection} (closed convex meshes only)
+                         topology{ops,pairQuads,flat} runs cage edits on another shape
+                         project{target,ray,bidirectional,maxDistance,requireHit,amount,offset,selection,uv,normals,weights}
+                         {"op":"project","target":{"kind":"sphere","radius":1},"offset":0.01,"normals":true}
                        No shape: a group.
             instances  [{"pos":[0,0,0],"scale":1,"yaw":30,"tint":[1,0.8,0.6]}] or
                        {"surface":{"kind":"plane","size":[10,10]},"count":1000,"seed":42,"spacing":0.1,"scale":[0.8,1.2]}
+                       {"curve":{"points":[[-1,0,0],[0,0,1],[1,0,0]],"interpolation":"cubic"},"count":24,"jitter":0.1}
+            constraints [{"kind":"follow","target":"handle","offset":[0,0.04,0],"weight":1,"during":[0,2]}]
+                        follow · aim · copyRotation · distance · limit · limitRotation · twoBone · path · roll
+            deform      {kind:"morph",targets:{smile:{weight:1,deltas:[[3,[0,0.01,0]]]}}} or {kind:"cache",rate:24,frames:[…]}
+            skin        {method:"dualQuaternion",rate:30,bones:[…],frames:[…]} · use bakeSkin from scenewright/character
             drivers    {"rotation":[0,{"mul":["time",180]},0]} · position, rotation, scale, visible over render.duration
             position   [x,y,z] of its origin (the center of its box) in its parent's space
             place      {"on":"table"} · {"on":"ground","at":[x,z]} · {"beside":"sofa","side":"left","gap":0.3}
@@ -104,19 +124,32 @@ physics   A field of an object, set with "add" or "set" — not an op of its own
           velocity m/s and spin degrees/s at the start · start: seconds it is held before it is let go
           "body":"fixed" gives a still thing its own friction and bounce · "body":"none": nothing collides with it
           {"op":"world", "physics":{"gravity":[0,-9.81,0], "friction":0.5, "bounce":0.2}}      gravity; the ground's friction and bounce
+          {"op":"set", "path":"ball", "physics":{"mass":1,"force":[2,0,0],"torque":[0,1,0],"linearDamping":0.2,"angularDamping":0.1,"ccd":true}}
+          {"op":"world", "physics":{"iterations":24,"substeps":6,"maxTravel":0.003,"checkpointSeconds":0.5,
+            "joints":[{"kind":"hinge","a":"arm","anchor":[0,2,0],"axis":[0,0,1],"limits":[-45,45],"motor":{"speed":30,"maxEffort":12}},
+                      {"kind":"spring","a":"ball","b":"arm","length":0.25,"stiffness":250,"damping":8}]}}
+          Joints: ball, weld, hinge, slider, distance, rope or spring. Omit b for the world. Points and axes in the initial
+          world frame. Force, torque, motor speed and servo position accept keyframes. Joint release, breakForce and
+          breakTorque detach links. Use layer 0–31 and mask bits on bodies to filter collisions. See PHYSICS.md.
           It runs over render.duration and is the same every time. `sw describe` says what each body does (what it hits,
-          when and where it comes to rest); `sw sheet FILE` shows it. Walls thinner than 4 mm can be passed through.
+          when and where it comes to rest); `sw sheet FILE` shows it. For a fast ball crossing a thin wall use ccd.
+cloth     {"op":"set","path":"fabric","cloth":{"density":0.3,"pins":[{"edge":"zMin"}],"wind":[1,-1,0],"selfCollision":true}}
+          On a sheet or triangulated surface. Optional colliders, damping, pressure, stretchCompliance, bendCompliance,
+          areaCompliance and volumeCompliance for closed shells. Each pin may name a target and release time.
 bake      {"op":"bake", "at":3}        ("path"/"paths" for some bodies only)
           Keep the bodies where the physics has them at that moment, as plain positions and rotations, and remove their
           `physics`: for a still of things that fell where they fell (a spilled box, a pile), or to carry on by hand.
 
 material  {"op":"material", "name":"oak", "base":"matte", "color":"#8a5a2b", "roughness":0.6}      make or change
           channels: {"height":{"mul":[0.0002,{"noise":{"mul":["position",400]}}]}} · local relief in meters, heightStep defaults to 0.0001
-          mix: {a:"name", b:"name", weight:scalar field} · blend opaque parameters, then apply overrides
+          mix: {a:"name", b:"name", weight:scalar field, mode:"parameters" or "lobes"} · opaque surfaces
+          textures: {baseColor:"albedo.png",normal:"normal.png",orm:"packed.png"} · see TRANSPORT.md
+          channels: anisotropy · tangent · conductorEta · conductorK · absorption · abbe · filmNm · filmIor
           coat: {weight, roughness, ior} · a dielectric layer with its own roughness above an opaque base
 camera    {"op":"camera", "name":"main", "target":"table", "azimuth":30, "elevation":20, "fill":0.7}
           or {"op":"camera","name":"door","position":[2,1.6,3],"lookAt":"table"}
           fov: vertical degrees (35) · distance: meters · blur: background blur as a share of the frame height (0.01 subtle, 0.03 clear, 0.05 strong)
+          frameFill: 0.8 · fit moving targets, with optional zoomRate limit in degrees per second
           aperture: f-number · apertureBlades · focus: path or meters (keyframes allowed)
           cuts: [1,3.5] declares frame-aligned edits in the camera signals and resets tracking and light history
           sensorMm: [36,24] · focalLengthMm: 50 (or keys, replaces fov) · shutterSeconds: 0.01 · iso: 100 (optional relative exposure)
@@ -129,6 +162,8 @@ world     {"op":"world", "lighting":"soft", "sun":{"azimuth":-40,"elevation":50,
           volume: {scattering, absorption, radius, center, anisotropy, field or shader} · inverse metres, path tracer
           ground: true (shadows only) | false | {color,roughness,material} (a preset or a scene material) · fog{density,color} (path tracer)
 render    {"op":"render", "size":[1920,1080], "engine":"pathtrace", "samples":64, "duration":4, "fps":30, "camera":"main"}
+          shots: [{"at":0,"camera":"wide"},{"at":1,"camera":"detail"}] · named rigs in scene time, replaces camera
+          denoiseStrength: 0 to 4 · adaptiveThreshold: 0 to 1 · indirectClamp: nonnegative · zero disables each
           samples: light paths per pixel (64; 256–1024 for a clean final) · bounces (6; 16 by itself when the scene has glass)
           exposure: brightness multiplier (1) · shutter: motion blur, share of a frame (0)
           motionSubsteps: 1–32 · lens also accepts distortion, dispersion and balance [r,g,b]
@@ -307,9 +342,17 @@ impl Batch {
             }
         };
         for obj in self.scene.objects.values_mut() {
+            for c in &mut obj.constraints { c.rewrite(&fix); }
+            if let Some(c) = &mut obj.cloth { c.rewrite(&fix); }
             if let Some(p) = &mut obj.place {
                 p.on.iter_mut().for_each(&fix);
                 p.beside.iter_mut().for_each(&fix);
+            }
+        }
+        if let Some(p) = &mut self.scene.world.physics {
+            for joint in &mut p.joints {
+                fix(&mut joint.a);
+                joint.b.iter_mut().for_each(&fix);
             }
         }
         for cam in self.scene.cameras.values_mut() {
@@ -320,6 +363,17 @@ impl Batch {
                     Target::Paths(ps) => ps.iter_mut().for_each(&fix),
                     Target::Point(_) | Target::Animated(_) => {}
                 }
+            }
+        }
+    }
+
+    fn detach_joints(&mut self, paths: &[String]) {
+        if let Some(p) = &mut self.scene.world.physics {
+            let before = p.joints.len();
+            p.joints.retain(|j| !paths.contains(&j.a) && j.b.as_ref().is_none_or(|b| !paths.contains(b)));
+            let count = before - p.joints.len();
+            if count > 0 {
+                self.notes.push(format!("removed {count} attached physics joint{}", if count==1 {""} else {"s"}));
             }
         }
     }
@@ -452,6 +506,7 @@ impl Batch {
                     }
                 }
                 let gone: Vec<String> = self.scene.subtree(&path).map(str::to_string).collect();
+                self.detach_joints(&gone);
                 for p in &gone {
                     self.scene.objects.remove(p);
                     self.touched.retain(|t| t != p);
@@ -531,6 +586,11 @@ impl Batch {
                     return err(format!("copy: with `count`, put # in `to` where the number goes: \"{to}.#\" makes {to}.2, {to}.3, …"));
                 }
                 let spread = step.is_some() || around.is_some();
+                let joints: Vec<_> = self.scene.world.physics.iter().flat_map(|p| &p.joints)
+                    .filter(|j| within(&j.a, &path) && j.b.as_ref().is_none_or(|b| within(b, &path)))
+                    .cloned().collect();
+                let undo = if joints.is_empty() { None } else { Some(resolve_partial(&self.scene, &path)?.inverse()
+                    .ok_or_else(|| SceneError(format!("copy: cannot transform joints on the zero-scale group {path}")))?) };
                 let resolved = if spread { Some(resolve(&self.scene)?) } else { None };
                 let source: Vec<(String, Object)> = self.scene.subtree(&path).map(|p| (p.to_string(), self.scene.objects[p].clone())).collect();
                 for i in 1..=count {
@@ -541,7 +601,18 @@ impl Batch {
                     self.free(&name, "copy it")?;
                     self.ensure_parents(&name);
                     for (p, o) in &source {
-                        self.scene.objects.insert(format!("{name}{}", &p[path.len()..]), o.clone());
+                        let mut copy = o.clone();
+                        if let Some(c) = &mut copy.cloth {
+                            c.rewrite(|p| if within(p, &path) { *p = format!("{name}{}", &p[path.len()..]); });
+                        }
+                        for c in &mut copy.constraints {
+                            c.rewrite(|target| {
+                                if within(target, &path) {
+                                    *target = format!("{name}{}", &target[path.len()..]);
+                                }
+                            });
+                        }
+                        self.scene.objects.insert(format!("{name}{}", &p[path.len()..]), copy);
                     }
                     let mut root = self.scene.objects[&name].clone();
                     if let Some(resolved) = &resolved {
@@ -574,6 +645,18 @@ impl Batch {
                         root = patch_object(&root, map.clone()).map_err(|e| SceneError(format!("copy \"{name}\": {}", e.0)))?;
                     }
                     self.scene.objects.insert(name.clone(), root);
+                    if let Some(undo) = &undo {
+                        let transform = resolve_partial(&self.scene, &name)?.then(undo);
+                        let remap = |p: &str| format!("{name}{}", &p[path.len()..]);
+                        for mut j in joints.iter().cloned() {
+                            j.a = remap(&j.a);
+                            j.b = j.b.as_deref().map(remap);
+                            j.anchor = j.anchor.map(|p| transform.apply(p));
+                            j.anchor_b = j.anchor_b.map(|p| transform.apply(p));
+                            j.axis = j.axis.map(|a| super::settle::mv(&transform.m,a));
+                            self.scene.world.physics.as_mut().expect("copied joints").joints.push(j);
+                        }
+                    }
                     self.touch(&name);
                 }
             }
@@ -661,6 +744,7 @@ impl Batch {
                 }
                 let done = super::physics::baked(&self.scene, &resolved, at).ok_or_else(|| SceneError("bake: the physics could not be run".into()))?;
                 let mut kept = 0;
+                let mut detached = Vec::new();
                 for path in bodies.iter().filter(|p| only.as_ref().map(|o| o.contains(p)).unwrap_or(true)) {
                     let Some(about) = done.about(path, at) else { continue };
                     let parent = match parent_of(path) {
@@ -675,9 +759,11 @@ impl Batch {
                     obj.position = v(local.t);
                     obj.rotation = if rot.iter().all(|a| a.abs() < 1e-6) { None } else { v(rot) };
                     obj.physics = None;
+                    detached.push(path.clone());
                     kept += 1;
                     self.touch(path);
                 }
+                self.detach_joints(&detached);
                 let moving: Vec<&str> = done.facts.iter().filter(|f| f.rest_at.is_none_or(|t| t > at) && only.as_ref().map(|o| o.contains(&f.path)).unwrap_or(true)).map(|f| f.path.as_str()).collect();
                 self.notes.push(format!(
                     "{kept} bod{} kept as {} at {at} s; {} `physics` is removed, so {} still now{}",
@@ -761,6 +847,8 @@ impl Batch {
                 self.scene.world = w;
             }
             "render" => {
+                if map.get("camera").is_some_and(|v| !v.is_null()) { map.entry("shots").or_insert(serde_json::json!([])); }
+                if map.get("shots").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) { map.entry("camera").or_insert(Value::Null); }
                 let r: Render = patched(&self.scene.render, map).map_err(|e| SceneError(format!("render: {}", e.0)))?;
                 self.scene.render = r;
             }
@@ -798,7 +886,7 @@ pub fn apply(scene: &Scene, ops: &[Value]) -> Result<Applied> {
     for (i, op) in ops.iter().enumerate() {
         batch.apply(op).map_err(|e| if ops.len() > 1 { SceneError(format!("operation {} of {}: {} — nothing was changed", i + 1, ops.len(), e.0)) } else { e })?;
     }
-    super::program::compile(&mut batch.scene)?;
+    super::program::compile_after(&mut batch.scene,Some(scene))?;
     // References are paths like any other: "/table/top" and "table/top" are the same object.
     let tidy = |name: &mut String| {
         if name != "ground" {
@@ -808,9 +896,17 @@ pub fn apply(scene: &Scene, ops: &[Value]) -> Result<Applied> {
         }
     };
     for obj in batch.scene.objects.values_mut() {
+        for c in &mut obj.constraints { c.rewrite(tidy); }
+        if let Some(c) = &mut obj.cloth { c.rewrite(tidy); }
         if let Some(p) = &mut obj.place {
             p.on.iter_mut().for_each(tidy);
             p.beside.iter_mut().for_each(tidy);
+        }
+    }
+    if let Some(p) = &mut batch.scene.world.physics {
+        for j in &mut p.joints {
+            tidy(&mut j.a);
+            j.b.iter_mut().for_each(tidy);
         }
     }
     for cam in batch.scene.cameras.values_mut() {

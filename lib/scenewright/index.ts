@@ -623,7 +623,7 @@ export interface ComputeOptions {
 }
 
 /** The simulate() block being built, and the repeat() blocks around the current call. */
-let loopNow: { group: number; substeps: number; stateless?: boolean } | null = null;
+let loopNow: { group: number; substeps: number; stateless?: boolean; shutter?: boolean } | null = null;
 let repeatsNow: [block: number, times: number][] = [];
 let loopCount = 0;
 
@@ -682,15 +682,20 @@ export function repeat(times: number, build: () => void): void {
  * inputs alone, with no memory of earlier frames: sorting, culling, building a lookup grid,
  * turning one buffer into another. `repeat()` works inside. Seeking never replays them, and if
  * nothing they read changes over time they run only once for the whole video.
+ * Pass { shutter: true } when the compute group produces time-varying buffers
+ * for sampled images. The native renderer re-evaluates it within an exposure
+ * and restores nominal frame time afterward. Every invocation must overwrite
+ * its outputs without relying on the previous invocation.
  *
  *   derive(() => {
  *     compute(depthKeys, { bind: { splats, order }, params: { eye: camera.eye } });
  *     repeat(passes, () => compute(sortPass, { bind: { order } }));
  *   });
  */
-export function derive(build: () => void): void {
+export function derive(build: () => void, options: { shutter?: boolean } = {}): void {
+  check(options, ["shutter"], "derive()");
   if (loopNow) throw new Error("derive(): cannot be used inside simulate(), repeat() or another derive()");
-  loopNow = { group: ++loopCount, substeps: 1, stateless: true };
+  loopNow = { group: ++loopCount, substeps: 1, stateless: true, shutter: options.shutter };
   try {
     build();
   } finally {
@@ -725,6 +730,7 @@ export function compute(kernel: Kernel | string, options: ComputeOptions): void 
     params: options.params ?? {}, bind: bindIds(options.bind, "compute()"),
     count, step: options.step ?? "step", init, substeps: loopNow?.substeps ?? options.substeps ?? 1,
     group: loopNow?.group ?? null, repeats: repeatsNow, stateless: loopNow?.stateless ?? false,
+    resample: loopNow?.shutter,
   });
 }
 
@@ -907,13 +913,14 @@ export function clip(src: string, options: ClipOptions = {}): Clip {
   return { id, kind: "clip", size: [info.width, info.height], start, end: start + duration, duration, source: info };
 }
 
-/** An image file (PNG, JPEG, WebP or linear Radiance HDR) as a texture at the file's own size. */
-export function picture(src: string, options: { id?: string; when?: [number, number] } = {}): Tex {
-  check(options, ["id", "when"], "picture()");
+/** An image file (PNG, JPEG, WebP or linear Radiance HDR) as a texture at the file's own size.
+ * Set data:true for raw, independent linear channels such as normals and packed masks. */
+export function picture(src: string, options: { id?: string; when?: [number, number]; data?: boolean } = {}): Tex {
+  check(options, ["id", "when", "data"], "picture()");
   const site = stack();
   const info = JSON.parse(__sw.media(src, site[0]?.file ?? "", "picture"));
   const id = nodeId("picture", options.id);
-  nodes.push({ id, kind: "picture", stack: site, t0: origin, when: whenOf(options.when), src: info.path });
+  nodes.push({ id, kind: "picture", stack: site, t0: origin, when: whenOf(options.when), src: info.path, ...(options.data ? { data:true } : {}) });
   return { id, kind: "picture", size: [info.width, info.height] };
 }
 

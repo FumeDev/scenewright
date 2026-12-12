@@ -15,8 +15,10 @@
  * The command line renders a scene file directly (`sw view room.scene.json`), which is `sceneFilm`.
  */
 import { image, measure, picture, rect, rgb, scriptStack, text, vector, video, videoInfo, type Signal, type Tex } from "scenewright";
-import { environment, environmentView, boxMesh, cylinderMesh, gridMesh, latheMesh, model, sphereMesh, stage, torusMesh, type Mesh, type Object3D, type ObjectOptions, type StageOptions } from "scenewright/stage";
+import { passes, environment, environmentView, boxMesh, cylinderMesh, gridMesh, latheMesh, model, sphereMesh, stage, torusMesh, type Mesh, type Object3D, type ObjectOptions, type StageOptions } from "scenewright/stage";
 import { solidMesh, type Solid } from "scenewright/solid";
+import { deformed, type Deformation } from "scenewright/deformed";
+import { skinned, type Skin } from "scenewright/character";
 
 declare const __sw: { scene(file: string, from: string, view: string): string; emit(name: string, data: string): void };
 
@@ -42,6 +44,7 @@ export interface View {
 }
 
 interface Lowered {
+  denoiseStrength?: number; adaptiveThreshold?: number; indirectClamp?: number;
   pass?: StageOptions["pass"];
   size: [number, number]; fps: number; duration: number; still: boolean;
   engine: string; samples?: number; bounces?: number; shutter?: number; rollingReadout?: number; readoutBands?: number; exposure?: number;
@@ -54,12 +57,14 @@ interface Lowered {
 }
 
 interface LoweredObject {
+  deform?: Deformation;
+  skin?: Skin;
   instances?: ObjectOptions["instances"];
   instanceScale?: V3;
   id: string;
   shape: { kind: string } & Record<string, unknown>;
   size: V3;
-  material: { sampleEmission?: boolean; coat?: { weight?: number; roughness?: number; ior?: number }; base?: string; color?: unknown; roughness?: Signal; metallic?: Signal; emissive?: Signal; transmission?: Signal; translucency?: Signal; scatter?: number; ior?: number; shader?: string; image?: { file: string; size: [number, number]; map: string; bump: number } | null };
+  material: { sampleEmission?: boolean; coat?: { weight?: number; roughness?: number; ior?: number }; base?: string; color?: unknown; roughness?: Signal; metallic?: Signal; emissive?: Signal; transmission?: Signal; translucency?: Signal; scatter?: number; ior?: number; shader?: string; image?: LegacyImage | MappedImage | null };
   visible?: Signal; castShadow?: boolean; lint?: boolean;
   /** Spheres: how finely to mesh it, from how large it is in the picture. */
   segments?: number;
@@ -174,23 +179,43 @@ function meshOf(o: LoweredObject): Mesh {
   return mesh;
 }
 
+interface Projection { size: [number,number]; map: "box"|"uv"; bump: number }
+interface LegacyImage extends Projection { file: string }
+interface MapSource { file: string; data: boolean; channel: "r"|"g"|"b"|"a" }
+interface MappedImage extends Projection {
+  maps: Partial<Record<"baseColor"|"normal"|"roughness"|"metallic"|"occlusion"|"orm"|"height"|"emissive",MapSource>>;
+  normalScale: number; normalY: "up"|"down"; occlusionStrength: number;
+}
+const mapKey = (source: MapSource) => (source.data ? "data:" : "color:") + source.file;
+
 /** The scene's pictures on one sheet, and where each lies on it. */
-interface Sheet { atlas: Tex; rects: Map<string, [number, number, number, number]> }
+type ImageRect = [number, number, number, number, number];
+interface Sheet { atlas: Tex; rects: Map<string, ImageRect> }
 
 function sheetOf(data: Lowered, id: string): Sheet | null {
-  const files = [...new Set(data.objects.map((o) => o.material.image?.file).filter((f): f is string => !!f))];
+  const sources = new Map<string,MapSource>();
+  for (const o of data.objects) {
+    const img = o.material.image;
+    if (!img) continue;
+    const maps: MapSource[] = "maps" in img ? Object.values(img.maps) : [{ file:img.file, data:false, channel:"r" }];
+    for (const source of maps) sources.set(mapKey(source),source);
+  }
+  const files = [...sources.keys()];
   if (files.length === 0 || data.clay) return null;
   if (files.length > 36) throw new Error(`scene: ${files.length} different material images; a scene can use up to 36`);
   const cols = Math.ceil(Math.sqrt(files.length)), rows = Math.ceil(files.length / cols);
   const cell = files.length > 16 ? 512 : 1024;
-  const rects = new Map<string, [number, number, number, number]>();
-  files.forEach((f, k) => rects.set(f, [(k % cols) / cols, Math.floor(k / cols) / rows, 1 / cols, 1 / rows]));
+  const rects = new Map<string, ImageRect>();
+  files.forEach((f, k) => rects.set(f, [(k % cols) / cols, Math.floor(k / cols) / rows, 1 / cols, 1 / rows, Math.log2(cell)]));
   // Laid onto the sheet a few at a time: a kernel reads only so many textures.
   let atlas: Tex | null = null;
   for (let from = 0; from < files.length; from += 6) {
     const part = files.slice(from, from + 6);
     const bind: Record<string, Tex> = {};
-    part.forEach((f, j) => (bind[`p${j}`] = picture(f, { id: `${id}.image${from + j}` })));
+    part.forEach((f, j) => {
+      const source = sources.get(f)!;
+      bind["p"+j] = picture(source.file, { id:id+".image"+(from+j), data:source.data });
+    });
     if (atlas) bind.before = atlas;
     atlas = image(`${part.map((_, j) => `var p${j}: texture_2d<f32>;`).join("\n")}
 ${atlas ? "var before: texture_2d<f32>;" : ""}
@@ -202,41 +227,165 @@ ${part.map((_, j) => `    if (k == ${from + j}) { return sample(p${j}, f); }`).j
     return ${atlas ? "sample(before, uv)" : "vec4f(1.0)"};
 }`, { id: `${id}.images${from ? from / 6 : ""}`, bind, size: [cols * cell, rows * cell] });
   }
-  return { atlas: atlas!, rects };
+  // A box-filtered pyramid in linear light. Each source tile is a power of
+  // two, so one bilinear read at each target center averages exactly the four
+  // parent texels. The last level has one texel per image, never per atlas.
+  const width = cols * cell, height = rows * cell;
+  const pyramid = [atlas!];
+  for (let side = cell / 2; side >= 1; side /= 2) {
+    pyramid.push(image("var src: texture_2d<f32>; fn image(uv: vec2f) -> vec4f { return sample(src, uv); }", {
+      id: `${id}.mip${pyramid.length}`, size: [cols * side, rows * side], bind: { src: pyramid[pyramid.length - 1] },
+    }));
+  }
+  // Pack once so ray, fragment and compute kernels all read the same filter,
+  // in a single binding. The base occupies 2/3 of the width, levels 1..N
+  // are stacked vertically in the rest. See sw_mip_rect in the surface WGSL.
+  const packed = image(`${pyramid.map((_, i) => `var mip${i}: texture_2d<f32>;`).join("\n")}
+fn image(uv: vec2f) -> vec4f {
+    let q = uv * vec2f(1.5, 1.0);
+    if (q.x < 1.0) { return sample(mip0, q); }
+${pyramid.slice(1).map((_, j) => {
+    const k = 2 ** (j + 1);
+    return `    if (q.y < ${1 - 1/k}) { return sample(mip${j+1}, q * ${k}.0 - vec2f(${k}.0, ${k-2}.0)); }`;
+  }).join("\n")}
+    return vec4f(0.);
+}`, { id: `${id}.mips`, size: [width * 1.5, height], bind: Object.fromEntries(pyramid.map((tex, i) => ["mip"+i, tex])) });
+  return { atlas: packed, rects };
 }
 
 /** WGSL that reads a material's picture at a surface point, and the default surface that wears it. */
-function imageCode(img: NonNullable<LoweredObject["material"]["image"]>, rect: [number, number, number, number], own: string | undefined): string {
-  const r = `vec4f(${rect.map((v) => v.toFixed(6)).join(", ")})`;
+function imageCode(img: LegacyImage, rect: ImageRect, own: string | undefined): string {
+  const r = `vec4f(${rect.slice(0,4).map((v) => v.toFixed(9)).join(", ")})`;
   const size = `vec2f(${img.size[0].toFixed(6)}, ${img.size[1].toFixed(6)})`;
   const read = img.map === "uv"
-    ? `fn material_image_at(p: vec3f, n: vec3f, uv: vec2f) -> vec4f { return scene_image(${r}, uv / ${size}); }`
-    : `fn material_image_at(p: vec3f, n: vec3f, uv: vec2f) -> vec4f {
+    ? `fn material_image_grad(pt: SurfacePoint, p: vec3f, n: vec3f, uv: vec2f) -> vec4f { let s = ${size}; return sw_mip_image(${r}, uv / s, pt.uvDx / s, pt.uvDy / s, ${rect[4]}.0); }`
+    : `fn material_image_grad(pt: SurfacePoint, p: vec3f, n: vec3f, uv: vec2f) -> vec4f {
     // Laid on from the three pairs of sides, each weighted by how squarely the surface faces it.
     var w = pow(abs(n), vec3f(4.0));
     w = w / max(w.x + w.y + w.z, 1e-6);
     let s = ${size};
     // (Half a repeat off, so the middle of the picture, not its edge, is at the middle of the object.)
-    return scene_image(${r}, vec2f(p.z, p.y) / s + 0.5) * w.x + scene_image(${r}, vec2f(p.x, p.z) / s + 0.5) * w.y + scene_image(${r}, vec2f(p.x, p.y) / s + 0.5) * w.z;
+    return sw_mip_image(${r}, p.zy / s + 0.5, pt.localDx.zy / s, pt.localDy.zy / s, ${rect[4]}.0) * w.x + sw_mip_image(${r}, p.xz / s + 0.5, pt.localDx.xz / s, pt.localDy.xz / s, ${rect[4]}.0) * w.y + sw_mip_image(${r}, p.xy / s + 0.5, pt.localDx.xy / s, pt.localDy.xy / s, ${rect[4]}.0) * w.z;
 }`;
   const head = `${read}
+/// Legacy unfiltered lookup without a pixel footprint.
+fn material_image_at(p: vec3f, n: vec3f, uv: vec2f) -> vec4f {
+    var pt: SurfacePoint;
+    return material_image_grad(pt, p, n, uv);
+}
 /// This material's picture at the point being shaded.
-fn material_image(pt: SurfacePoint) -> vec4f { return material_image_at(pt.local, transpose(object_turn) * pt.normal, pt.uv); }
+fn material_image(pt: SurfacePoint) -> vec4f { return material_image_grad(pt, pt.local, transpose(object_turn) * pt.normal, pt.uv); }
 /// The surface wearing the picture: its color, and its relief if the material asks for one.
 fn material_surface(pt: SurfacePoint, base: Surface) -> Surface {
     var s = base;
     let n = transpose(object_turn) * pt.normal;
-    let c = material_image_at(pt.local, n, pt.uv);
+    let c = material_image_grad(pt, pt.local, n, pt.uv);
     s.color = base.color * c.rgb;
 ${img.bump > 0 && img.map !== "uv" ? `    let e = ${(Math.min(img.size[0], img.size[1]) / 512).toFixed(7)};
     let h = luma(c.rgb);
-    let g = vec3f(luma(material_image_at(pt.local + vec3f(e, 0.0, 0.0), n, pt.uv).rgb) - h, luma(material_image_at(pt.local + vec3f(0.0, e, 0.0), n, pt.uv).rgb) - h, luma(material_image_at(pt.local + vec3f(0.0, 0.0, e), n, pt.uv).rgb) - h) / e;
+    let g = vec3f(luma(material_image_grad(pt, pt.local + vec3f(e, 0.0, 0.0), n, pt.uv).rgb) - h, luma(material_image_grad(pt, pt.local + vec3f(0.0, e, 0.0), n, pt.uv).rgb) - h, luma(material_image_grad(pt, pt.local + vec3f(0.0, 0.0, e), n, pt.uv).rgb) - h) / e;
     s.normal = bump(s.normal, object_turn * g, ${img.bump.toFixed(6)});` : ""}
     return s;
 }
 `;
   return head + (own ?? "fn surface(pt: SurfacePoint, base: Surface) -> Surface { return material_surface(pt, base); }");
 }
+
+/** A registered set uses one projection and footprint for every channel.
+ * Multiple swizzles of one file share a filtered read and a single atlas tile. */
+function textureCode(img: MappedImage, rects: Sheet["rects"], own: string | undefined): string {
+  const {maps} = img;
+  const literal = (v: number) => v.toExponential(9);
+  const rect = (src: MapSource) => "vec4f(" + rects.get(mapKey(src))!.slice(0,4).map(literal).join(", ") + ")";
+  const size = "vec2f(" + img.size.map(literal).join(", ") + ")";
+  const levels = rects.values().next().value![4] + ".0";
+  const uv = img.map === "uv";
+  const planes = (r: string) => ["zy","xz","xy"].map(pair =>
+    `sw_mip_image(${r}, p.${pair} / scale + 0.5, pt.localDx.${pair} / scale, pt.localDy.${pair} / scale, ${levels})`);
+  const projection = uv ? `return sw_mip_image(area, uv / scale, pt.uvDx / scale, pt.uvDy / scale, ${levels});`
+    : `let weights = sw_map_weights(n);
+    return ${planes("area").map((v,k) => v+" * weights[" + k + "]").join(" +\n        ")};`;
+  const baseLookup = maps.baseColor ? `sw_map_read(pt, ${rect(maps.baseColor)}, p, n, uv)` : "vec4f(1.0)";
+  const reads = new Map<string, string>();
+  const fetch = (src: MapSource) => {
+    const key = mapKey(src);
+    if (!reads.has(key)) reads.set(key, `sw_map_read(pt, ${rect(src)}, pt.local, n, pt.uv)`);
+    return "texel" + Array.from(reads.keys()).indexOf(key);
+  };
+  const properties: string[] = [];
+  if (maps.baseColor) {
+    const c = fetch(maps.baseColor);
+    properties.push(`s.color *= ${c}.rgb / max(1e-6, ${c}.a);`);
+  }
+  if (maps.roughness || maps.orm) {
+    const m = maps.roughness ?? maps.orm!;
+    properties.push(`s.roughness *= ${fetch(m)}.${maps.orm ? "g" : m.channel};`);
+  }
+  if (maps.metallic || maps.orm) {
+    const m = maps.metallic ?? maps.orm!;
+    properties.push(`s.metallic *= ${fetch(m)}.${maps.orm ? "b" : m.channel};`);
+  }
+  if (maps.occlusion || maps.orm) {
+    const m = maps.occlusion ?? maps.orm!;
+    properties.push(`s.occlusion = mix(1.0, ${fetch(m)}.${m.channel}, ${literal(img.occlusionStrength)});`);
+  }
+  if (maps.emissive) properties.push(`s.emissive *= ${fetch(maps.emissive)}.rgb;`);
+  if (maps.normal && img.normalScale > 0) {
+    const decode = (read: string) => `sw_normal_slope(${read}.rgb, ${literal(img.normalScale)}, ${img.normalY === "down" ? "-1.0" : "1.0"})`;
+    if (uv) {
+      properties.push(`let slope = ${decode(fetch(maps.normal))};
+    s.normal = normalize(s.normal + sw_uv_slope(pt, s.tangent, slope.xy));
+    s.roughness = filtered_roughness(s.roughness, slope.z);`);
+    } else {
+      const slopes = planes(rect(maps.normal)).map(decode);
+      properties.push(`let scale = ${size};
+    let p = pt.local;
+    let weights = sw_map_weights(n);
+    let sx = ${slopes[0]};
+    let sy = ${slopes[1]};
+    let sz = ${slopes[2]};
+    // Reorient slopes into the frame of each box face before blending.
+    let delta = weights.x*vec3f(0.,sx.y,sx.x) + weights.y*vec3f(sy.x,0.,sy.y) + weights.z*vec3f(sz.xy,0.);
+    s.normal = normalize(s.normal + object_turn * (delta - n*dot(n,delta)));
+    s.roughness = filtered_roughness(s.roughness, dot(weights,vec3f(sx.z,sy.z,sz.z)));`);
+    }
+  }
+  if (maps.height && img.bump > 0) {
+    const m = maps.height;
+    const shifted = (axis: "Dx"|"Dy",sign: "+"|"-") =>
+      `sw_map_read(pt, ${rect(m)}, pt.local ${sign} 0.5*pt.local${axis}, n, pt.uv ${sign} 0.5*pt.uv${axis}).${m.channel}`;
+    properties.push(`let hx = ${shifted("Dx","+")} - ${shifted("Dx","-")};
+    let hy = ${shifted("Dy","+")} - ${shifted("Dy","-")};
+    s.normal = bump(s.normal, sw_height_gradient(pt,hx,hy), ${literal(img.bump)});`);
+  }
+  const readCode = Array.from(reads.values(),(value,i) => `let texel${i} = ${value};`);
+  return `fn sw_map_weights(normal: vec3f) -> vec3f {
+    let weights = pow(abs(normal), vec3f(4.0));
+    return weights / max(weights.x + weights.y + weights.z, 1e-6);
+}
+fn sw_map_read(pt: SurfacePoint, area: vec4f, p: vec3f, n: vec3f, uv: vec2f) -> vec4f {
+    let scale = ${size};
+    ${projection}
+}
+fn material_image_grad(pt: SurfacePoint, p: vec3f, n: vec3f, uv: vec2f) -> vec4f {
+    return ${baseLookup};
+}
+fn material_image_at(p: vec3f, n: vec3f, uv: vec2f) -> vec4f {
+    var pt: SurfacePoint;
+    return material_image_grad(pt,p,n,uv);
+}
+fn material_image(pt: SurfacePoint) -> vec4f {
+    return material_image_grad(pt,pt.local,transpose(object_turn)*pt.normal,pt.uv);
+}
+fn material_surface(pt: SurfacePoint, base: Surface) -> Surface {
+    var s = base;
+    let n = transpose(object_turn) * pt.normal;
+    ${[...readCode,...properties].join("\n    ")}
+    return s;
+}
+` + (own ?? "fn surface(pt: SurfacePoint, base: Surface) -> Surface { return material_surface(pt,base); }");
+}
+
 
 /** A flat color for an object's name: the same name, the same color. */
 function clayColor(id: string): V3 {
@@ -262,9 +411,21 @@ function look(o: LoweredObject, clay: boolean, sheet: Sheet | null = null): Obje
   if (m.scatter) out.scatter = m.scatter;
   if (m.shader) out.shader = { code: m.shader };
   if (m.image && sheet) {
-    out.shader = { code: imageCode(m.image, sheet.rects.get(m.image.file)!, m.shader) };
-    // The picture is the color unless one was given to tint it.
-    if (out.color === undefined) out.color = "#ffffff";
+    if ("maps" in m.image) {
+      const maps = m.image.maps;
+      out.shader = { code:textureCode(m.image, sheet.rects, m.shader) };
+      // Top-level color and scalar values act as animated multipliers.
+      if (maps.baseColor) out.color ??= "#ffffff";
+      if (maps.roughness || maps.orm) out.roughness ??= 1;
+      if (maps.metallic || maps.orm) out.metallic ??= 1;
+      if (maps.emissive) {
+        out.emissive ??= [1,1,1];
+        out.sampleEmission ??= true;
+      }
+    } else {
+      out.shader = { code: imageCode(m.image, sheet.rects.get("color:"+m.image.file)!, m.shader) };
+      if (out.color === undefined) out.color = "#ffffff";
+    }
   }
   if (m.coat) {
     // Set the base before invoking authored channels or custom code so fields can modify it.
@@ -299,6 +460,12 @@ function objectsOf(data: Lowered, sheet: Sheet | null = null): Object3D[] {
       return { ...made, position: [0, 0, 0], mesh: { vertices: [], indices: [], bounds: [lo, hi] }, parts: parts.map((p) => ({ ...p, mesh: { ...p.mesh, bounds: [lo, hi] } })), options: { ...made.options, position: undefined } };
     }
     const mesh = meshOf(o);
+    if (o.deform || o.skin) {
+      if (o.motion) Object.assign(options, { offset: o.motion.offset, rotate: o.motion.rotate, scale: o.motion.scale });
+      const position: V3 = o.motion?.position ?? [0, 0, 0];
+      if (o.deform) return deformed(mesh, o.deform, options, position, o.matrix);
+      return skinned(mesh, o.skin!, { ...options, position });
+    }
     if (o.instances) return { type: "object3d", mesh, position: [0, 0, 0], options: { ...options, instances: o.instances, scale: o.instanceScale } };
     // Static meshes are baked into world coordinates, while a moving object's
     // profile axis is still the mesh's local Y.
@@ -333,7 +500,7 @@ fn image(uv: vec2f, t: f32) -> vec4f {
   return environment(pano, { id, intensity: env.intensity ?? 1 });
 }
 
-function draw(data: Lowered, id: string, prefix = ""): Tex {
+function draw(data: Lowered, id: string, prefix = "", primaryPasses = false): Tex {
   // Several pictures of one scene in one film: each needs names of its own.
   if (prefix) data = { ...data, objects: data.objects.map((o) => ({ ...o, id: prefix + o.id })) };
   if (data.objects.length === 0) {
@@ -347,7 +514,7 @@ function draw(data: Lowered, id: string, prefix = ""): Tex {
   const cam = data.camera;
   const traced = data.engine === "pathtrace";
   const options: StageOptions = {
-    id,
+    id, primaryPasses,
     camera: { ...cam, target: cam.target as V3 },
     render: traced ? "pathtrace" : "realtime",
   };
@@ -363,6 +530,9 @@ function draw(data: Lowered, id: string, prefix = ""): Tex {
   if (traced) {
     if (data.samples) options.samples = data.samples;
     if (data.bounces) options.bounces = data.bounces;
+    if (data.indirectClamp != null) options.clamp = data.indirectClamp;
+    if (data.adaptiveThreshold != null) options.adaptive = data.adaptiveThreshold === 0 ? false : { threshold: data.adaptiveThreshold };
+    if (data.denoiseStrength != null) options.denoise = data.denoiseStrength === 0 ? false : { strength: data.denoiseStrength };
     if (data.shutter) options.shutter = data.shutter;
     if (data.rollingReadout) {
       options.rollingReadout = data.rollingReadout;
@@ -437,10 +607,24 @@ export function world(src: string, view: View = {}): Tex {
 }
 
 /** A film of one scene alone: what `sw view`, `sw render` and `sw frame` show for a scene file. */
-export function sceneFilm(src: string, view: View & { size?: [number, number] } = {}): object {
+export function sceneFilm(src: string, view: View & { size?: [number, number] } = {}, linear = false): object {
   const data = read(src, view);
   return video({ size: data.size, fps: data.fps, duration: data.duration }, () => {
-    const shot = draw(data, "scene");
+    const shot = draw(data, "scene", "", linear);
+    if (linear && data.objects.length > 0) {
+      // Keep the trace guides reachable for independent readback from the same render.
+      // Use texel loads to preserve premultiplication, HDR and exact subpixel samples.
+      const parts = passes(shot);
+      return image(`var beauty: texture_2d<f32>;
+var guide: texture_2d<f32>;
+var tint: texture_2d<f32>;
+var velocity: texture_2d<f32>;
+var surface_data: texture_2d<f32>;
+fn image(uv: vec2f) -> vec4f {
+    let px = vec2i(uv * vec2f(textureDimensions(beauty)));
+    return texel(beauty, px);
+}`, { id: "scene.linear", bind: { beauty: parts.color, guide: parts.primary!.normal, tint: parts.primary!.color, velocity: parts.motion, surface_data: parts.primary!.properties } });
+    }
     return data.transparent ? shot : throughLens(onColor(shot, data.background, "scene.out"), data.lens);
   });
 }

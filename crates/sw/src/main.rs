@@ -42,6 +42,8 @@ use scenewright::script::{run_script, ScriptOutput};
 use scenewright::sink::{Present, Quality, VideoSink};
 
 mod scene_cmd;
+mod objective;
+mod exr;
 mod query;
 mod explain;
 mod serve;
@@ -103,7 +105,7 @@ struct Common {
 
 impl Common {
     /// A scene file is drawn by a small film made for it (see `scene_cmd::scene_film`): from here on, that film is the script.
-    fn prepare(&mut self, looks: Option<&[String]>) -> Result<()> {
+    fn prepare(&mut self, looks: Option<&[String]>, exr: bool) -> Result<()> {
         if !scene_cmd::is_scene(&self.script) {
             let flag = [("--camera", self.camera.is_some()), ("--look", self.look.is_some()), ("--pathtrace", self.pathtrace), ("--clay", self.clay), ("--pass", self.pass.is_some()), ("--size", self.size.is_some()), ("--hide", !self.hide.is_empty())].into_iter().find(|f| f.1);
             if let Some((name, _)) = flag {
@@ -112,7 +114,11 @@ impl Common {
             anyhow::ensure!(looks.is_none(), "`sw view` shows scene files (NAME.scene.json); for a script use `sw frame` or `sw sheet`");
             return Ok(());
         }
-        let flags = scene_cmd::ViewFlags { camera: self.camera.clone(), look: self.look.clone(), pathtrace: self.pathtrace, realtime: self.realtime, clay: self.clay, pass:self.pass.clone(), size: self.size.clone(), samples: None, hide: self.hide.clone() };
+        if exr {
+            anyhow::ensure!(!self.realtime && self.pass.is_none() && looks.is_none(), "linear EXR output needs a single path-traced view");
+            self.pathtrace = true;
+        }
+        let flags = scene_cmd::ViewFlags { exr, camera: self.camera.clone(), look: self.look.clone(), pathtrace: self.pathtrace, realtime: self.realtime, clay: self.clay, pass:self.pass.clone(), size: self.size.clone(), samples: None, hide: self.hide.clone() };
         let film = scene_cmd::scene_film(&self.script, &flags, looks)?;
         self.scene = Some(std::mem::replace(&mut self.script, film));
         Ok(())
@@ -244,6 +250,18 @@ enum Cmd {
         file:PathBuf,
         path:Option<String>,
     },
+    /// Measure timed spatial, motion, framing and image constraints. Exit nonzero on violations.
+    Verify {
+        file: PathBuf,
+        #[arg(short = 'f', long)] spec: PathBuf,
+    },
+    /// Optimize numeric parameters in a proposed batch without modifying the source scene
+    Fit {
+        file: PathBuf,
+        #[arg(short = 'f', long)] spec: PathBuf,
+        /// Optional operations file, ready for sw do
+        #[arg(short, long)] out: Option<PathBuf>,
+    },
     /// A picture of a scene: from its camera, another (--camera), a fixed look (--look top), or
     /// several looks in one captioned picture (--looks front,right,top,persp)
     View {
@@ -255,7 +273,7 @@ enum Cmd {
         /// Time in seconds (for scenes with animation)
         #[arg(long, short = 't', default_value_t = 0.0)]
         at: f64,
-        /// Output file. Default: out/NAME.png
+        /// Output PNG or scene-linear, multilayer .exr. Default: out/NAME.png
         #[arg(short, long)]
         out: Option<String>,
     },
@@ -283,7 +301,7 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["from", "to"])]
         shot: Option<usize>,
     },
-    /// Write one frame of any texture node as a PNG
+    /// Write a frame of any texture node as PNG, PFM or OpenEXR
     Frame {
         #[command(flatten)]
         common: Common,
@@ -1098,7 +1116,14 @@ fn frame(common: &Common, at: &At, out: &str) -> Result<()> {
     }
     s.program.render_frame(&mut s.engine, f)?;
     let cap = capture(&s.engine, &s.program, at.node.as_deref())?;
-    if out.ends_with(".pfm") {
+    if out.ends_with(".exr") {
+        if common.scene.is_some() && at.node.is_none() && cap.node=="scene.linear" {
+            let get=|id:&str|capture(&s.engine,&s.program,Some(id));
+            exr::write(Path::new(out),&cap,Some((&get("scene.primary-normal")?,&get("scene.primary-color")?,&get("scene.motion")?,&get("scene.primary-properties")?)))?;
+        } else {
+            exr::write(Path::new(out),&cap,None)?;
+        }
+    } else if out.ends_with(".pfm") {
         // The exact scene-linear values (premultiplied RGB), as a portable float map: for comparing renders numerically.
         if let Some(dir) = Path::new(out).parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
@@ -2296,19 +2321,24 @@ fn main() -> ExitCode {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let mut cli = Cli::parse();
+    let json_edit = matches!(&cli.command,Cmd::Do{json:true,..});
     // A scene file given where a script is expected is drawn by the film made for it.
     let looks = match &cli.command {
         Cmd::View { looks, .. } => looks.clone().or(None),
         _ => None,
     };
     let is_view = matches!(cli.command, Cmd::View { .. });
+    let exr = match &cli.command {
+        Cmd::View {out:Some(file),..} | Cmd::Frame {out:file,..} => file.ends_with(".exr"),
+        _ => false,
+    };
     let prepared = match &mut cli.command {
         Cmd::Render { common, .. } | Cmd::Frame { common, .. } | Cmd::Sheet { common, .. } | Cmd::Race { common, .. } | Cmd::Review { common, .. } | Cmd::Stats { common, .. } | Cmd::Probe { common, .. } | Cmd::Table { common, .. }
         | Cmd::Check { common, .. } | Cmd::Graph { common, .. } | Cmd::Inspect { common, .. } | Cmd::Audio { common, .. } | Cmd::Profile { common, .. } | Cmd::Serve { common, .. } | Cmd::Web { common, .. } | Cmd::View { common, .. } => {
             if is_view && !scene_cmd::is_scene(&common.script) {
                 Err(anyhow::anyhow!("`sw view` shows scene files (NAME.scene.json); for a script use `sw frame` or `sw sheet`"))
             } else {
-                common.prepare(looks.as_deref())
+                common.prepare(looks.as_deref(), exr)
             }
         }
         _ => Ok(()),
@@ -2328,6 +2358,8 @@ fn main() -> ExitCode {
         Cmd::Query{file,path,at}=>query::query_cmd(file,path,at),
         Cmd::Evaluate{file,field,at,normal,uv,time}=>scene_cmd::evaluate_cmd(file,field,at,normal,uv,*time),
         Cmd::Sample{file,path,points,seed}=>scene_cmd::sample_cmd(file,path,*points,*seed),
+        Cmd::Verify{file,spec} => objective::run(file,spec,false,None),
+        Cmd::Fit{file,spec,out} => objective::run(file,spec,true,out.as_deref()),
         Cmd::Analyze{file,path}=>scene_cmd::analyze_cmd(file,path.as_deref()),
         Cmd::Ops => {
             scene_cmd::ops_cmd();
@@ -2370,6 +2402,10 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) if json_edit => {
+            println!("{}", serde_json::json!({"ok":false,"error":format!("{e:#}")}));
+            ExitCode::FAILURE
+        }
         Err(e) => {
             match e.downcast_ref::<Failure>() {
                 Some(f) => eprintln!("{f}"),

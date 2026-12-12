@@ -32,7 +32,7 @@ pub struct SurfaceQuery {
     pub curvature: f64,
 }
 
-fn mesh(scene: &Scene, shape: &Shape) -> Result<Arc<Built>> {
+pub(in crate::scene) fn mesh(scene: &Scene, shape: &Shape) -> Result<Arc<Built>> {
     if let Some(b) = build(shape).map_err(SceneError)? {
         return Ok(b);
     }

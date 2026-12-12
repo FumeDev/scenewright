@@ -12,7 +12,7 @@ import {
   buffer, depthOf, draw, image, key, measure, overridable, firstSample, hardwareRays, isSampled, readModel, registerElement, registerStage, renderQuality, renderTier, rgb, scriptStack, text, timeOrigin, uid, vector, video, videoInfo,
   type Buf, type ColorInput, type Kernel, type Sampled, type Signal, type Tex,
 } from "scenewright";
-import { pathtrace, remember, type FogOptions, type TraceItem, type TraceResult } from "scenewright/trace";
+import { SURFACE_WGSL, pathtrace, remember, type FogOptions, type TraceItem, type TraceResult } from "scenewright/trace";
 
 export { passes } from "scenewright/trace";
 
@@ -1007,13 +1007,13 @@ export interface Camera {
    * Depth of field (path tracer only): how blurred the far background is, as a share of the
    * frame height. 0 = everything sharp (default); 0.01 is subtle; 0.04 is a strong portrait look.
    */
-  blur?: number;
+  blur?: Signal;
   /** Or a physical lens: the f-number (2.8, 1.4…) on a 24 mm tall sensor. Scenes are in meters, so small objects need `blur` instead. */
-  aperture?: number;
+  aperture?: Signal;
   /** Active gate height after cropping, in millimeters. */
-  sensorHeightMm?: number;
+  sensorHeightMm?: Signal;
   /** Regular polygon iris, 3–64 blades. Circular when omitted. */
-  apertureBlades?: number;
+  apertureBlades?: Signal;
   /**
    * What is sharp: an object, a distance in meters from the camera, or a focus pull between
    * objects — `focus: focusPull([0, ring], [4, mug])`. Default: the target.
@@ -1038,6 +1038,7 @@ const LIGHTING: Record<LightingName, Light> = {
 };
 
 export interface StageOptions {
+  primaryPasses?: boolean;
   /** Diagnostic surface evaluation before lighting and tonemapping. */
   pass?: "normals" | "albedo" | "roughness" | "metallic" | "depth" | "uv" | "curvature" | "emission" | "properties";
   id?: string;
@@ -1269,9 +1270,7 @@ var<storage, read> stage_verts: array<MeshVertex>;
 var<storage, read> stage_indices: array<u32>;
 
 /// What your surface() hook receives about the point being shaded.
-struct SurfacePoint { world: vec3f, local: vec3f, normal: vec3f, uv: vec2f, time: f32, view: vec3f }
-/// What surface() returns: change any field of \`base\` and return it.
-struct Surface { color: vec3f, metallic: f32, roughness: f32, emissive: vec3f, normal: vec3f, opacity: f32, transmission: f32, ior: f32, translucency: f32, scatter: f32, coat: f32, coatRoughness: f32, coatIor: f32 }
+${SURFACE_WGSL.replace("SURFACE_IMAGES", "stage_images")}
 
 //IMAGES var stage_images: texture_2d<f32>;
 /// A picture from the stage's sheet of pictures (\`images\`): \`rect\` is where it lies on the sheet, \`uv\` repeats.
@@ -1430,8 +1429,14 @@ fn stage_shade(v: StageV, t: f32, p: Params) -> vec4f {
 //INSTANCED    turn.y += v.origin_yaw.w;
     object_turn = stage_rotation(turn);
     camera_eye = eye;
-    let base = Surface(p.base_color * v.tint, p.metallic, p.roughness, p.emissive * v.tint, normalize(v.normal), p.opacity, 0.0, 1.5, p.translucency, 0.0, 0.0, 0.1, 1.5);
-    let s = surface(SurfacePoint(v.world, v.local, base.normal, v.uv, t, view), base);
+    var base = sw_base(p.base_color * v.tint, p.metallic, p.roughness, p.emissive * v.tint, normalize(v.normal), p.opacity, 0.0, 1.5, p.translucency, 0.0);
+    let dx = dpdx(v.world);
+    let dy = dpdy(v.world);
+    let du = dpdx(v.uv);
+    let dv = dpdy(v.uv);
+    base.tangent = sw_uv_tangent(base.normal, dx, dy, du, dv);
+    let s = surface(SurfacePoint(v.world, v.local, base.normal, v.uv, t, view,
+        dx, dy, dpdx(v.local), dpdy(v.local), du, dv, max(length(dx), length(dy))), base);
     var n = normalize(s.normal);
     if (p.flat_normals > 0.5) { n = normalize(cross(dpdx(v.world), dpdy(v.world))); }
     if (dot(n, view) < 0.0) { n = -n; }
@@ -1451,10 +1456,15 @@ fn stage_shade(v: StageV, t: f32, p: Params) -> vec4f {
     let vdh = max(dot(view, h), 0.0);
     let rough = clamp(s.roughness, 0.03, 1.0);
     let a2 = rough * rough * rough * rough;
-    let f0 = mix(vec3f(0.04), s.color, s.metallic);
+    let metal = sw_metal_reflectance(s, 1.0);
+    let f0 = mix(vec3f(0.04), metal, s.metallic);
     let fresnel = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);
     let dd = ndh * ndh * (a2 - 1.0) + 1.0;
-    let ndf = a2 / (3.14159265 * dd * dd);
+    var ndf = a2 / (3.14159265 * dd * dd);
+    if (abs(s.anisotropy) > 1e-5) {
+        let basis = sw_spec_frame(n, s.tangent);
+        ndf = sw_spec_ndf(transpose(basis)*h, sw_spec_axes(rough*rough, s.anisotropy));
+    }
     let vis = 0.5 / max(ndl * sqrt(ndv * ndv * (1.0 - a2) + a2) + ndv * sqrt(ndl * ndl * (1.0 - a2) + a2), 0.0001);
     let diffuse = (1.0 - fresnel) * (1.0 - s.metallic) * s.color / 3.14159265;
     var color = (diffuse * (1.0 - s.translucency) + ndf * vis * fresnel) * p.sun_color * ndl * lit;
@@ -1464,7 +1474,7 @@ fn stage_shade(v: StageV, t: f32, p: Params) -> vec4f {
     // Light from everywhere else: a sky/ground gradient for diffuse, the environment for reflections.
     var ambient = mix(p.ground_color, p.sky_color, n.y * 0.5 + 0.5);
 //ENVMAP    ambient = textureSampleLevel(stage_envsoft, repeat_sampler, stage_pano(n), 0.0).rgb * p.env_intensity;
-    color += ambient * s.color * (1.0 - s.metallic) * mix(0.75, 1.0, lit);
+    color += ambient * s.occlusion * s.color * (1.0 - s.metallic) * mix(0.75, 1.0, lit);
     let fr = f0 + (max(vec3f(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0);
     color += stage_env(reflect(-view, n), rough, p) * fr * mix(0.6, 1.0, lit);
     // Preview the independent dielectric layer with the same GGX lobe.
@@ -1900,6 +1910,7 @@ export function stage(objects: Object3D[], options: StageOptions = {}): Tex {
     const focus = cam.focus;
     const focusObject = focus && typeof focus === "object" && (focus as Object3D).type === "object3d" ? (focus as Object3D) : null;
     const result = pathtrace({
+      primaryPasses: options.primaryPasses,
       id, size, items, shared, fps: videoInfo().fps, resolution: resolutionOf(options.resolution),
       floor: {
         // 1: shadow catcher · 2: a visible floor · 3: shadow catcher under a panorama (see trace.ts)

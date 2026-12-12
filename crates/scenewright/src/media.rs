@@ -207,14 +207,17 @@ pub(crate) struct PictureTexture {
     pub hdr: bool,
 }
 
-pub(crate) fn load_picture_texture(path: &Path) -> Result<PictureTexture> {
+pub(crate) fn load_picture_texture(path: &Path, data: bool) -> Result<PictureTexture> {
     let image = image::load_from_memory(&crate::files::read(path)?)
         .with_context(|| format!("cannot read image {}", path.display()))?;
-    if matches!(image.color(), image::ColorType::Rgb32F | image::ColorType::Rgba32F) {
+    if data || matches!(image.color(), image::ColorType::Rgb32F | image::ColorType::Rgba32F) {
         let (width, height) = (image.width(), image.height());
         let mut bytes = Vec::with_capacity(width as usize * height as usize * 8);
         for pixel in image.into_rgba32f().pixels() {
-            for value in [pixel[0] * pixel[3], pixel[1] * pixel[3], pixel[2] * pixel[3], pixel[3]] {
+            // Data maps have independent channels. Keep them linear before
+            // filtering and retain 16-bit sources at half-float precision.
+            let a = if data { 1.0 } else { pixel[3] };
+            for value in [pixel[0] * a, pixel[1] * a, pixel[2] * a, pixel[3]] {
                 let f = half::f16::from_f32(value.clamp(0.0, 65504.0));
                 bytes.extend_from_slice(&f.to_le_bytes());
             }
@@ -485,12 +488,24 @@ pub fn write_wav(path: &Path, samples: &[[f32; 2]]) -> Result<()> {
 #[cfg(test)]
 mod texture_tests {
     #[test]
+    fn data_map_is_linear_with_independent_alpha() {
+        let file = std::env::temp_dir().join(format!("sw-data-{}.png", std::process::id()));
+        image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_pixel(1, 1, image::Rgba([32768, 5, 65535, 0])).save(&file).unwrap();
+        let texture = super::load_picture_texture(&file, true).unwrap();
+        std::fs::remove_file(file).unwrap();
+        assert!(texture.hdr);
+        let channel = |i| half::f16::from_le_bytes([texture.bytes[i], texture.bytes[i + 1]]).to_f32();
+        assert_eq!([channel(0), channel(4), channel(6)], [0.5, 1., 0.]);
+        assert!((channel(2) - 5. / 65535.).abs() < 1e-6);
+    }
+
+    #[test]
     fn radiance_hdr_retains_light_above_display_white() {
         let file = std::env::temp_dir().join(format!("sw-radiance-{}.hdr", std::process::id()));
         let mut bytes = Vec::new();
         image::codecs::hdr::HdrEncoder::new(&mut bytes).encode(&[image::Rgb([8.0, 3.5, 0.25]); 8], 8, 1).unwrap();
         std::fs::write(&file, bytes).unwrap();
-        let texture = super::load_picture_texture(&file).unwrap();
+        let texture = super::load_picture_texture(&file, false).unwrap();
         assert_eq!(super::picture_size(&file).unwrap(), (8, 1));
         std::fs::remove_file(file).unwrap();
         assert!(texture.hdr);

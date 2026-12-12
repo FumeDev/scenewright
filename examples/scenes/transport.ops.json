@@ -1,0 +1,29 @@
+[
+  {"op":"field","name":"brushing","expr":{"fbm":[{"mul":["position",[4,600,60]]},5]}},
+  {"op":"field","name":"strata","expr":{"sin":{"add":[{"mul":[{"z":"position"},2250]},{"mul":[{"noise":{"mul":["position",20]}},4.5]}]}}},
+  {"op":"world","ground":{"color":"#605b58","roughness":0.6},
+   "sun":{"azimuth":-65,"elevation":24,"size":2.5,"intensity":1.25},
+   "environment":{"field":{"add":[
+     {"mix":[[0.022,0.018,0.017],[0.33,0.42,0.64],{"smoothstep":[-0.35,0.9,{"y":"position"}]}]},
+     {"mul":[[16,12,8],{"smoothstep":[0.965,0.98,{"dot":["position",{"normalize":[1,0.74,-0.35]}]}]}]}
+   ]},"width":512}},
+  {"op":"material","name":"satin","base":"metal","roughness":0.38,
+   "channels":{"conductorEta":[0.27,0.8,1.1],"conductorK":[3.4,2.45,1.9],
+     "anisotropy":0.86,"tangent":[0,1,0],"roughness":{"mix":[0.31,0.47,{"field":"brushing"}]}}},
+  {"op":"material","name":"crystal","base":"glass","color":"#ffffff","ior":1.53,"roughness":0.055,
+   "channels":{"absorption":[3.7,0.32,0.83]}},
+  {"op":"material","name":"sill","channels":{
+    "color":{"mix":[[0.075,0.066,0.061],[0.235,0.203,0.188],{"fbm":[{"mul":["position",[2,5,29]]},6]}]},
+    "roughness":{"add":[0.45,{"mul":[0.14,{"field":"strata"}]}]},
+    "height":{"mul":[0.00002,{"field":"strata"}]}}},
+  {"op":"add","path":"base","shape":{"kind":"box","size":[3.4,0.12,1.6],"radius":0.018},"position":[0,0.06,0],"material":"sill"},
+  {"op":"add","path":"left","shape":{"kind":"sphere","radius":0.4},"position":[-0.98,0.52,0],"material":"satin"},
+  {"op":"add","path":"middle","shape":{"kind":"sphere","radius":0.4},"position":[0,0.52,0],"material":"crystal"},
+  {"op":"add","path":"right","shape":{"kind":"sphere","radius":0.4},"position":[0.98,0.52,0],
+   "material":{"base":"metal","roughness":0.38,"channels":{
+     "conductorEta":[0.27,0.8,1.1],"conductorK":[3.4,2.45,1.9],"tangent":[0,1,0],"anisotropy":-0.86}}},
+  {"op":"add","path":"bead","shape":{"kind":"sphere","radius":0.105},"material":{"color":"#c16a39","roughness":0.31},
+   "position":{"keys":[[0,[-1.4,0.225,0.56]],[3,[1.4,0.225,0.56],"inOutSine"]]}},
+  {"op":"camera","name":"main","target":["left","middle","right"],"azimuth":5,"elevation":13,"distance":5.8,"fov":19},
+  {"op":"render","size":[960,540],"camera":"main","samples":64,"bounces":12,"duration":3}
+]

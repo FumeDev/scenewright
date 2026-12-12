@@ -45,7 +45,10 @@ pub const LIBS: &[(&str, &str, &str)] = &[
     ("scenewright/solid", "scenewright/solid.ts", include_str!("../../../lib/scenewright/solid.ts")),
     ("scenewright/shape", "scenewright/shape.ts", include_str!("../../../lib/scenewright/shape.ts")),
     ("scenewright/scene", "scenewright/scene.ts", include_str!("../../../lib/scenewright/scene.ts")),
+    ("scenewright/particles", "scenewright/particles.ts", include_str!("../../../lib/scenewright/particles.ts")),
     ("scenewright/world", "scenewright/world.ts", include_str!("../../../lib/scenewright/world.ts")),
+    ("scenewright/deformed", "scenewright/deformed.ts", include_str!("../../../lib/scenewright/deformed.ts")),
+    ("scenewright/character", "scenewright/character.ts", include_str!("../../../lib/scenewright/character.ts")),
 ];
 /// Set by `--realtime`: scripts are told to use their fast renderers (see `renderTier()` in the core library).
 pub static REALTIME_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -1,0 +1,7 @@
+[
+  {"op":"add","path":"fold","check":false,"position":[0,0.57,0],"shape":{"kind":"mesh","positions":[[-0.8,0,-0.4],[0,0,-0.4],[0.8,0,-0.4],[-0.8,0,0.4],[0,0,0.4],[0.8,0,0.4]],"triangles":[[0,3,1],[3,4,1],[1,4,2],[4,5,2]],"flat":true},
+   "material":{"color":"#a8875b","metallic":0.78,"roughness":0.34},
+   "deform":{"kind":"morph","targets":{"crease":{"weight":{"keys":[[0,-0.4],[1,1,"inOutCubic"],[2,-0.4,"inOutCubic"]]},"deltas":[[1,[0,0.52,0]],[4,[0,0.52,0]]]},"curl":{"weight":{"keys":[[0,0],[1.2,1],[2,0]]},"deltas":[[0,[0,-0.27,0]],[5,[0,-0.27,0]]]}}}},
+  {"op":"camera","name":"main","position":[1.34,1.68,2.45],"lookAt":[0,0.57,0],"fov":27},
+  {"op":"render","duration":2,"fps":24,"size":[960,540]}
+]

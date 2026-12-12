@@ -12,6 +12,12 @@ Two things can be made, and the second is built on the first:
 See [The scene language](LANGUAGE.md) for reusable assemblies, fields, TypeScript
 operation batches, motion drivers, geometry programs, light transport, cameras and inspection.
 
+- [Geometry](GEOMETRY.md) covers editable polygon cages, smooth joins, spatial queries and scattering along curves.
+- [Optical materials](TRANSPORT.md) covers filtered procedural detail, PBR texture sets, interference, dispersion and linear EXR layers.
+- [Directing motion](DIRECTING.md) covers animated constraints, named shots, shape keys, `sw verify` and `sw fit`.
+- [Character animation](CHARACTER.md) covers clips, joint limits, retargeting, contact locks and skinning.
+- [Simulation](PHYSICS.md) covers joints, breakage, motors, cloth, pressure, checkpoints, particles and liquid surfaces.
+
 A scene is a document: objects by path, materials, cameras, the world's light, render settings.
 You never edit the file by hand and there is nothing to keep in your head between commands: no
 selection, no active object, no modes. Every command reads the file; only `sw do` changes it.
@@ -200,6 +206,12 @@ at the edge as water does. It is water unless you say otherwise (`"color"`, `"ma
   friction and bounce (ice, a trampoline); `"body": "none"` takes it out of the way of everything.
 - `{"op":"world","physics":{"gravity":[0,-9.81,0],"friction":0.5,"bounce":0.2}}` sets gravity and how
   the ground takes a hit.
+- Add `force` and `torque` vectors or curves for continuous loads. Set `ccd:true` for fast spherical
+  parts. Add `world.physics.joints` to connect bodies to the world, animated targets or one another.
+  The [articulated arm](examples/scenes/joints.ops.json) uses a driven hinge, a ball joint and a weld.
+- A triangulated surface with `cloth` can drape, bend, catch air or retain enclosed volume.
+  Try the [fabric drop](examples/scenes/drape.ops.json). See [PHYSICS.md](PHYSICS.md) for units, pin
+  selectors, pressure, solver controls, inspectable diagnostics and checkpoint replay.
 
 It is not a recording: the document holds only what the bodies are and how they start, and the same
 arithmetic gives the same motion every time, on every command. **Read what happens instead of
@@ -226,10 +238,11 @@ physics and keep the result: `{"op":"bake","at":3}` writes every body's position
 that moment into the document and removes their `physics` (`"paths"` for some of them only).
 
 For collisions a box is a plain box: rounded edges (`radius`) and cushioned faces are drawn but not
-felt. Limits: bodies are rigid (no cloth, rope, liquid, breaking, hinges or motors); a wall thinner than
-4 mm can be passed through by something fast; a ball is exact, other round things are many-sided
-underneath, so a cylinder rolls a little less far than it should; a tower stands, but very tall
-stacks of thin things are not to be trusted. A body cannot be keyframed or sit inside another body.
+felt. Discrete contacts can miss thin walls at speed. A spherical part supports swept contact with
+`ccd`. Other round shapes have faceted collision geometry. For tall stacks increase the solver
+iterations and inspect the measured shaking. A rigid body cannot be keyframed or sit inside another
+body. Cloth receives one-way contact from rigid bodies. A rope joint limits the distance between two
+anchors. To give the rope a shape, connect a sequence of short visible links.
 
 ### Materials, light, cameras
 

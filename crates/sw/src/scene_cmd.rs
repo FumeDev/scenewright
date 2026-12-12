@@ -31,6 +31,7 @@ fn name_of(file: &Path) -> String {
 /// How a picture of a scene differs from the scene's own settings.
 #[derive(Default, Clone)]
 pub struct ViewFlags {
+    pub exr:bool,
     pub camera: Option<String>,
     pub look: Option<String>,
     pub pathtrace: bool,
@@ -101,7 +102,7 @@ pub fn scene_film(scene: &Path, flags: &ViewFlags, looks: Option<&[String]>) -> 
             view.insert("cameras".into(), serde_json::json!(doc.cameras.keys().collect::<Vec<_>>()));
             format!("import {{ sceneSheet }} from \"scenewright/world\";\nexport default sceneSheet({path}, {}, {});\n", serde_json::to_string(looks)?, serde_json::Value::Object(view))
         }
-        None => format!("import {{ sceneFilm }} from \"scenewright/world\";\nexport default sceneFilm({path}, {});\n", serde_json::Value::Object(view)),
+        None => format!("import {{ sceneFilm }} from \"scenewright/world\";\nexport default sceneFilm({path}, {}{});\n", serde_json::Value::Object(view), if flags.exr { ", true" } else { "" }),
     };
     let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(if cfg!(target_os = "macos") { "Library/Caches" } else { ".cache" }))).unwrap_or_else(std::env::temp_dir);
     let dir = base.join("scenewright").join("views");
@@ -153,6 +154,7 @@ pub fn do_cmd(file: &Path, ops: &[String], from: Option<&Path>, dry_run: bool, j
         record(file, &scene, &ops)?;
         done.scene.save(file)?;
     }
+    let resources = scenewright::scene::receipt::changes(&scene, &done.scene);
     if json {
         let now = issues(&done.scene, &done.resolved);
         let facts = describe_json(&done.scene, &done.resolved);
@@ -160,7 +162,7 @@ pub fn do_cmd(file: &Path, ops: &[String], from: Option<&Path>, dry_run: bool, j
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "applied": !dry_run, "operations": ops.len(), "touched": touched, "removed": done.removed, "notes": done.notes,
+                "ok":true, "applied": !dry_run, "impact":scenewright::scene::dependency::impact(&scene,&done.scene,&resources), "resources":resources, "operations": ops.len(), "touched": touched, "removed": done.removed, "notes": done.notes,
                 "issues": now.iter().map(|i| serde_json::json!({ "level": i.level, "about": i.about, "message": i.message, "new": !before.contains(i) })).collect::<Vec<_>>(),
             }))?
         );
@@ -168,28 +170,10 @@ pub fn do_cmd(file: &Path, ops: &[String], from: Option<&Path>, dry_run: bool, j
         if dry_run {
             println!("dry run — {} not changed. This is what would be true:", file.display());
         }
-        // What changed that is not an object: said back, so a setting that took is seen to have taken.
-        let said = |v: &dyn Fn(&Scene) -> serde_json::Value, name: &str| {
-            let (was, now) = (v(&scene), v(&done.scene));
-            if was != now {
-                println!("{name}  {now}");
-            }
-        };
-        said(&|s| serde_json::to_value(&s.world).unwrap_or_default(), "world");
-        said(&|s| serde_json::to_value(&s.render).unwrap_or_default(), "render");
-        for (name, cam) in &done.scene.cameras {
-            if scene.cameras.get(name) != Some(cam) {
-                println!("camera {name}  {}", serde_json::to_value(cam).unwrap_or_default());
-            }
-        }
-        for (name, m) in &done.scene.materials {
-            if scene.materials.get(name) != Some(m) {
-                // A pattern's source is long: say that it is there, not what it says.
-                let mut v = serde_json::to_value(m).unwrap_or_default();
-                if let Some(code) = m.shader.as_ref() {
-                    v["shader"] = format!("({} lines of WGSL)", code.lines().count().max(1)).into();
-                }
-                println!("material {name}  {v}");
+        for change in &resources {
+            println!("{}  {}", change["resource"].as_str().unwrap_or("scene"), change["fields"]);
+            if let Some(frames) = change.get("activeFrames") {
+                println!("  active frames [first, end): {frames}");
             }
         }
         let text = changes(&done.scene, &done.resolved, &done.touched, &done.removed, &done.notes, &before);
@@ -216,8 +200,13 @@ pub fn describe_cmd(file: &Path, under: Option<&str>, tag: Option<&str>, depth: 
     };
     if json {
         let mut all = describe_json(&scene, &resolved);
-        if let (Some(u), Some(objects)) = (&under, all["objects"].as_object_mut()) {
-            objects.retain(|k, _| scenewright::scene::within(k, u));
+        if let Some(objects) = all["objects"].as_object_mut() {
+            let base = under.as_deref().map_or(0, |p| p.matches('/').count());
+            objects.retain(|k,_| {
+                under.as_ref().is_none_or(|u| scenewright::scene::within(k,u))
+                    && depth.is_none_or(|d| k.matches('/').count() <= d.saturating_add(base))
+                    && tag.is_none_or(|t| scene.objects.iter().any(|(p,o)| scenewright::scene::within(p,k) && o.tags.iter().any(|v|v==t)))
+            });
         }
         println!("{}", serde_json::to_string_pretty(&all)?);
     } else {
@@ -408,6 +397,12 @@ pub fn analyze_cmd(file: &Path, path: Option<&str>) -> Result<()> {
         let mut info = json!({"definition":o.definition,"generated":o.generated,"material":o.material,"surfaceFields":deps,"instances":o.rows.as_ref().map_or(1,|r|r.len()),"size":resolved.nodes[name].tree.map(|b|b.size())});
         if let Some(shape) = &o.shape {
             info["shape"] = json!(shape.kind());
+            use scenewright::scene::Shape;
+            match shape {
+                Shape::Cage(cage) => info["topology"] = cage.topology().map_err(anyhow::Error::msg)?,
+                Shape::Patch(patch) => info["continuity"] = patch.continuity().map_err(anyhow::Error::msg)?,
+                _ => {}
+            }
             if let Some(mesh) = mesh::build(shape).map_err(anyhow::Error::msg)? {
                 unique.insert(
                     mesh.key.clone(),
@@ -421,7 +416,7 @@ pub fn analyze_cmd(file: &Path, path: Option<&str>) -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(
-            &json!({"fields":fields,"definitions":scene.definitions.keys().collect::<Vec<_>>(),"objects":objects,"compiledMeshBytes":unique.values().sum::<usize>()})
+            &json!({"dependencies":scenewright::scene::dependency::subgraph(&scene,path.as_deref()),"fields":fields,"definitions":scene.definitions.keys().collect::<Vec<_>>(),"objects":objects,"compiledMeshBytes":unique.values().sum::<usize>()})
         )?
     );
     Ok(())

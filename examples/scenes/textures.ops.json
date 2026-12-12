@@ -1,0 +1,16 @@
+[
+  {"op":"material","name":"pressed","color":"#eaddcf","imageMap":"box","imageSize":0.36,
+   "textures":{"baseColor":"surface.png","normal":"normal.png","normalScale":0.85,"orm":"orm.png","occlusionStrength":0.6}},
+  {"op":"material","name":"enamel","color":"#92b5cd","imageMap":"uv","imageSize":[0.25,0.5],"imageBump":0.001,
+   "textures":{"baseColor":"surface.png","roughness":{"file":"orm.png","channel":"g"},
+     "metallic":{"file":"orm.png","channel":"b"},"normal":"normal.png","normalY":"down",
+     "height":{"file":"orm.png","channel":"a"}},"coat":{"weight":0.55,"roughness":0.19}},
+  {"op":"add","path":"block","shape":{"kind":"box","size":[0.84,0.84,0.84],"radius":0.058},
+   "rotation":[0,12,0],"position":[-0.56,0.42,0],"material":"pressed"},
+  {"op":"add","path":"globe","shape":{"kind":"sphere","radius":0.45},
+   "position":[0.56,0.45,0],"material":"enamel"},
+  {"op":"world","ground":{"color":"#696663","roughness":0.48},
+   "sun":{"azimuth":-64,"elevation":27,"size":5,"intensity":1.2}},
+  {"op":"camera","name":"main","target":["block","globe"],"elevation":12,"azimuth":14,"fov":22,"distance":4.1},
+  {"op":"render","size":[960,540],"camera":"main","samples":48,"bounces":5}
+]

@@ -67,6 +67,7 @@ export interface FogOptions {
 }
 
 export interface TraceSetup {
+  primaryPasses?: boolean;
   id: string;
   size: [number, number];
   items: TraceItem[];
@@ -86,7 +87,7 @@ export interface TraceSetup {
   readoutBands: number;
   /** Angular radius of the sun in degrees: bigger = softer shadows. */
   sunSize: number;
-  lens: { blur: number; fnumber: number; sensorHeightMm: number; blades: number; focusPoint: Signal; focusDistance: Signal };
+  lens: { blur: Signal; fnumber: Signal; sensorHeightMm: Signal; blades: Signal; focusPoint: Signal; focusDistance: Signal };
   fog?: FogOptions;
   /** Largest brightness an indirect bounce may contribute (suppresses "fireflies"). 0 = unlimited. */
   clamp: number;
@@ -133,6 +134,8 @@ export function remember(final: Tex, result: TraceResult): void {
 }
 
 export interface TraceResult {
+  /** Actual pinhole first-hit buffers, unaffected by denoiser demodulation or specular relays. */
+  primary?: { normal: Tex; color: Tex; properties: Tex };
   /** Scene-linear, premultiplied, denoised picture (transparent where nothing is). */
   color: Tex;
   /** rgb = world normal of the first surface, a = its distance (0 = nothing). */
@@ -144,6 +147,234 @@ export interface TraceResult {
 }
 
 // ---------------------------------------------------------------- WGSL
+
+/** Shared WGSL available to surface() in rasterized and path-traced scenes. */
+export const SURFACE_WGSL = /* wgsl */ `
+/// Common interface for scene hooks on both the raster and tracing paths. The
+/// two derivative vectors span one pixel, in the coordinates indicated. Traced
+/// rays use the axes of a projected ray cone, not horizontal/vertical neighbors.
+struct SurfacePoint {
+    world: vec3f, local: vec3f, normal: vec3f, uv: vec2f, time: f32, view: vec3f,
+    worldDx: vec3f, worldDy: vec3f, localDx: vec3f, localDy: vec3f,
+    uvDx: vec2f, uvDy: vec2f, footprint: f32,
+}
+struct Surface {
+    color: vec3f, metallic: f32, roughness: f32, emissive: vec3f, normal: vec3f, opacity: f32,
+    transmission: f32, ior: f32, translucency: f32, scatter: f32,
+    coat: f32, coatRoughness: f32, coatIor: f32, anisotropy: f32, tangent: vec3f,
+    conductorEta: vec3f, conductorK: vec3f, absorption: vec3f,
+    abbe: f32, filmNm: f32, filmIor: f32, occlusion: f32,
+}
+
+// The raster view and diagnostic passes use the mean parameters. During a
+// path event choose the same substrate for both NEE and continuation.
+var<private> sw_lobe_sample: bool;
+var<private> sw_lobe_seed: u32;
+fn sw_lobe_weight(p: f32, slot: u32) -> f32 {
+    if (!sw_lobe_sample) { return p; }
+    let h = hash_u32(sw_lobe_seed ^ (slot * 0x9e3779b9u));
+    return select(0.0, 1.0, f32(h >> 8u) * (1.0/16777216.0) < p);
+}
+
+fn sw_tangent(n: vec3f, dir: vec3f) -> vec3f {
+    let t = dir - dot(dir, n) * n;
+    if (dot(t, t) > 1e-16) { return normalize(t); }
+    return normalize(cross(n, select(vec3f(0.,1.,0.), vec3f(1.,0.,0.), abs(n.y) > 0.95)));
+}
+
+fn sw_uv_tangent(n: vec3f, x: vec3f, y: vec3f, du: vec2f, dv: vec2f) -> vec3f {
+    let det = du.x * dv.y - du.y * dv.x;
+    return sw_tangent(n, (x * dv.y - y * du.y) * sign(det));
+}
+
+fn sw_base(color: vec3f, metallic: f32, roughness: f32, emission: vec3f,
+    normal: vec3f, opacity: f32, transmission: f32, ior: f32, translucency: f32, scatter: f32) -> Surface {
+    var s: Surface;
+    s.color = color;
+    s.metallic = metallic;
+    s.roughness = roughness;
+    s.emissive = emission;
+    s.normal = normal;
+    s.opacity = opacity;
+    s.transmission = transmission;
+    s.ior = ior;
+    s.translucency = translucency;
+    s.scatter = scatter;
+    s.coatRoughness = 0.1;
+    s.coatIor = 1.5;
+    s.filmIor = 1.38;
+    s.occlusion = 1.0;
+    return s;
+}
+
+/// Largest singular value of the local coordinate transform, in input units
+/// per pixel. Includes changes in direction as well as scale.
+fn sw_filter_width(dx: vec3f, dy: vec3f) -> f32 {
+    let a = dot(dx, dx);
+    let c = dot(dy, dy);
+    return sqrt(0.5 * (a + c + length(vec2f(a - c, 2.0*dot(dx,dy)))));
+}
+/// Box-filter a sinusoid with approximately linear phase. Fade its side
+/// lobes beyond the first zero rather than reintroducing faint aliases.
+fn sw_wave_axis(delta: f32) -> f32 {
+    let half_width = min(abs(delta) * 0.5, 3.14159265);
+    if (half_width < 0.001) { return 1.0; }
+    return max(0.0, sin(half_width) / half_width);
+}
+fn sw_wave_filter(dx: f32, dy: f32) -> f32 { return sw_wave_axis(dx) * sw_wave_axis(dy); }
+fn sw_wave_filter3(dx: vec3f, dy: vec3f) -> vec3f {
+    return vec3f(sw_wave_filter(dx.x, dy.x), sw_wave_filter(dx.y, dy.y), sw_wave_filter(dx.z, dy.z));
+}
+
+/// Pixel width in the same units as q. Converge to mean value instead of
+/// aliasing when the oscillation frequency crosses the Nyquist limit.
+fn filtered_noise2(q: vec2f, width: f32) -> f32 {
+    return mix(noise2(q), 0.5, smoothstep(0.35, 1.5, width));
+}
+fn filtered_noise3(q: vec3f, width: f32) -> f32 {
+    return mix(noise3(q), 0.5, smoothstep(0.35, 1.5, width));
+}
+fn filtered_fbm2(pos: vec2f, width: f32, octaves: i32) -> f32 {
+    var q = pos;
+    var w = width;
+    var sum = 0.0;
+    var amp = 0.5;
+    for (var i = 0; i < octaves; i++) {
+        if (w >= 1.5) { return sum + amp * (1.0 - exp2(f32(i - octaves))); }
+        sum += amp * filtered_noise2(q, w);
+        q = q * 2.02 + vec2f(13.7, 7.1);
+        w *= 2.02;
+        amp *= 0.5;
+    }
+    return sum;
+}
+fn filtered_fbm3(pos: vec3f, width: f32, octaves: i32) -> f32 {
+    var q = pos;
+    var w = width;
+    var sum = 0.0;
+    var amp = 0.5;
+    for (var i = 0; i < octaves; i++) {
+        if (w >= 1.5) { return sum + amp * (1.0 - exp2(f32(i - octaves))); }
+        sum += amp * filtered_noise3(q, w);
+        q = q * 2.02 + vec3f(13.7, 7.1, 3.3);
+        w *= 2.02;
+        amp *= 0.5;
+    }
+    return sum;
+}
+/// Approximate the variance of unresolved normal slopes in the squared
+/// roughness parameter. This is a compensation model, not another bump map.
+fn filtered_roughness(roughness: f32, slope_variance: f32) -> f32 {
+    let a = roughness * roughness;
+    return sqrt(sqrt(clamp(a * a + max(slope_variance, 0.0), 0.0, 1.0)));
+}
+
+/// Keep the mean vector length before normalization so unresolved normal
+/// variation can broaden the reflection.
+fn sw_normal_slope(data: vec3f, strength: f32, green: f32) -> vec3f {
+    let n = data * 2.0 - 1.0;
+    let variance = max(0.0, 1.0-length(n)) * strength*strength * 0.25;
+    return vec3f(strength*n.xy*vec2f(1.0,green) / max(0.1,n.z), variance);
+}
+fn sw_uv_slope(pt: SurfacePoint, tangent: vec3f, slope: vec2f) -> vec3f {
+    let det = pt.uvDx.x * pt.uvDy.y - pt.uvDx.y * pt.uvDy.x;
+    let orientation = dot(cross(pt.worldDx,pt.worldDy),pt.normal) * det;
+    let bitangent = cross(pt.normal,tangent) * select(-1.0,1.0,orientation >= 0.0);
+    return tangent*slope.x + bitangent*slope.y;
+}
+fn sw_height_gradient(pt: SurfacePoint, hx: f32, hy: f32) -> vec3f {
+    let x = cross(pt.worldDy,pt.normal);
+    let y = cross(pt.normal,pt.worldDx);
+    let det = dot(pt.worldDx,x);
+    if (abs(det) < 1e-18) { return vec3f(0.0); }
+    return (hx*x + hy*y)/det;
+}
+
+/// Exact unpolarized Fresnel of a conductor relative to the incident medium.
+/// eta and k are real and imaginary parts at three sampled wavelengths.
+fn conductor_fresnel(cosine: f32, eta: vec3f, k: vec3f) -> vec3f {
+    let c = clamp(cosine, 0.0, 1.0);
+    let s2 = 1.0 - c*c;
+    let u = eta * eta - k * k - s2;
+    let v = 2.0 * eta * k;
+    let g = sqrt(u*u + v*v);
+    let b = 2.0 * c * sqrt(max(0.5 * (g + u), vec3f(0.0)));
+    let rs = (g + c*c - b) / max(g + c*c + b, vec3f(1e-12));
+    let d = g * (c*c) + s2*s2;
+    let rp = rs * ((d - b*s2) / max(d + b*s2, vec3f(1e-12)));
+    return clamp(0.5 * (rs + rp), vec3f(0.0), vec3f(1.0));
+}
+fn sw_metal_reflectance(m: Surface, c: f32) -> vec3f {
+    if (any(m.conductorEta > vec3f(0.0))) {
+        return conductor_fresnel(c, max(m.conductorEta, vec3f(0.0)), max(m.conductorK, vec3f(0.0)));
+    }
+    return m.color + (vec3f(1.0) - m.color) * pow(max(1.0 - c, 0.0), 5.0);
+}
+fn sw_spec_frame(n: vec3f, tangent: vec3f) -> mat3x3f {
+    let x = sw_tangent(n, tangent);
+    return mat3x3f(x, cross(n, x), n);
+}
+fn sw_spec_axes(alpha: f32, elongation: f32) -> vec2f {
+    let aspect = sqrt(1.0 - 0.99 * min(abs(elongation), 0.99));
+    let axes = max(vec2f(0.0025), vec2f(alpha / aspect, alpha * aspect));
+    return select(axes, axes.yx, elongation < 0.0);
+}
+fn sw_spec_ndf(h: vec3f, axes: vec2f) -> f32 {
+    let q = vec3f(h.xy / axes, h.z);
+    let d = dot(q, q);
+    return 1.0 / max(3.14159265 * axes.x * axes.y * d*d, 1e-15);
+}
+fn sw_spec_lambda(v: vec3f, axes: vec2f) -> f32 {
+    let r = v.xy * axes;
+    return 0.5 * (sqrt(1.0 + dot(r,r) / max(v.z*v.z, 1e-8)) - 1.0);
+}
+
+
+// The scene packs square image pyramids side by side with their base layer.
+// All taps stay inside the requested tile, even at the single texel level.
+// A custom stage can still use scene_image() with an ordinary image.
+fn sw_mip_rect(rect: vec4f, level: f32) -> vec4f {
+    let k = exp2(-level);
+    let offset = select(vec2f(1.0, 1.0 - 2.0*k), vec2f(0.0), level < 0.5);
+    return vec4f(offset + rect.xy*k, rect.zw*k) * vec4f(2./3., 1., 2./3., 1.);
+}
+fn sw_mip_image(rect: vec4f, uv: vec2f, dx: vec2f, dy: vec2f, levels: f32) -> vec4f {
+    var extent = vec2f(1.);
+//IMAGES    extent = vec2f(textureDimensions(SURFACE_IMAGES)) * vec2f(2./3., 1.) * rect.zw;
+    let x = dx * extent;
+    let y = dy * extent;
+    // Principal axes of the UV footprint in texels, from the eigenvalues of J J^T.
+    let a = x.x*x.x + y.x*y.x;
+    let b = x.x*x.y + y.x*y.y;
+    let c = x.y*x.y + y.y*y.y;
+    let disc = length(vec2f(a - c, 2.*b));
+    let major = sqrt(max(0., 0.5*(a + c + disc)));
+    let minor = sqrt(max(0., 0.5*(a + c - disc)));
+    // Limit grazing-angle cost to eight trilinear samples. Widen the minor
+    // axis too when capped so the taps never leave gaps in the footprint.
+    let width = max(1., max(minor, major * 0.125));
+    let taps = i32(clamp(ceil(major / width), 1., 8.));
+    let limit = min(levels, floor(log2(max(1., min(extent.x, extent.y))) + 0.0001));
+    let lod = min(limit, log2(width));
+    let fine = sw_mip_rect(rect, floor(lod));
+    let coarse = sw_mip_rect(rect, ceil(lod));
+    var span = vec2f(0.);
+    if (taps > 1) {
+        let angle = 0.5 * atan2(2.*b, a - c);
+        span = vec2f(cos(angle), sin(angle)) * major / extent;
+    }
+    var sum = vec4f(0.);
+    for (var i = 0; i < taps; i++) {
+        let q = uv + span * ((f32(i) + 0.5) / f32(taps) - 0.5);
+        var sample_rgb = scene_image(fine, q);
+        if (fract(lod) > 0.001) {
+            sample_rgb = mix(sample_rgb, scene_image(coarse, q), fract(lod));
+        }
+        sum += sample_rgb;
+    }
+    return sum / f32(taps);
+}
+`;
 
 // Binary inversion of the spherical map's CDF. Within each cell sample
 // uniformly in azimuth and cos(theta), not in equirectangular UV.
@@ -197,7 +428,7 @@ struct Params {
     lens_blur: f32, lens_fnumber: f32, focus_distance: f32, gate_height_mm: f32, blades: f32,
     env: f32, env_intensity: f32, sun_angle: f32,
     floor_mode: f32, floor_roughness: f32, floor_metallic: f32, floor_radius: f32,
-    fog_density: f32, fog_radius: f32, fog_anisotropy: f32, fog_uniform: f32,
+    fog_density: f32, fog_radius: f32, fog_anisotropy: f32, fog_uniform: f32, watch_shadows: f32,
     bounces: f32, clamp_indirect: f32, backdrop: f32, seed: f32, lights: f32, shutter: f32, rolling_readout: f32, readout_bands: f32,
     cache: f32, cache_cell: f32, cache_keep: f32,
     /// 1 on the first frame after a cut (and on frame 0): nothing from before belongs to it.
@@ -220,8 +451,7 @@ var<storage, read> tr_nodes: array<BvhNode>;
 var<storage, read> tr_tris: array<BvhTri>;
 
 /// The same types the real-time stage gives a surface() hook, so one hook serves both renderers.
-struct SurfacePoint { world: vec3f, local: vec3f, normal: vec3f, uv: vec2f, time: f32, view: vec3f }
-struct Surface { color: vec3f, metallic: f32, roughness: f32, emissive: vec3f, normal: vec3f, opacity: f32, transmission: f32, ior: f32, translucency: f32, scatter: f32, coat: f32, coatRoughness: f32, coatIor: f32 }
+${SURFACE_WGSL.replace("SURFACE_IMAGES", "tr_images")}
 var<private> object_origin: vec3f;
 var<private> object_turn: mat3x3f;
 //IMAGES var tr_images: texture_2d<f32>;
@@ -376,12 +606,20 @@ fn tr_scale(i: i32) -> vec3f {
 
 //HOOKS
 
+// Pixel cone hitting a triangle. Project an orthogonal cross section onto
+// the geometric plane. Solve for barycentric derivatives there, then transfer
+// them through the UV parameterization. No extra scene queries are needed.
+fn tr_uv_grad(dp: vec3f, e1: vec3f, e2: vec3f, g: vec3f, a: vec2f, b: vec2f) -> vec2f {
+    return (a * dot(cross(dp, e2), g) + b * dot(cross(e1, dp), g)) / max(1e-30, dot(g,g));
+}
+var<private> tr_travel: f32;
+var<private> tr_cone_spread: f32;
 /// Position, normals and material of what a ray hit.
 fn tr_surface(hit: TrHit, o: vec3f, d: vec3f, time: f32, p: Params) -> TrSurf {
     let pos = o + d * hit.t;
     if (hit.obj == -2) {
         let up = vec3f(0.0, 1.0, 0.0);
-        return TrSurf(pos, up, Surface(p.floor_color, p.floor_metallic, p.floor_roughness, vec3f(0.0), up, 1.0, 0.0, 1.5, 0.0, 0.0, 0.0, 0.1, 1.5));
+        return TrSurf(pos, up, sw_base(p.floor_color, p.floor_metallic, p.floor_roughness, vec3f(0.0), up, 1.0, 0.0, 1.5, 0.0, 0.0));
     }
     let i = hit.obj;
     let k = hit.tri;
@@ -399,11 +637,26 @@ fn tr_surface(hit: TrHit, o: vec3f, d: vec3f, time: f32, p: Params) -> TrSurf {
     // Mesh winding and vertex normals may disagree; the vertex normals say which side is "out".
     if (dot(n, ng) < 0.0) { ng = -ng; }
     let local = (transpose(rot) * (pos - origin)) / s;
-    let base = Surface(tr_objects[i].color.rgb, tr_objects[i].metallic, tr_objects[i].roughness, tr_objects[i].emissive.rgb, n, 1.0,
-                       tr_objects[i].transmission, tr_objects[i].ior, tr_objects[i].translucency, tr_objects[i].scatter, 0.0, 0.1, 1.5);
+    var base = sw_base(tr_objects[i].color.rgb, tr_objects[i].metallic, tr_objects[i].roughness, tr_objects[i].emissive.rgb, n, 1.0,
+                       tr_objects[i].transmission, tr_objects[i].ior, tr_objects[i].translucency, tr_objects[i].scatter);
     object_origin = origin;
     object_turn = rot;
-    var m = tr_hook(i32(tr_objects[i].hook), SurfacePoint(pos, local, n, uv, time, -d), base);
+    let du = vec2f(tr_tris[k].e1.w - tr_tris[k].v0.w, tr_tris[k].n1.w - tr_tris[k].n0.w);
+    let dv = vec2f(tr_tris[k].e2.w - tr_tris[k].v0.w, tr_tris[k].n2.w - tr_tris[k].n0.w);
+    let left = tr_tris[k].e1.xyz;
+    let right = tr_tris[k].e2.xyz;
+    base.tangent = sw_uv_tangent(n, rot*(s*left), rot*(s*right), du, dv);
+    let minor = sw_tangent(ng, cross(ng, d));
+    let pixel_angle = 2.0 * tan(0.5 * radians(p.cam_fov)) / max(sw.physical.y, 1.);
+    let diameter = pixel_angle * (tr_travel + hit.t) + tr_cone_spread * hit.t;
+    let dx = minor * diameter;
+    let dy = cross(ng, minor) * (diameter / max(1e-4, abs(dot(d,ng))));
+    let lx = (transpose(rot) * dx) / s;
+    let ly = (transpose(rot) * dy) / s;
+    var m = tr_hook(i32(tr_objects[i].hook),
+        SurfacePoint(pos, local, n, uv, time, -d, dx, dy, lx, ly,
+            tr_uv_grad(lx, left, right, g_local, du, dv),
+            tr_uv_grad(ly, left, right, g_local, du, dv), length(dy)), base);
     m.normal = normalize(m.normal);
     m.coat = clamp(m.coat, 0.0, 1.0);
     m.coatRoughness = clamp(m.coatRoughness, 0.0, 1.0);
@@ -450,8 +703,8 @@ fn tr_coat_chance(fv: f32, base_color: vec3f) -> f32 {
 }
 
 /// A microfacet normal visible from ve (in the surface's own frame), GGX roughness alpha.
-fn tr_vndf(ve: vec3f, alpha: f32, u: vec2f) -> vec3f {
-    let vh = normalize(vec3f(alpha * ve.x, alpha * ve.y, ve.z));
+fn tr_vndf(ve: vec3f, axes: vec2f, u: vec2f) -> vec3f {
+    let vh = normalize(vec3f(axes * ve.xy, ve.z));
     let lensq = vh.x * vh.x + vh.y * vh.y;
     var t1 = vec3f(1.0, 0.0, 0.0);
     if (lensq > 1e-12) { t1 = vec3f(-vh.y, vh.x, 0.0) / sqrt(lensq); }
@@ -463,7 +716,7 @@ fn tr_vndf(ve: vec3f, alpha: f32, u: vec2f) -> vec3f {
     let s = 0.5 * (1.0 + vh.z);
     p2 = (1.0 - s) * sqrt(max(0.0, 1.0 - p1 * p1)) + s * p2;
     let nh = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * vh;
-    return normalize(vec3f(alpha * nh.x, alpha * nh.y, max(1e-6, nh.z)));
+    return normalize(vec3f(axes * nh.xy, max(1e-6, nh.z)));
 }
 
 /// How much light from l leaves toward v (already times the cosine), and the chance
@@ -481,19 +734,17 @@ fn tr_eval_substrate(m: Surface, n: vec3f, v: vec3f, l: vec3f) -> TrEval {
     }
     if (ndl <= 0.0 || ndv <= 0.0) { return TrEval(vec3f(0.0), 0.0, vec3f(0.0)); }
     let h = normalize(v + l);
-    let ndh = max(dot(n, h), 0.0);
     let vdh = max(dot(v, h), 0.0);
     let alpha = max(m.roughness * m.roughness, 0.0025);
-    let a2 = alpha * alpha;
-    let dd = ndh * ndh * (a2 - 1.0) + 1.0;
-    let D = a2 / (3.14159265 * dd * dd);
-    let lv = tr_lambda(ndv, a2);
-    let ll = tr_lambda(ndl, a2);
+    let axes = sw_spec_axes(alpha, m.anisotropy);
+    let to_local = transpose(sw_spec_frame(n, m.tangent));
+    let D = sw_spec_ndf(to_local * h, axes);
+    let lv = sw_spec_lambda(to_local * v, axes);
+    let ll = sw_spec_lambda(to_local * l, axes);
     let spec = D / ((1.0 + lv + ll) * 4.0 * ndl * ndv);
     let pdf_spec = D / ((1.0 + lv) * 4.0 * ndv);
     let f0 = tr_f0(m.ior);
-    let k5 = pow(1.0 - vdh, 5.0);
-    let fc = m.color + (vec3f(1.0) - m.color) * k5;
+    let fc = sw_metal_reflectance(m, vdh);
     let fd = tr_fres(f0, vdh);
     let fv = tr_fres(f0, ndv);
     let ps = tr_coat_chance(fv, m.color);
@@ -511,23 +762,24 @@ fn tr_eval_substrate(m: Surface, n: vec3f, v: vec3f, l: vec3f) -> TrEval {
 fn tr_sample_substrate(m: Surface, n: vec3f, v: vec3f, entering: bool, u: vec2f, picks: vec2f) -> TrSample {
     var out = TrSample(vec3f(0.0), vec3f(0.0), 0.0, false, false, false);
     let alpha = max(m.roughness * m.roughness, 0.0025);
-    let a2 = alpha * alpha;
-    let basis = tr_basis(n);
-    let ve = transpose(basis) * v;
+    let axes = sw_spec_axes(alpha, m.anisotropy);
+    let basis = sw_spec_frame(n, m.tangent);
+    let to_local = transpose(basis);
+    let ve = to_local * v;
     let ndv = max(ve.z, 1e-5);
-    let lv = tr_lambda(ndv, a2);
+    let lv = sw_spec_lambda(ve, axes);
     let f0 = tr_f0(m.ior);
     // One number decides metal / glass / coated base, in proportion to the material's mix.
     var kind = picks.x;
     if (kind < m.metallic) {
         // Metal: a tinted mirror, blurred by roughness.
-        let h = basis * tr_vndf(ve, alpha, u);
+        let h = basis * tr_vndf(ve, axes, u);
         let l = reflect(-v, h);
         let ndl = dot(n, l);
         if (ndl <= 0.0) { return out; }
-        let fc = m.color + (vec3f(1.0) - m.color) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
+        let fc = sw_metal_reflectance(m, dot(v, h));
         out.dir = l;
-        out.weight = fc * (1.0 + lv) / (1.0 + lv + tr_lambda(ndl, a2));
+        out.weight = fc * (1.0 + lv) / (1.0 + lv + sw_spec_lambda(to_local * l, axes));
         out.pdf = tr_eval(m, n, v, l).pdf;
         out.ok = true;
         return out;
@@ -538,7 +790,7 @@ fn tr_sample_substrate(m: Surface, n: vec3f, v: vec3f, entering: bool, u: vec2f,
         // each; the share of SAMPLES sent to the reflection is kept at a fifth or more from
         // outside, because the few percent that glass reflects are its highlights — the
         // brightest things on it — and too few samples there is what makes glass sparkle.
-        let h = basis * tr_vndf(ve, alpha, u);
+        let h = basis * tr_vndf(ve, axes, u);
         let eta = select(m.ior, 1.0 / m.ior, entering);
         let cos_i = max(dot(v, h), 0.0);
         let fresnel = tr_fresnel(cos_i, eta);
@@ -554,7 +806,7 @@ fn tr_sample_substrate(m: Surface, n: vec3f, v: vec3f, entering: bool, u: vec2f,
             return out;
         }
         out.dir = normalize(l);
-        out.weight = tint * (1.0 + lv) / (1.0 + lv + tr_lambda(abs(dot(n, out.dir)), a2));
+        out.weight = tint * (1.0 + lv) / (1.0 + lv + sw_spec_lambda(to_local * out.dir, axes));
         out.delta = true;
         out.ok = true;
         return out;
@@ -563,13 +815,13 @@ fn tr_sample_substrate(m: Surface, n: vec3f, v: vec3f, entering: bool, u: vec2f,
     let ps = tr_coat_chance(fv, m.color);
     if (picks.y < ps) {
         // The clear coat every non-metal has: a white highlight.
-        let h = basis * tr_vndf(ve, alpha, u);
+        let h = basis * tr_vndf(ve, axes, u);
         let l = reflect(-v, h);
         let ndl = dot(n, l);
         if (ndl <= 0.0) { return out; }
         let fd = tr_fres(f0, max(dot(v, h), 0.0));
         out.dir = l;
-        out.weight = vec3f(fd * (1.0 + lv) / (1.0 + lv + tr_lambda(ndl, a2)) / ps);
+        out.weight = vec3f(fd * (1.0 + lv) / (1.0 + lv + sw_spec_lambda(to_local * l, axes)) / ps);
     } else {
         // The colored base scatters light evenly — back the way it came, or, for the share a
         // thin translucent surface lets through, out of its far side.
@@ -586,13 +838,30 @@ fn tr_sample_substrate(m: Surface, n: vec3f, v: vec3f, entering: bool, u: vec2f,
 // A separately sampled GGX dielectric over an opaque substrate. The
 // substrate loses the light reflected at the two boundary crossings.
 // This first-order approximation omits internal inter-reflections.
-fn tr_film_pass(m: Surface, nv: f32, nl: f32) -> f32 {
-    let f0 = tr_f0(m.coatIor);
-    return mix(1.0, (1.0 - tr_fres(f0, nv)) * (1.0 - tr_fres(f0, nl)), m.coat);
+// Air / transparent film / dielectric coat. Interference between the two
+// reflected amplitudes, averaged over s and p polarizations at three bands.
+fn tr_airy(a: f32, b: f32, phase: vec3f) -> vec3f {
+    let pair = 2.0 * a * b * phase;
+    return (vec3f(a*a + b*b) + pair) / max(vec3f(1e-6), vec3f(1.0 + a*a*b*b) + pair);
+}
+fn tr_coat_reflect(m: Surface, c: f32) -> vec3f {
+    if (m.filmNm <= 0.0) { return vec3f(tr_fres(tr_f0(m.coatIor), c)); }
+    let a = max(c, 0.00001);
+    let n = clamp(m.filmIor, 1.00001, 4.0);
+    let k = max(1.00001, m.coatIor);
+    let b = sqrt(1.0 - (1.0 - a*a)/(n*n));
+    let d = sqrt(1.0 - (1.0 - a*a)/(k*k));
+    let phase = cos(12.5663706 * n * b * min(m.filmNm, 1e5) / vec3f(610.0, 550.0, 460.0));
+    let es = tr_airy((a - n*b)/(a + n*b), (n*b - k*d)/(n*b + k*d), phase);
+    let ep = tr_airy((n*a - b)/(n*a + b), (k*b - n*d)/(k*b + n*d), phase);
+    return clamp(0.5 * (es + ep), vec3f(0.0), vec3f(1.0));
+}
+fn tr_film_pass(m: Surface, nv: f32, nl: f32) -> vec3f {
+    return mix(vec3f(1.0), (vec3f(1.0) - tr_coat_reflect(m, nv)) * (vec3f(1.0) - tr_coat_reflect(m, nl)), m.coat);
 }
 fn tr_film_chance(m: Surface, nv: f32) -> f32 {
     if (m.coat <= 0.0 || m.coatIor <= 1.0 || m.transmission > 0.0 || m.scatter > 0.0) { return 0.0; }
-    return tr_coat_chance(m.coat * tr_fres(tr_f0(m.coatIor), nv), m.color);
+    return tr_coat_chance(m.coat * luma(tr_coat_reflect(m, nv)), m.color);
 }
 fn tr_eval(m: Surface, n: vec3f, v: vec3f, l: vec3f) -> TrEval {
     let base = tr_eval_substrate(m, n, v, l);
@@ -610,7 +879,7 @@ fn tr_eval(m: Surface, n: vec3f, v: vec3f, l: vec3f) -> TrEval {
         let den = nh * nh * (a2 - 1.0) + 1.0;
         let g = a2 / (3.14159265 * den * den * 4.0 * nv);
         let lambda = 1.0 + tr_lambda(nv, a2);
-        result.f += vec3f(m.coat * tr_fres(tr_f0(m.coatIor), clamp(dot(v, h), 0.0, 1.0)) * g / (lambda + tr_lambda(nl, a2)));
+        result.f += vec3f(m.coat * tr_coat_reflect(m, clamp(dot(v, h), 0.0, 1.0)) * g / (lambda + tr_lambda(nl, a2)));
         result.pdf += chance * g / lambda;
     }
     return result;
@@ -621,12 +890,12 @@ fn tr_sample(m: Surface, n: vec3f, v: vec3f, entering: bool, u: vec2f, picks: ve
     if (picks.x < chance) {
         let basis = tr_basis(n);
         let alpha = max(m.coatRoughness * m.coatRoughness, 0.0025);
-        let h = basis * tr_vndf(transpose(basis) * v, alpha, u);
+        let h = basis * tr_vndf(transpose(basis) * v, vec2f(alpha), u);
         let l = reflect(-v, h);
         let nl = dot(n, l);
         if (nl <= 0.0) { return TrSample(l, vec3f(0.0), 0.0, false, false, false); }
         let lambda = 1.0 + tr_lambda(nv, alpha * alpha);
-        let fr = tr_fres(tr_f0(m.coatIor), clamp(dot(v, h), 0.0, 1.0));
+        let fr = tr_coat_reflect(m, clamp(dot(v, h), 0.0, 1.0));
         let weight = m.coat * fr * lambda / (chance * (lambda + tr_lambda(nl, alpha * alpha)));
         return TrSample(l, vec3f(weight), tr_eval(m, n, v, l).pdf, false, true, false);
     }
@@ -927,6 +1196,7 @@ fn tr_first(o_in: vec3f, d_in: vec3f, time: f32, p: Params) -> TrFirst {
             }
             break;
         }
+        tr_travel = dist;
         let s = tr_surface(hit, o, d, time, p);
         dist += hit.t;
         if (k == 0) { out.first = hit.obj; }
@@ -1004,16 +1274,46 @@ fn tr_catcher(x: vec3f, rng: ptr<function, u32>, p: Params) -> f32 {
 }
 
 /// Light arriving along one camera ray: premultiplied color and coverage.
+var<private> tr_disperse: bool;
+var<private> tr_nm: f32;
 fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Params) -> vec4f {
+    if (!TR_DISPERSE) { return tr_trace_band(o_in, d_in, rng, time, p); }
+    let seed_in = *rng;
+    var result = vec4f(0.0);
+    var other = vec3f(0.0);
+    tr_disperse = false;
+    // Reuse all the random decisions up to the first dispersive boundary.
+    // An ordinary ray costs a single walk even with dispersive objects in view.
+    for (var band = 0u; band < 3u; band++) {
+        tr_nm = vec3f(610.0,550.0,460.0)[band];
+        *rng = seed_in;
+        let sample_rgb = tr_trace_band(o_in, d_in, rng, time, p);
+        if (!tr_disperse) { return sample_rgb; }
+        result[band] = sample_rgb[band];
+        result.a += sample_rgb.a / 3.0;
+        other[band] = tr_other[band];
+    }
+    tr_other = other;
+    return result;
+}
+fn tr_trace_band(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Params) -> vec4f {
     var o = o_in;
     var d = d_in;
     var light = vec3f(0.0);
     var thr = vec3f(1.0);
+    // Beer-Lambert absorption in nested dielectric solids. Leave the state
+    // unchanged on internal reflection. The exterior is air, without a tint.
+    var medium = vec4f(0.0, 0.0, 0.0, 1.0);
+    var outer: array<vec4f, 4>;
+    var layers = 0;
     // How the previous step chose this ray, which decides how light found by flying into it counts:
     // 0 = camera or mirror-like (count it fully), 1 = a surface that also sampled lights directly
     // (weigh the two against each other by prev_pdf), 2 = a fog particle (it sampled the sun only).
     var prev_kind = 0;
     var prev_pdf = 0.0;
+    // Cavity maps describe unresolved indirect visibility. Keep explicit
+    // lights, including emissive surfaces, unattenuated.
+    var prev_occlusion = 1.0;
     // True while the ray has only passed straight through clear glass: what it then finds
     // behind the stage (nothing, or the invisible floor) should show through, like the 2D backdrop does.
     var see_through = true;
@@ -1032,6 +1332,8 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
     var rest_other = false;
     var after0 = vec3f(0.0);
     tr_other = vec3f(0.0);
+    tr_travel = 0.0;
+    tr_cone_spread = 0.0;
     for (var depth = 0; depth <= max_depth; depth++) {
         // Which evenly spread sets this bounce draws from (see tr_pair).
         var dim = 1000u;
@@ -1040,9 +1342,13 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
         let placed = depth == 0 && tr_start;
         if (placed) { hit = TrHit(tr_start_t, -3, 0u, vec2f(0.0)); } else if (depth == 0 && tr_have) { hit = tr_given; } else { hit = tr_scene(o, d, 1e30, p); }
 
-        if (p.fog_density > 0.0 && !placed) {
+        if (layers > 0) {
+            if (hit.obj != -1) { thr *= exp(-medium.rgb * hit.t); }
+        } else if (p.fog_density > 0.0 && !placed) {
             let ts = tr_fog_scatter(o, d, hit.t, rng, time, p);
             if (ts >= 0.0) {
+                thr *= prev_occlusion;
+                prev_occlusion = 1.0;
                 if (depth == 0) { all_other = true; }
                 let x = o + d * ts;
                 let ls = tr_cone(sun, cos_max, vec2f(tr_rand(rng), tr_rand(rng)));
@@ -1067,7 +1373,7 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
         if (hit.obj == -1 || (hit.obj == -2 && !see_through && p.floor_mode > 2.5)) {
             if (depth == 0) { all_other = true; }
             if (see_through && p.backdrop < 0.5) { tr_other = light; return vec4f(light, 1.0 - clamp(luma(thr), 0.0, 1.0)); }
-            var arriving = tr_env(d, p);
+            var arriving = tr_env(d, p) * prev_occlusion;
             // (Straight from the cache's surface: the sun and the softboxes are its reader's to add.)
             let direct_only = tr_indirect && depth == 1 && prev_kind == 1;
             if (sample_env && prev_kind == 1) {
@@ -1086,8 +1392,18 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
         }
 
         var s: TrSurf;
+        sw_lobe_sample = true;
+        sw_lobe_seed = tr_pattern ^ hash_u32(tr_index * 16777619u + u32(depth));
         if (placed) { s = tr_start_surf; } else { s = tr_surface(hit, o, d, time, p); }
+        sw_lobe_sample = false;
         var m = s.mat;
+        if (TR_DISPERSE && m.abbe > 0.0 && m.transmission > 0.0) {
+            // Two-term Cauchy model fitted from n_d and the F-C Abbe interval.
+            let spread = (m.ior - 1.0) / max(m.abbe, 1.0);
+            let factor = (1.0/(tr_nm*tr_nm) - 1.0/(587.56*587.56)) / (1.0/(486.13*486.13) - 1.0/(656.27*656.27));
+            m.ior = max(1.0, m.ior + spread * factor);
+            tr_disperse = true;
+        }
         if (hit.obj == -2 && see_through) {
             if (p.floor_mode < 1.5 || p.floor_mode > 2.5) {
                 let shade = tr_catcher(s.pos, rng, p);
@@ -1150,7 +1466,7 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
                 n = ng;
                 v = ng;
                 eps = 2e-4 * (1.0 + out_hit.t);
-                m = Surface(vec3f(1.0), 0.0, 1.0, vec3f(0.0), n, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.1, 1.5);
+                m = sw_base(vec3f(1.0), 0.0, 1.0, vec3f(0.0), n, 1.0, 0.0, 1.0, 0.0, 0.0);
             }
         }
 
@@ -1167,6 +1483,9 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
             light += glow;
             if (depth == 0) { other0 += glow; }
         }
+
+        thr *= prev_occlusion;
+        if (placed) { m.occlusion = 1.0; }
 
         // Fast mode: the bounced light arriving at this surface is already known (the light
         // cache), so the path ends here, once the direct light below has been added. Only after
@@ -1216,7 +1535,9 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
         // finds them only by luck.
         if (sample_env && lit) {
             let ed = tr_direct_dir(tr_pair(dim + 1u, rng), tr_rand(rng));
-            let ee = tr_eval(m, n, v, ed);
+            var ee = tr_eval(m, n, v, ed);
+            ee.f -= ee.diffuse * (1.0 - m.occlusion);
+            ee.diffuse *= m.occlusion;
             if (ee.pdf > 0.0 && (dot(ng, ed) > 0.0 || m.translucency > 0.0)) {
                 let start = s.pos + ng * eps * sign(dot(ng, ed));
                 // The floor hides what lies below the horizon.
@@ -1254,17 +1575,38 @@ fn tr_path(o_in: vec3f, d_in: vec3f, rng: ptr<function, u32>, time: f32, p: Para
         }
 
         if (stop) {
-            light += tr_clamp(thr * m.color * cached, depth, p);
+            light += tr_clamp(thr * m.color * cached * m.occlusion, depth, p);
             break;
         }
 
-        let next = tr_sample(m, n, v, entering, tr_pair(dim + 3u, rng), tr_pair(dim + 4u, rng));
+        var boundary = m;
+        if (m.transmission > 0.0 && layers > 0) {
+            // Fresnel and Snell both depend on the *ratio* across the boundary.
+            var outside = medium.a;
+            if (!entering) { outside = outer[layers - 1].a; }
+            boundary.ior = max(1e-4, m.ior) / outside;
+        }
+        let next = tr_sample(boundary, n, v, entering, tr_pair(dim + 3u, rng), tr_pair(dim + 4u, rng));
         if (depth == 0 && !all_other) {
             after0 = light;
             rest_other = !next.diffuse;
         }
         if (!next.ok) { break; }
+        if (next.delta && dot(next.dir, ng) < 0.0 && hit.obj >= 0) {
+            if (entering && layers < 4) {
+                outer[layers] = medium;
+                medium = vec4f(max(m.absorption, vec3f(0.0)), max(m.ior, 1e-4));
+                layers += 1;
+            } else if (!entering && layers > 0) {
+                layers -= 1;
+                medium = outer[layers];
+            }
+        }
+        // Secondary lobes broaden the cone. Cap at a diffuse footprint.
+        tr_travel += hit.t;
+        tr_cone_spread = min(0.25, tr_cone_spread + select(0.25 * m.roughness * m.roughness, 0.25, next.diffuse));
         thr *= next.weight;
+        prev_occlusion = select(1.0, m.occlusion, next.diffuse);
         prev_kind = select(1, 0, next.delta);
         prev_pdf = next.pdf;
         see_through = see_through && next.delta && dot(next.dir, ng) < 0.0;
@@ -1629,6 +1971,8 @@ fn tr_fill(i: u32, t: f32, p: Params) {
         for (var v = 0; v < 3; v++) {
             let hit = tr_scene(o, d, 1e30, p);
             if (hit.obj == -1 || (hit.obj == -2 && (p.floor_mode < 1.5 || p.floor_mode > 2.5))) { break; }
+            tr_travel = 0.0;
+            tr_cone_spread = 0.0;
             let s = tr_surface(hit, o, d, t, p);
             var ng = s.ng;
             if (dot(ng, d) > 0.0) { ng = -ng; }
@@ -1638,7 +1982,7 @@ fn tr_fill(i: u32, t: f32, p: Params) {
                 tr_start = true;
                 tr_indirect = true;
                 tr_start_t = hit.t;
-                tr_start_surf = TrSurf(s.pos, ng, Surface(vec3f(1.0), 0.0, 1.0, vec3f(0.0), n, 1.0, 0.0, 1.5, 0.0, 0.0, 0.0, 0.1, 1.5));
+                tr_start_surf = TrSurf(s.pos, ng, sw_base(vec3f(1.0), 0.0, 1.0, vec3f(0.0), n, 1.0, 0.0, 1.5, 0.0, 0.0));
                 let arriving = tr_path(s.pos + n, -n, &rng, t, p);
                 tr_start = false;
                 tr_indirect = false;
@@ -1672,11 +2016,27 @@ var tr_ids: texture_2d<f32>;
 var tr_depths: texture_2d<f32>;
 /// The base color light is divided by and multiplied with again: the surface's, or 1 where
 /// the color is not the surface's own to give (a mirror, glass, the invisible floor, nothing).
-fn tr_tint_of(hit: TrHit, o: vec3f, d: vec3f, time: f32, p: Params) -> vec3f {
-    if (hit.obj == -1 || (hit.obj == -2 && (p.floor_mode < 1.5 || p.floor_mode > 2.5))) { return vec3f(1.0); }
-    let m = tr_surface(hit, o, d, time, p).mat;
-    if (m.metallic >= 0.5 || m.transmission >= 0.5) { return vec3f(1.0); }
-    return max(m.color, vec3f(0.02));
+fn tr_tint_of(hit: TrHit, o: vec3f, d: vec3f, time: f32, p: Params) -> vec4f {
+    if (hit.obj == -1) { return vec4f(1.0); }
+    let s = tr_surface(hit, o, d, time, p);
+    let m = s.mat;
+    var tint = vec3f(1.0);
+    let catcher = hit.obj == -2 && (p.floor_mode < 1.5 || p.floor_mode > 2.5);
+    if (!catcher && m.metallic < 0.5 && m.transmission < 0.5) { tint = max(m.color, vec3f(0.02)); }
+
+    // Compare direct-light visibility separately from noisy path radiance.
+    // Use the same stratified directions each frame. The tint pass averages
+    // the samples, so a penumbra gets a continuous visibility signal.
+    var visibility = 1.0;
+    if (tr_max3(p.sun_color) > 0.0 && p.watch_shadows > 0.5) {
+        let radial = (f32(sw.sample) + 0.5) / f32(max(1u, sw.samples));
+        let spin = fract(f32(sw.sample) * 0.61803399);
+        let ls = tr_cone(normalize(p.sun_dir), cos(radians(max(p.sun_angle, 0.05))), vec2f(radial, spin));
+        let eps = 2e-4 * (1.0 + hit.t);
+        let start = s.pos + s.ng * eps * sign(dot(ls, s.ng));
+        visibility = clamp(luma(tr_shadow(start, ls, 1e30, p)), 0.0, 1.0);
+    }
+    return vec4f(tint, visibility);
 }
 /// A ray from the camera (no lens) through this pixel, moved about inside it as long as it
 /// meets the same thing as the ray through the middle does. Leaves what it met in tr_given.
@@ -1777,7 +2137,7 @@ fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
     let cam = tr_camera(p.cam_target, p.cam_azimuth, p.cam_elevation, p.cam_distance, p.cam_fov);
     camera_eye = cam.eye;
     let ray = tr_pure(cam, uv, &rng, p);
-    return vec4f(tr_tint_of(tr_given, ray[0], ray[1], t, p), 1.0);
+    return tr_tint_of(tr_given, ray[0], ray[1], t, p);
 }
 `,
   resolve: `
@@ -1873,6 +2233,21 @@ fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
 }
 `,
   // What the first surface is: normal and distance, for the denoiser and for inspection.
+  primary: `
+fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
+    let cam = tr_camera(p.cam_target, p.cam_azimuth, p.cam_elevation, p.cam_distance, p.cam_fov);
+    camera_eye = cam.eye;
+    let ray = tr_ray(cam, uv, vec2f(0.0), p);
+    let hit = tr_scene(cam.eye, ray[1], 1e30, p);
+    if (hit.obj == -1) { return vec4f(0.0); }
+    let s = tr_surface(hit, cam.eye, ray[1], t, p);
+    if (p.seed == 1.0) { return vec4f(s.mat.normal, min(65504.0, hit.t)); }
+    if (p.seed == 2.0) { return vec4f(s.mat.roughness, s.mat.metallic, s.mat.transmission, s.mat.ior); }
+    var index = 60000.0;
+    if (hit.obj >= 0) { index = tr_objects[hit.obj].index; }
+    return vec4f(s.mat.color, index);
+}
+`,
   guide: `
 fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
     let cam = tr_camera(p.cam_target, p.cam_azimuth, p.cam_elevation, p.cam_distance, p.cam_fov);
@@ -1947,7 +2322,11 @@ fn vetted(own: texture_2d<f32>, other: texture_2d<f32>, px: vec2i) -> vec4f {
             peak = max(peak, luma(texel(other, px + vec2i(i, j)).rgb));
         }
     }
-    if (luma(c.rgb) > 4.0 * peak + 0.5) { return texel(other, px); }
+    // Check the second population before rejecting a bright sample. Preserve
+    // narrow coherent highlights, including HDR values, when both halves agree.
+    let peer = texel(other, px);
+    let limit = max(2.5 * peak + 0.025, 4.0 * luma(peer.rgb) + 0.025);
+    if (luma(c.rgb) > limit && abs(c.a - peer.a) < 0.1) { return peer; }
     return c;
 }`;
 
@@ -2100,10 +2479,16 @@ struct Params { cap: f32, fresh: f32, warm: f32 }
 var history: texture_2d<f32>;
 fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
     let px = vec2i(uv * vec2f(textureDimensions(guide)));
-    if (sw.frame == 0u || p.fresh > 0.5) { return vec4f(p.warm, 0.0, 0.0, 1.0); }
+    let visibility = texel(tint, px).a;
+    if (sw.frame == 0u || p.fresh > 0.5) { return vec4f(p.warm, visibility, 0.0, 1.0); }
     let r = reproject(px);
-    if (r.total < 0.05) { return vec4f(1.0, 0.0, 0.0, 1.0); }
-    return vec4f(min(reprojected(history, r).r + 1.0, p.cap), 0.0, 0.0, 1.0);
+    if (r.total < 0.05) { return vec4f(1.0, visibility, 0.0, 1.0); }
+    let old = reprojected(history, r);
+    let change = abs(visibility - old.g);
+    let keep = 1.0 - smoothstep(0.04, 0.25, change);
+    // A stationary receiver can move from sunlight into shadow or out of it.
+    // Keep a fractional history near penumbrae, none across a hard transition.
+    return vec4f(1.0 + min(old.r, p.cap - 1.0) * keep, visibility, change, 1.0);
 }`;
 
 // Fast mode's grain estimate. As in DENOISE_NOISE, half the difference of the halves averaged
@@ -2403,7 +2788,7 @@ export function pathtrace(setup: TraceSetup): TraceResult {
   const glass = items.some((it) => typeof it.transmission !== "number" || it.transmission > 0 || (it.translucency !== undefined && (typeof it.translucency !== "number" || it.translucency > 0)));
   let lib = (hard ? "enable wgpu_ray_query;\n" : "") + TRACE_WGSL
     .replace("//GEOMETRY", hard ? `const TR_GLASS = ${glass};\n${GEOMETRY_HARD}` : GEOMETRY_SOFT)
-    .replace("//HOOKS", hooks).replace("//FOGHOOK", fogCode && /\bfn\s+fog_density\s*\(/.test(fogCode) ? fogCode : DEFAULT_FOG);
+    .replace("//HOOKS", `const TR_DISPERSE = ${hookCodes.some(s => /\.abbe\s*=\s*(?!\s*mix\()/.test(s))};\n${hooks}`).replace("//FOGHOOK", fogCode && /\bfn\s+fog_density\s*\(/.test(fogCode) ? fogCode : DEFAULT_FOG);
   const cdf = setup.environment?.cdf;
   lib = lib.replace("//DIRECTION_SAMPLER", `const TR_PANORAMA = ${!!cdf};\n${cdf ? ENVIRONMENT_SAMPLER : ""}`);
   if (cdf) lib = lib.replace(/\/\/CDF/g, "");
@@ -2474,7 +2859,7 @@ export function pathtrace(setup: TraceSetup): TraceResult {
       // than for a still mesh. (Padding every box by the largest movement instead made every
       // ray test nearly every triangle — GPU work long enough to hang the machine.)
       if (!hw) compute({ code: REFIT } as Kernel, { id: `${id}.moving-${k}.refit`, count: 1, params: { node: m.node, nodes: m.nodes, tri: m.tri }, bind: { tr_nodes_rw: traced.nodes, tris: traced.tris } });
-    });
+    }, { shutter: true });
   });
 
 
@@ -2521,7 +2906,7 @@ export function pathtrace(setup: TraceSetup): TraceResult {
     sun_angle: setup.sunSize,
     floor_mode: setup.floor.mode, floor_color: setup.floor.color, floor_roughness: setup.floor.roughness, floor_metallic: setup.floor.metallic, floor_radius: setup.floor.radius, floor_center: setup.floor.center,
     fog_density: fog?.density ?? 0, fog_color: fog?.color ?? [0.92, 0.94, 0.97], fog_center: fog?.center ?? setup.sceneCenter,
-    fog_radius: fog?.radius ?? setup.sceneRadius * 3, fog_anisotropy: fog?.anisotropy ?? 0.3, fog_uniform: fogCode ? 0 : 1,
+    fog_radius: fog?.radius ?? setup.sceneRadius * 3, fog_anisotropy: fog?.anisotropy ?? 0.3, fog_uniform: fogCode ? 0 : 1, watch_shadows: 0,
     bounces: setup.bounces, clamp_indirect: setup.clamp, backdrop: setup.backdrop ? 1 : 0, seed: 0, pad: [0, 0],
     lights: items.filter((it) => it.light).length, shutter: setup.shutter, rolling_readout: setup.rollingReadout, readout_bands: setup.readoutBands,
     // (The cache: off except for the fast mode's light paths. Cells are 1/50 of the scene across.)
@@ -2548,7 +2933,7 @@ export function pathtrace(setup: TraceSetup): TraceResult {
     // The light cache, filled before this frame's paths read it. Where anything but the camera
     // moves, a cell forgets sooner (it averages fewer samples), so the light can follow.
     const moving = (v: Signal) => typeof v === "object" && !Array.isArray(v);
-    const still = !items.some((it) => [it.offset, it.rotate, it.scale, it.color, it.emissive, it.visible].some(moving))
+    const still = !items.some((it) => !!it.live || [it.offset, it.rotate, it.scale, it.color, it.emissive, it.visible].some(moving))
       && !["sun_dir", "sun_color", "sky_color", "ground_color", "env_intensity"].some((k) => moving(s[k]));
     const cache = buffer(CELLS * 8, { id: `${id}.cache` });
     lit = { ...params, cache: 1 };
@@ -2559,7 +2944,7 @@ export function pathtrace(setup: TraceSetup): TraceResult {
     compute({ code: CACHE_AGE } as Kernel, { id: `${id}.cache-age`, bind: { tr_cache: cache }, count: CELLS, params: { keep: still ? 8192 : 384 } });
     plain = image({ code: "fn image(uv: vec2f) -> vec4f { return vec4f(1.0); }" } as Kernel, { id: `${id}.white`, size: [4, 4] });
     pure = { tr_ids: albedo, tr_depths: motion, tr_cache: cache };
-    const tint = image(kernel("tint"), { id: `${id}.tint`, params: { ...params, seed: 5 }, bind: { ...bind, tr_ids: albedo, tr_depths: motion }, samples: perFrame, scale });
+    const tint = image(kernel("tint"), { id: `${id}.tint`, params: { ...params, seed: 5, watch_shadows: still ? 0 : 1 }, bind: { ...bind, tr_ids: albedo, tr_depths: motion }, samples: perFrame, scale });
     pure.tr_tintmap = tint;
     // What the previous frame's first surfaces were, to tell whether a pixel's history is its own.
     const late: Record<string, Signal> = {};
@@ -2618,6 +3003,9 @@ export function pathtrace(setup: TraceSetup): TraceResult {
       samples: Math.min(64, Math.max(16, Math.round(setup.samples / 8))), shutter: setup.shutter, rollingReadout: setup.rollingReadout, readoutBands: setup.readoutBands, scale,
     });
   }
-  return { color, guide, albedo, motion };
+  const primary = (seed: number, name: string) => image(kernel("primary"), { id: `${id}.primary-${name}`, params: { ...params, seed }, bind, scale });
+  return { color, guide, albedo, motion, primary: setup.primaryPasses ? {
+    normal: primary(1, "normal"), color: primary(0, "color"), properties: primary(2, "properties")
+  } : undefined };
 }
 

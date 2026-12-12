@@ -1,7 +1,17 @@
 //! Geometry programs operate on shared points. Texture coordinates live on triangle corners,
 //! so subdivision, smoothing and normal displacement never open a crack at a UV seam.
+mod cage;
+mod curve;
+mod patch;
+mod spatial;
 mod topology;
 use super::{add, build, cross, dot, finish, mul, sub, unit, Built, Shape, V3};
+pub use cage::{Cage, Edit as CageEdit};
+pub use curve::Curve;
+pub(crate) use curve::{CurveExpr, CurveQuery, MeasuredCurve};
+pub use patch::{Continuation, Patch};
+pub use spatial::{Project, SurfaceTarget};
+pub(crate) use spatial::{Lookup, LookupExpr, Prepared};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -37,6 +47,14 @@ pub enum Interpolation {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Modifier {
+    Project(Box<Project>),
+    Topology {
+        ops: Vec<CageEdit>,
+        #[serde(default, rename = "pairQuads")]
+        pair_quads: bool,
+        #[serde(default)]
+        flat: bool,
+    },
     Subdivide {
         #[serde(default = "one_level")]
         levels: u32,
@@ -113,6 +131,9 @@ struct Data {
     // Triangles in different groups keep a crease in the shading normals even at shared corners.
     groups: Vec<usize>,
     weights: BTreeMap<String, Vec<f64>>,
+    // Analytic patch or crease normals. Invalidate if a subsequent triangle
+    // modifier changes connectivity or positions.
+    shading: Option<Vec<[V3; 3]>>,
 }
 
 fn area(a: V2, b: V2, c: V2) -> f64 {
@@ -527,7 +548,14 @@ impl Data {
                 return Err("at most 32 selections per mesh".into());
             }
         }
+        if !matches!(m, Modifier::Select { .. } | Modifier::SelectEdges { .. } | Modifier::Project(_)) {
+            self.shading = None;
+        }
         match m {
+            Modifier::Project(spec) => self.project(spec)?,
+            Modifier::Topology { ops, pair_quads, flat } => {
+                *self = cage::from_data(std::mem::take(self), ops, *pair_quads, *flat)?;
+            }
             Modifier::SelectEdges {
                 name,
                 boundary,
@@ -599,15 +627,21 @@ impl Data {
         }
         Ok(())
     }
-    fn pack(self, key: String) -> Result<Built, String> {
+    fn normal_sums(&self) -> HashMap<(usize, u32), V3> {
         let mut sums = HashMap::new();
-        for (&t, &g) in self.triangles.iter().zip(&self.groups) {
-            let n = self.surface(t);
-            for k in t {
-                let sum = sums.entry((g, k)).or_insert([0.; 3]);
-                *sum = add(*sum, n);
+        if self.shading.is_none() {
+            for (&t, &g) in self.triangles.iter().zip(&self.groups) {
+                let n = self.surface(t);
+                for k in t {
+                    let sum = sums.entry((g, k)).or_insert([0.; 3]);
+                    *sum = add(*sum, n);
+                }
             }
         }
+        sums
+    }
+    fn pack(self, key: String) -> Result<Built, String> {
+        let sums = self.normal_sums();
         let mut vertices = Vec::new();
         let mut uv = Vec::new();
         let mut ns = Vec::new();
@@ -616,11 +650,12 @@ impl Data {
         for ((t, g), u) in self.triangles.into_iter().zip(self.groups).zip(self.uv) {
             let mut face = [0; 3];
             for i in 0..3 {
-                let id = (g, t[i], u[i].map(f64::to_bits));
+                let n = self.shading.as_ref().map(|ns| ns[indices.len()][i]);
+                let id = (g, t[i], u[i].map(f64::to_bits), n.map(|v| v.map(f64::to_bits)));
                 face[i] = *map.entry(id).or_insert_with(|| {
                     vertices.push(self.points[t[i] as usize]);
                     uv.push(u[i]);
-                    ns.push(unit(sums[&(g, t[i])]));
+                    ns.push(n.unwrap_or_else(|| unit(sums[&(g, t[i])])));
                     vertices.len() as u32 - 1
                 });
             }
@@ -775,11 +810,18 @@ fn source_data(shape: &Shape) -> Result<Data, String> {
     let mut data = Data::default();
     if !matches!(
         shape,
-        Shape::Geometry { .. } | Shape::Isosurface { .. } | Shape::Loft { .. } | Shape::Sweep { .. }
+        Shape::Geometry { .. }
+            | Shape::Isosurface { .. }
+            | Shape::Loft { .. }
+            | Shape::Cage(_)
+            | Shape::Patch(_)
+            | Shape::Sweep { .. }
     ) {
         crate::scene::validate_shape("source", shape).map_err(|e| e.to_string())?;
     }
     match shape {
+        Shape::Cage(c) => data = c.compile()?,
+        Shape::Patch(p) => data = p.compile()?,
         Shape::Isosurface {
             field,
             size,

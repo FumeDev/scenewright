@@ -253,26 +253,50 @@ pub(super) fn bind(shape: &mut Shape, fields: &Map) -> Result<bool> {
         *field = json!({"dependencies":deps,"expression":field});
         return Ok(true);
     }
+    if let Shape::Cage(c) = shape {
+        return bind_cage(&mut c.ops, fields);
+    }
     let Shape::Geometry { modifiers, source } = shape else {
         return Ok(false);
     };
     let mut changed = bind(source, fields)?;
     for m in modifiers {
         use super::mesh::Modifier;
+        if let Modifier::Topology { ops, .. } = m {
+            changed |= bind_cage(ops, fields)?;
+        }
+        if let Modifier::Project(spec) = m {
+            changed |= bind(spec.target.shape_mut(), fields)?;
+            if let Some(ray) = &mut spec.ray {
+                changed |= bind_expression(ray, fields)?;
+            }
+        }
         if let Modifier::Select { field: expr, .. }
         | Modifier::Displace { field: expr, .. }
         | Modifier::Extrude { field: expr, .. } = m
         {
-            let p = Program::compile(expr, fields)?;
-            let deps: Map = p
-                .dependencies()
-                .map(|n| (n.to_owned(), fields[n].clone()))
-                .collect();
-            if !deps.is_empty() {
-                *expr = json!({"dependencies":deps,"expression":expr});
+            changed |= bind_expression(expr, fields)?;
+        }
+    }
+    Ok(changed)
+}
 
-                changed = true;
-            }
+fn bind_expression(expr: &mut Value, fields: &Map) -> Result<bool> {
+    let program = Program::compile(expr, fields)?;
+    let deps: Map = program.dependencies().map(|k| (k.to_owned(), fields[k].clone())).collect();
+    if deps.is_empty() {
+        return Ok(false);
+    }
+    *expr = json!({"dependencies":deps,"expression":expr});
+    Ok(true)
+}
+
+fn bind_cage(ops: &mut [super::mesh::CageEdit], fields: &Map) -> Result<bool> {
+    use super::mesh::CageEdit;
+    let mut changed = false;
+    for op in ops {
+        if let CageEdit::Select { field, .. } | CageEdit::MapPoints { field, .. } = op {
+            changed |= bind_expression(field, fields)?;
         }
     }
     Ok(changed)
@@ -292,6 +316,12 @@ pub fn source(scene: &mut Scene) {
     }
 }
 pub fn compile(s: &mut Scene) -> Result<()> {
+    compile_after(s,None)
+}
+/// Instance buffers are immutable. Keep unchanged distributions shared across
+/// transactional edits, including all camera and material fitting iterations.
+pub(super) fn compile_after(s: &mut Scene, previous:Option<&Scene>) -> Result<()> {
+    let same_fields=previous.is_some_and(|prior| prior.fields==s.fields);
     source(s);
     let mut seen = BTreeSet::new();
     for n in s.definitions.keys() {
@@ -313,8 +343,15 @@ pub fn compile(s: &mut Scene) -> Result<()> {
     }
     super::drivers::compile(s)?;
     for (p, o) in &mut s.objects {
-        super::instances::compile(o, &s.fields).map_err(|e| SceneError(format!("{p}: {e}")))?;
-        if let Some(Shape::Geometry { .. } | Shape::Isosurface { .. }) = &o.shape {
+        if let Some(old) = previous.and_then(|scene|scene.objects.get(p)).filter(|old| {
+            old.rows.is_some() && old.instances == o.instances && old.shape == o.shape && old.physics == o.physics
+                && (same_fields || matches!(o.instances,Some(super::instances::Instances::Rows(_))))
+        }) {
+            o.rows = old.rows.clone();
+        } else {
+            super::instances::compile(o, &s.fields).map_err(|e| SceneError(format!("{p}: {e}")))?;
+        }
+        if let Some(Shape::Geometry { .. } | Shape::Isosurface { .. } | Shape::Cage(_)) = &o.shape {
             let mut shape = o.shape.clone().unwrap();
             if bind(&mut shape, &s.fields).map_err(|e| SceneError(format!("{p}: {e}")))? {
                 o.shape_source = o.shape.replace(shape);

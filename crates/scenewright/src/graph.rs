@@ -178,7 +178,10 @@ impl Signal {
                 if t <= t0 {
                     return first.1.to_vec();
                 }
-                for w in keys.windows(2) {
+                // Camera sequences and long animation curves can have thousands of keys.
+                // Signals are validated in increasing time order before evaluation.
+                let i = keys.partition_point(|k| k.0 < t).saturating_sub(1);
+                if let Some(w) = keys.get(i..i+2) {
                     let (a, b) = (&w[0], &w[1]);
                     if t <= b.0 {
                         let dur = b.0 - a.0;
@@ -402,6 +405,9 @@ pub struct ClipNode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PictureNode {
     pub src: String,
+    /// Unassociated linear channels instead of a display-encoded color image.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub data: bool,
 }
 
 /// One sound on the soundtrack.
@@ -499,6 +505,9 @@ pub struct ComputeNode {
     /// inputs alone (`init`, if any, then `step`), and is never replayed from frame 0.
     #[serde(default)]
     pub stateless: bool,
+    /// Re-evaluate this pure group at sub-frame exposure times.
+    #[serde(default)]
+    pub resample: bool,
 }
 
 fn default_step() -> String {
@@ -1267,6 +1276,9 @@ impl Graph {
             match &node.kind {
                 NodeKind::Buffer(b) if b.count == 0 => {
                     out.push(Diagnostic::error(format!("buffer {:?} has count 0", node.id)).stack(&node.stack));
+                }
+                NodeKind::Compute(c) if c.resample && (!c.stateless || c.substeps != 1) => {
+                    out.push(Diagnostic::error(format!("compute {:?}: shutter sampling requires a stateless derive group with one substep", node.id)).stack(&node.stack));
                 }
                 NodeKind::Compute(c) if c.count == 0 || c.substeps == 0 => {
                     out.push(Diagnostic::error(format!("compute {:?} needs count > 0 and substeps > 0", node.id)).stack(&node.stack));

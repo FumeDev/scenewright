@@ -14,6 +14,13 @@
 //! colors as sRGB "#rrggbb" · an object's origin is the center of its shape's box.
 
 mod camera;
+pub mod constraint;
+pub mod deform;
+pub mod dependency;
+pub mod skin;
+pub mod textures;
+pub mod sequence;
+pub mod verify;
 mod drivers;
 pub mod eval;
 pub mod field;
@@ -27,6 +34,7 @@ pub mod mesh;
 pub mod ops;
 pub mod physics;
 pub mod report;
+pub mod receipt;
 pub mod settle;
 
 use std::collections::BTreeMap;
@@ -129,6 +137,18 @@ impl Default for Scene {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Object {
+    /// Rigid bone palettes and optional corrective shape samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<skin::Skin>,
+    /// Fixed-topology point cache or sparse weighted shape keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deform: Option<deform::Deform>,
+    /// XPBD dynamics for a triangulated surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloth: Option<physics::Cloth>,
+    /// Ordered, persistent world-space kinematic relationships.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<constraint::Constraint>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub drivers: BTreeMap<String, serde_json::Value>,
     #[serde(skip)]
@@ -212,6 +232,23 @@ pub struct Physics {
     /// Seconds it is held where it is before it is let go.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<f64>,
+    /// World-space force (N) through the center of mass, and torque (N m).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<Signal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torque: Option<Signal>,
+    #[serde(default, rename = "linearDamping", skip_serializing_if = "Option::is_none")]
+    pub linear_damping: Option<f64>,
+    #[serde(default, rename = "angularDamping", skip_serializing_if = "Option::is_none")]
+    pub angular_damping: Option<f64>,
+    /// Use swept tests for this body's spherical parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ccd: Option<bool>,
+    /// One of 32 layers and the bit mask of accepted layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<u32>,
 }
 
 impl Physics {
@@ -232,6 +269,17 @@ pub struct WorldPhysics {
     pub friction: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounce: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joints: Vec<physics::Joint>,
+    /// Lower bound on internal steps per 1/120 s pose interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substeps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterations: Option<usize>,
+    #[serde(default, rename = "maxTravel", skip_serializing_if = "Option::is_none")]
+    pub max_travel: Option<f64>,
+    #[serde(default, rename = "checkpointSeconds", skip_serializing_if = "Option::is_none")]
+    pub checkpoint_seconds: Option<f64>,
 }
 
 /// What an object looks like before any transform. Sizes in meters; the origin is the center of its box.
@@ -340,6 +388,10 @@ pub enum Shape {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caps: Option<bool>,
     },
+    /// Indexed polygons with a transient half-edge graph and per-corner UVs.
+    Cage(Box<mesh::Cage>),
+    /// Rational tensor-product spline with optional matched Bézier continuations.
+    Patch(Box<mesh::Patch>),
     /// An ordered pipeline of typed operations applied to the source mesh.
     Geometry {
         source: Box<Shape>,
@@ -389,6 +441,8 @@ impl Shape {
             Shape::Isosurface { .. } => "isosurface",
             Shape::Loft { .. } => "loft",
             Shape::Sweep { .. } => "sweep",
+            Shape::Cage(_) => "cage",
+            Shape::Patch(_) => "patch",
             Shape::Geometry { .. } => "geometry",
         }
     }
@@ -426,6 +480,9 @@ pub enum MaterialRef {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Material {
+    /// Registered color, normal and scalar maps sharing imageMap and imageSize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub textures: Option<textures::TextureSet>,
     /// Field-driven blend of two named opaque material parameter sets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mix: Option<material_mix::Mix>,
@@ -513,6 +570,11 @@ pub enum Focus {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Camera {
+    /// Widen the lens if a tracked subject exceeds this fraction of the frame.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub frame_fill: Option<f64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub zoom_rate: Option<f64>,
     /// Declared discontinuities in the camera signals, in seconds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cuts: Vec<f64>,
@@ -651,6 +713,8 @@ pub struct Ambient {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Render {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shots: Vec<sequence::Shot>,
     /// Pixels. Default [1280, 720].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<[u32; 2]>,
@@ -671,6 +735,13 @@ pub struct Render {
     pub samples: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounces: Option<u32>,
+    /// Zero disables each control. Omission retains stage defaults.
+    #[serde(default, rename="denoiseStrength",skip_serializing_if="Option::is_none")]
+    pub denoise_strength: Option<f64>,
+    #[serde(default, rename="adaptiveThreshold",skip_serializing_if="Option::is_none")]
+    pub adaptive_threshold: Option<f64>,
+    #[serde(default, rename="indirectClamp",skip_serializing_if="Option::is_none")]
+    pub indirect_clamp: Option<f64>,
     /// Path tracer: motion blur, the share of a frame the shutter is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutter: Option<f64>,
@@ -824,6 +895,7 @@ impl Scene {
 
     /// The camera pictures are taken with, by the scene's own choice.
     pub fn active_camera(&self) -> Option<&str> {
+        if let Some(first) = self.render.shots.first() { return Some(&first.camera); }
         match &self.render.camera {
             Some(c) => Some(c.as_str()),
             None => self.cameras.keys().next().map(String::as_str),
@@ -858,6 +930,7 @@ impl Scene {
             _ => None,
         });
         for (what, m) in self.materials.iter().map(|(n, m)| (format!("material \"{n}\""), m)).chain(inline) {
+            if let Some(maps) = &m.textures { maps.check_files(&self.dir, &what)?; }
             if let Some(img) = &m.image {
                 if !self.dir.join(img).is_file() {
                     return err(format!("{what}.image: file not found: {} (image files are relative to the scene file)", self.dir.join(img).display()));
@@ -877,6 +950,7 @@ impl Scene {
             }
         }
         if let Some(ph) = &self.world.physics {
+            physics::validate_world(self, ph)?;
             if let Some(g) = ph.gravity.filter(|g| g.iter().any(|x| !x.is_finite() || x.abs() > 1000.0)) {
                 return err(format!("world.physics.gravity is [x, y, z] meters a second squared ([0, -9.81, 0] on Earth), each within ±1000, got {g:?}"));
             }
@@ -912,6 +986,9 @@ impl Scene {
                 return err(format!("render.engine is \"realtime\" or \"pathtrace\", got \"{e}\""));
             }
         }
+        if r.indirect_clamp.is_some_and(|x|x<0.) || r.denoise_strength.is_some_and(|x|!(0.0..=4.0).contains(&x)) || r.adaptive_threshold.is_some_and(|x|!(0.0..=1.0).contains(&x)) {
+            return err("render.indirectClamp must be nonnegative, denoiseStrength in 0..4 and adaptiveThreshold in 0..1");
+        }
         let [w, h] = r.size();
         if !(16..=8192).contains(&w) || !(16..=8192).contains(&h) {
             return err(format!("render.size is [width, height] in pixels, 16 to 8192 each, got [{w}, {h}]"));
@@ -944,6 +1021,7 @@ impl Scene {
                 }
             }
         }
+        sequence::validate(self)?;
         if let Some(c) = &r.camera {
             if !self.cameras.contains_key(c) {
                 return err(format!("render.camera: no camera \"{c}\"{}", hint(c, self.cameras.keys().map(String::as_str))));
@@ -953,6 +1031,13 @@ impl Scene {
     }
 
     fn validate_object(&self, path: &str, obj: &Object) -> Result<()> {
+        if [obj.deform.is_some(),obj.cloth.is_some(),obj.skin.is_some()].into_iter().filter(|v|*v).count()>1 {
+            return err(format!("{path}: choose one of deform, cloth or skin for this mesh"));
+        }
+        if let Some(d) = &obj.deform { d.validate(obj, path)?; }
+        if let Some(c) = &obj.cloth { c.validate(self, path)?; }
+        if let Some(skin) = &obj.skin { skin.validate(obj, path)?; }
+        constraint::validate(self, path, obj)?;
         let what = |field: &str| format!("\"{path}\".{field}");
         if let Some(shape) = &obj.shape {
             validate_shape(path, shape)?;
@@ -975,6 +1060,7 @@ impl Scene {
             check_signal(&what("visible"), s, &[1])?;
         }
         if let Some(ph) = &obj.physics {
+            physics::validate_body(path, ph)?;
             if !matches!(ph.body.as_deref(), None | Some("dynamic" | "fixed" | "none")) {
                 return err(format!("{}: body is \"dynamic\" (falls and collides), \"fixed\" (stays put) or \"none\" (nothing collides with it), got \"{}\"", what("physics"), ph.body.as_deref().unwrap_or("")));
             }
@@ -1191,7 +1277,7 @@ fn validate_shape(path: &str, shape: &Shape) -> Result<()> {
                 positive("height", *h)?;
             }
         }
-        Shape::Sheet { .. } | Shape::Mesh { .. } | Shape::Tube { .. } | Shape::Isosurface { .. } | Shape::Loft { .. } | Shape::Sweep { .. } | Shape::Geometry { .. } => {
+        Shape::Sheet { .. } | Shape::Mesh { .. } | Shape::Tube { .. } | Shape::Isosurface { .. } | Shape::Loft { .. } | Shape::Cage(_) | Shape::Patch(_) | Shape::Sweep { .. } | Shape::Geometry { .. } => {
             mesh::build(shape).map_err(|e| SceneError(format!("\"{path}\".shape ({}): {e}", shape.kind())))?;
         }
         Shape::Solid { tree, cell } => {
@@ -1252,8 +1338,9 @@ fn validate_material(what: &str, m: &Material) -> Result<()> {
     if m.image_bump.is_some_and(|b| !(0.0..=0.05).contains(&b)) {
         return err(format!("{what}.imageBump is meters of relief, 0 to 0.05"));
     }
-    if m.image.is_none() && (m.image_size.is_some() || m.image_map.is_some() || m.image_bump.is_some()) {
-        return err(format!("{what}: imageSize, imageMap and imageBump go with `image`"));
+    if let Some(maps) = &m.textures { maps.validate(m, what)?; }
+    if m.image.is_none() && m.textures.is_none() && (m.image_size.is_some() || m.image_map.is_some() || m.image_bump.is_some()) {
+        return err(format!("{what}: imageSize, imageMap and imageBump go with `image` or `textures`"));
     }
     if let Some(code) = &m.shader {
         if !code.contains("fn surface") {

@@ -6,6 +6,8 @@
 //!   - nodes run in declaration order; stateful nodes (compute, feedback) advance one frame at a
 //!     time from frame 0, so every frame is reproducible and seekable.
 
+mod shutter;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use crate::clock::Instant;
@@ -194,11 +196,13 @@ struct World {
 impl World {
     /// Rebuild the structures of moving meshes from the corners just written, and the top level
     /// over them, recorded into `enc` after the kernel that wrote them.
-    fn rebuild_dynamic(&self, enc: &mut wgpu::CommandEncoder, written: &[usize]) {
+    fn rebuild_dynamic(&mut self, enc: &mut wgpu::CommandEncoder, written: &[usize], time:f64) {
+        if !self.dynamic.iter().any(|d|written.contains(&d.1)){return;}
+        // A dynamic BLAS rebuild may be encoded before the live object buffer.
+        // Snapshot the current frame's instances here. Otherwise that earlier
+        // command can overwrite the newer TLAS submitted by update() on a seek.
+        self.place_at(time);
         let parts: Vec<_> = self.dynamic.iter().filter(|d| written.contains(&d.1)).collect();
-        if parts.is_empty() {
-            return;
-        }
         let entries: Vec<wgpu::BlasBuildEntry> = parts
             .iter()
             .map(|(b, _, buffer, size)| wgpu::BlasBuildEntry {
@@ -249,7 +253,7 @@ impl World {
 
     /// Bring the instances to time `t` (during a shutter, only the moving rows); rebuilds the top
     /// level only if something moved, and touches only the instances that did.
-    fn update(&mut self, gpu: &Gpu, t: f64) {
+    fn place_at(&mut self, t: f64) -> bool {
         if self.built.len() != self.rows.len() * 13 {
             self.built = vec![f32::NAN; self.rows.len() * 13];
         }
@@ -270,7 +274,11 @@ impl World {
                 *slot = instance;
             }
         }
-        if !changed {
+        changed
+    }
+
+    fn update(&mut self, gpu: &Gpu, t: f64) {
+        if !self.place_at(t) {
             return;
         }
         let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -314,6 +322,7 @@ struct Accum {
     readout_bands: u32,
     /// Live buffers this node reads: (node index, buffer handle).
     live: Vec<(usize, wgpu::Buffer)>,
+    resample: shutter::Plan,
     /// How many horizontal bands each pass is drawn in. A pass that keeps the GPU busy for long
     /// is split, so no single draw can stall the machine (or other programs' graphics).
     bands: u32,
@@ -955,6 +964,7 @@ impl Program {
                 }
             }
         }
+        shutter::validate(&graph, &writers, &mut diags);
         // Load everything that comes from disk, and lay out vector items.
         let mut loaded: Vec<Option<Loaded>> = (0..n).map(|_| None).collect();
         let mut buffer_bytes: HashMap<usize, Vec<u8>> = HashMap::new();
@@ -967,7 +977,7 @@ impl Program {
                     Ok(d) => loaded[i] = Some(Loaded::Clip(Box::new(d))),
                     Err(e) => diags.push(node_err(node, format!("{e:#}"))),
                 },
-                NodeKind::Picture(p) => match crate::media::load_picture_texture(std::path::Path::new(&p.src)) {
+                NodeKind::Picture(p) => match crate::media::load_picture_texture(std::path::Path::new(&p.src), p.data) {
                     Ok(tex) => loaded[i] = Some(Loaded::Picture(tex)),
                     Err(e) => diags.push(node_err(node, format!("{e:#}"))),
                 },
@@ -1536,7 +1546,7 @@ impl Program {
                             let tex = tex.unwrap();
                             let layers: Vec<(String, Tex)> = k.outputs.iter().skip(1).map(|name| (name.clone(), make_tex(&im.target, &format!("{}#{name}", node.id)))).collect();
                             let pipeline = render_pipeline(None, wgpu::PrimitiveTopology::TriangleList, Some(tex.format), None, None, 1);
-                            let acc = (im.samples > 1 || im.rolling_readout > 0.0).then(|| {
+                            let acc = (im.samples > 1 || im.rolling_readout > 0.0 || (im.shutter > 0.0 && im.feedback.is_none())).then(|| {
                                 // Samples add up in a float target: 32-bit where the GPU can blend it.
                                 let format = if engine.gpu.float32_blend { wgpu::TextureFormat::Rgba32Float } else { wgpu::TextureFormat::Rgba16Float };
                                 let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1594,15 +1604,15 @@ impl Program {
                                 let copy_bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("copy"), layout: &bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }] });
                                 let layer_copies = layer_views.iter().map(|v| device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("copy"), layout: &bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(v) }] })).collect();
                                 let mut live_inputs: Vec<(usize, wgpu::Buffer)> = Vec::new();
-                                for target in im.bind.values() {
-                                    let j = index[bind_target(target).0];
-                                    if let (Rt::Buffer { buffer, .. }, true, false) = (&nodes[j], live[j].is_some(), live_inputs.iter().any(|(k, _)| *k == j)) {
+                                let resample = shutter::Plan::new(&graph, &index, &writers, i, im.shutter > 0.0 || im.rolling_readout > 0.0);
+                                for &j in &resample.inputs {
+                                    if let (Rt::Buffer { buffer, .. }, true) = (&nodes[j], live[j].is_some()) {
                                         live_inputs.push((j, buffer.clone()));
                                     }
                                 }
                                 Accum { view, layer_views, layer_copies, pipeline, copy, copy_bind, samples: im.samples, shutter: im.shutter,
                                     rolling_readout: im.rolling_readout, readout_bands: im.readout_bands.unwrap_or(32).clamp(2,8192),
-                                    live: live_inputs, bands: 1, pass_seconds: 0.0 }
+                                    live: live_inputs, resample, bands: 1, pass_seconds: 0.0 }
                             });
                             Rt::Image { k: krt, pipeline, tex, layers, prev, acc }
                         }
@@ -2117,7 +2127,7 @@ impl Program {
     /// `init` runs once; after that each substep runs every kernel in order, `repeat` blocks
     /// looping as declared. A stateless group: `init`s, then one round of steps, on every frame.
     /// All of it is one compute pass in the frame's single submit.
-    fn step_group(&mut self, engine: &Engine, enc: &mut wgpu::CommandEncoder, members: &[usize], frame: u32) {
+    fn step_group(&mut self, engine: &Engine, enc: &mut wgpu::CommandEncoder, members: &[usize], frame: u32, exposure_offset: f64) {
         let fps = self.graph.fps;
         let size = (self.graph.size[0] as f64, self.graph.size[1] as f64);
         let t0 = self.graph.nodes[members[0]].t0;
@@ -2158,7 +2168,7 @@ impl Program {
         let mut order = Vec::new();
         expand(&paths, 0, members.len(), 0, 0, &mut order);
         let dt = if stateless { 1.0 / fps } else if stepping { 1.0 / (fps * substeps as f64) } else { 0.0 };
-        let now = local_frame as f64 / fps;
+        let now = local_frame as f64 / fps + exposure_offset;
         // Uniform values for every run, then the passes that use them.
         let mut used = vec![0u32; members.len()];
         let mut runs: Vec<(usize, u32, u32, bool)> = Vec::new(); // (member, frame offset, params offset, is init)
@@ -2300,7 +2310,11 @@ impl Program {
                         pass.draw(0..3, 0..1);
                     }
                 }
-                Rt::Image { k, tex, layers, acc: Some(acc), .. } => {
+                Rt::Image { acc: Some(_), .. } => {
+                    // Temporarily move this image out so pure upstream compute
+                    // groups can be dispatched against the rest of the graph.
+                    let mut image = std::mem::replace(&mut self.nodes[i], Rt::Skipped);
+                    let Rt::Image { k, tex, layers, acc: Some(acc), .. } = &mut image else { unreachable!() };
                     // Buffer and uniform writes take effect per submit, so every sample is its own.
                     let done = std::mem::replace(&mut enc, engine.gpu.device.create_command_encoder(&Default::default()));
                     engine.gpu.queue.submit([done.finish()]);
@@ -2333,6 +2347,7 @@ impl Program {
                             let end = height * (scan + 1) / scans;
                             let y0 = start + (end - start) * stripe / slices;
                             let y1 = start + (end - start) * (stripe + 1) / slices;
+                            let mut one = engine.gpu.device.create_command_encoder(&Default::default());
                             if stripe == 0 {
                                 let delay = (scan as f64 + 0.5) / scans as f64 * acc.rolling_readout;
                                 let at = time + ((s as f64 + 0.5) / n as f64 * acc.shutter + delay) / fps;
@@ -2345,10 +2360,10 @@ impl Program {
                                             w.update(&engine.gpu, at);
                                         }
                                     }
+                                    self.resample(engine, &mut one, &acc.resample, frame, at);
                                 }
                                 write_uniforms(&engine.gpu, k, at - t0, at, 1.0 / fps, local_frame.max(0) as u32, 0, tex, 0, (s, n));
                             }
-                            let mut one = engine.gpu.device.create_command_encoder(&Default::default());
                             {
                                 let load = if s == 0 && band == 0 { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
                                 let attachments: Vec<Option<wgpu::RenderPassColorAttachment>> = std::iter::once(&acc.view)
@@ -2408,7 +2423,15 @@ impl Program {
                                 w.update(&engine.gpu, time);
                             }
                         }
+                        if !acc.resample.is_empty() {
+                            // Restore once, before any guide, later draw or
+                            // second image reads the shared geometry.
+                            let mut restore = engine.gpu.device.create_command_encoder(&Default::default());
+                            self.resample(engine, &mut restore, &acc.resample, frame, time);
+                            engine.gpu.queue.submit([restore.finish()]);
+                        }
                     }
+                    self.nodes[i] = image;
                 }
                 Rt::Image { k, pipeline, tex, layers, prev, .. } => {
                     if let (Some(prev), true) = (prev.as_ref(), local_frame <= 0) {
@@ -2497,11 +2520,11 @@ impl Program {
                     // A group steps as one: it runs where its first kernel stands.
                     let members = self.group_of(i);
                     if members[0] == i {
-                        self.step_group(engine, &mut enc, &members, frame);
+                        self.step_group(engine, &mut enc, &members, frame, 0.0);
                         // Moving meshes whose corners this group just wrote: rebuild their structures.
                         let wrote: Vec<usize> = members.iter().flat_map(|&m| self.writes_of(m)).collect();
-                        for w in self.worlds.iter().flatten() {
-                            w.rebuild_dynamic(&mut enc, &wrote);
+                        for w in self.worlds.iter_mut().flatten() {
+                            w.rebuild_dynamic(&mut enc, &wrote, time);
                         }
                     }
                 }
@@ -2690,7 +2713,10 @@ fn describe(graph: &Graph, index: &HashMap<String, usize>, i: usize, rt: &Rt, ke
             v["group"] = json!(c.group);
             v["stateless"] = json!(c.stateless);
         }
-        (NodeKind::Picture(p), _) => v["src"] = json!(p.src),
+        (NodeKind::Picture(p), _) => {
+            v["src"] = json!(p.src);
+            if p.data { v["data"] = json!(true); }
+        }
         _ => {}
     }
     let _ = scale;

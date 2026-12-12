@@ -131,7 +131,8 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
     if let (Some(_), Some(c)) = (view.fps, &detail_cam) {
         super::camera::validate(c, fps, &|field| format!("camera.{field} at {fps} fps"))?;
     }
-    let moving_camera = detail_cam.as_ref().is_some_and(|c| c.moves(resolved));
+    let sequence = !still && !render.shots.is_empty() && view.camera.is_none() && view.look.is_none();
+    let moving_camera = sequence || detail_cam.as_ref().is_some_and(|c| c.moves(resolved));
     let shutter = detail_cam.as_ref().and_then(|c| c.shutter_seconds).map(|dt| (dt * fps).min(1.0)).or(render.shutter);
     let traced = view.engine.as_deref().or(render.engine.as_deref()) == Some("pathtrace");
     let readout = detail_cam.as_ref().and_then(|c| c.rolling_readout_seconds).map_or(0.0, |dt| (dt * fps).min(1.0));
@@ -151,18 +152,29 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
         }
         let node = &resolved.nodes[path];
         let m = scene.material_of(obj);
+        let cloth = if !still && obj.cloth.is_some() {
+            let sample_rate = rate.min(120.);
+            let samples = ((count - 1) as f64 * sample_rate / rate).ceil() as usize + 1;
+            Some(super::physics::cloth_track(scene, resolved, path, samples, sample_rate)?)
+        } else { None };
+        let mut subdivision = None;
         // Model files are found from the scene file, wherever the script that draws it is.
         let shape_json = match shape {
             super::Shape::Model { src, height } => json!({ "kind": "model", "src": scene.dir.join(src).canonicalize().unwrap_or_else(|_| scene.dir.join(src)).to_string_lossy(), "height": height }),
             // The grid the document's own arithmetic measured the solid on, so both mesh it alike.
             super::Shape::Solid { tree, cell } => json!({ "kind": "solid", "tree": tree, "cell": super::eval::solid_size(&tree.to_string(), *cell).map(|s| s.1).unwrap_or(0.005) }),
             // Sheets and meshes are built here and handed over as triangles.
-            super::Shape::Sheet { .. } | super::Shape::Mesh { .. } | super::Shape::Tube { .. } | super::Shape::Isosurface { .. } | super::Shape::Loft { .. } | super::Shape::Sweep { .. } | super::Shape::Geometry { .. } => {
+            super::Shape::Sheet { .. } | super::Shape::Mesh { .. } | super::Shape::Tube { .. } | super::Shape::Isosurface { .. } | super::Shape::Loft { .. } | super::Shape::Cage(_) | super::Shape::Patch(_) | super::Shape::Sweep { .. } | super::Shape::Geometry { .. } => {
                 use base64::Engine as _;
                 let mut built = super::mesh::build(shape).map_err(super::SceneError)?.expect("a mesh shape");
+                if let (Some(track), Some(levels)) = (&cloth, obj.cloth.as_ref().and_then(|c| c.subdivision).filter(|n| *n > 0)) {
+                    let (refined, weights) = track.refine(&built, levels)?;
+                    built = std::sync::Arc::new(refined);
+                    subdivision = Some(weights);
+                }
                 // A moving view or object always uses one fixed, full-resolution mesh. Exports
                 // likewise stay independent of the active camera. Checks use full bounds.
-                if !view.rest && !moving_camera && !node.moves {
+                if !view.rest && !moving_camera && !node.moves && obj.skin.is_none() && obj.deform.is_none() && obj.cloth.is_none() {
                     if let (Some(b), super::Shape::Geometry { .. }) = (node.own, shape) {
                         let c = b.center();
                         let dist = (0..3).map(|k| (c[k] - detail_pose.eye[k]).powi(2)).sum::<f64>().sqrt();
@@ -182,6 +194,7 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
             other => serde_json::to_value(other).expect("serializable"),
         };
         let image = match &m.image {
+            None if m.textures.is_some() => m.textures.as_ref().unwrap().lower(&m, &scene.dir, path)?,
             None => Value::Null,
             Some(file) => {
                 let full = scene.dir.join(file);
@@ -232,7 +245,7 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
         }
         if node.moves && !still {
             let first = world_at(scene, resolved, path, 0.0);
-            if super::parent_of(path).is_none() && obj.physics.is_none() && obj.scale.as_ref().is_none_or(|s| s.arity() == 3) {
+            if super::parent_of(path).is_none() && obj.constraints.is_empty() && obj.physics.is_none() && obj.scale.as_ref().is_none_or(|s| s.arity() == 3) {
                 let offset = obj.position.as_ref().filter(|_| obj.place.is_none()).map(|pos| relative(pos, first.t));
                 out["motion"] = json!({
                     "position": first.t,
@@ -255,12 +268,27 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
                 }
                 out["motion"] = json!({ "position": first.t, "offset": sampled(&offset, 3, rate), "rotate": sampled(&rotate, 3, rate), "scale": sampled(&scale, 3, rate) });
             }
-        } else if let (true, (angles, sizes, true)) = (!view.rest && (m.mix.is_some() || m.shader.is_some() || !m.channels.is_empty() || m.image.is_some()), node.world.decompose()) {
+        } else if let (true, (angles, sizes, true)) = (!view.rest && (obj.skin.is_some() || m.mix.is_some() || m.shader.is_some() || !m.channels.is_empty() || m.image.is_some() || m.textures.is_some()), node.world.decompose()) {
             // A pattern is written in the object's own space: keep that space, so it turns with the object.
             out["motion"] = json!({ "position": node.world.t, "offset": [0, 0, 0], "rotate": angles, "scale": sizes });
         } else {
             let w: Affine = node.world;
             out["matrix"] = json!([w.m[0][0], w.m[0][1], w.m[0][2], w.t[0], w.m[1][0], w.m[1][1], w.m[1][2], w.t[1], w.m[2][0], w.m[2][1], w.m[2][2], w.t[2]]);
+        }
+        if let Some(d)=&obj.deform {
+            out["deform"]=d.lower(shape,count,rate)?;
+        }
+        if let Some(track) = cloth {
+            out["deform"] = track.payload()?;
+            if let Some(weights) = subdivision { out["deform"]["refine"] = weights; }
+            out["clothStats"] = json!(track.stats);
+            out["lint"] = json!(false);
+        }
+        if let (false, Some(skin)) = (view.rest, &obj.skin) {
+            if out.get("motion").is_none() {
+                return Err(super::SceneError(format!("{path}.skin: remove shear from the parent transform")));
+            }
+            out["skin"] = json!(skin);
         }
         if let Some(rows)=&obj.rows {
             let w=&node.world;
@@ -282,9 +310,12 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
         (None, Some(name)) => Some(scene.cameras.get(name).cloned().ok_or_else(|| super::SceneError(format!("no camera \"{name}\"{}", super::hint(name, scene.cameras.keys().map(String::as_str)))))?),
         (None, None) => scene.active_camera().and_then(|c| scene.cameras.get(c)).cloned(),
     };
-    let p = pose(scene, resolved, cam.as_ref(), aspect);
-    let c = cam.clone().unwrap_or_default();
-    let camera = super::camera::lower(scene, resolved, &c, &p, aspect, count, rate);
+    let c = cam.unwrap_or_default();
+    let (camera,exposure) = if sequence {
+        super::sequence::lower(scene,resolved,aspect,count,rate,fps)?
+    } else {
+        (super::sequence::compiled(scene,resolved,&c,aspect,count,rate)?,json!(c.exposure(render.exposure)))
+    };
 
     let world = &scene.world;
     // Light must cross a glass and what is in it several times: the usual six bounces leave it dark.
@@ -317,10 +348,13 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
         "engine": view.engine.clone().or(render.engine.clone()).unwrap_or_else(|| "realtime".into()),
         "samples": view.samples.or(render.samples),
         "bounces": bounces,
+        "denoiseStrength":render.denoise_strength,
+        "adaptiveThreshold":render.adaptive_threshold,
+        "indirectClamp":render.indirect_clamp,
         "shutter": shutter,
         "rollingReadout": readout,
         "readoutBands": c.readout_bands,
-        "exposure": c.exposure(render.exposure),
+        "exposure": exposure,
         // The lens's marks belong to a finished picture, not to a layer or a diagnostic view.
         "lens": if view.pass.is_some() || view.clay || view.transparent || view.look.is_some() { None } else { render.lens.clone() },
         "clay": view.clay,
@@ -334,7 +368,7 @@ pub fn lower_resolved(scene: &Scene, resolved: &Resolved, view: &View) -> Result
         "fog": super::lighting::medium(scene)?,
         "environment": super::lighting::environment(scene)?,
         "camera": camera,
-        "eye": p.eye,
+        "eye": detail_pose.eye,
         "objects": objects,
     }))
 }

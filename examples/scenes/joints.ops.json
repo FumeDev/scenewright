@@ -1,0 +1,24 @@
+[
+  {"op":"world","background":"#454b57","ground":{"color":"#767679","roughness":0.68},
+    "sun":{"azimuth":-48,"elevation":34,"intensity":2.1,"color":"#fff0de","size":6}},
+  {"op":"add","path":"mount","position":[0,0.875,-0.2],"shape":{"kind":"box","size":[0.15,1.75,0.14],"radius":0.02},
+    "material":{"color":"#304854","roughness":0.37,"metallic":0.66}},
+  {"op":"add","path":"arm/beam","position":[0.45,1.6,0],"shape":{"kind":"box","size":[1.08,0.09,0.08],"radius":0.015},
+    "material":{"color":"#be6c2c","roughness":0.26,"metallic":0.72}},
+  {"op":"add","path":"arm/pin","position":[0,1.6,0],"rotation":[90,0,0],"shape":{"kind":"cylinder","height":0.2,"radius":0.073},
+    "material":{"color":"#bba68b","roughness":0.24,"metallic":0.86},"check":false},
+  {"op":"set","path":"arm","physics":{"mass":1.1,"angularDamping":0.08}},
+  {"op":"add","path":"link","position":[0.9,1.25,0],"shape":{"kind":"cylinder","radius":0.016,"height":0.7},
+    "material":{"color":"#9b9689","metallic":0.82,"roughness":0.24},"check":false,"physics":{"mass":0.42}},
+  {"op":"add","path":"bob","position":[0.9,0.9,0],"shape":{"kind":"sphere","radius":0.12},
+    "material":{"color":"#943821","metallic":0.54,"roughness":0.33},"check":false,"physics":{"mass":0.7,"ccd":true}},
+  {"op":"world","physics":{"iterations":32,"substeps":5,"checkpointSeconds":0.5,
+    "joints":[
+      {"kind":"hinge","a":"arm","anchor":[0,1.6,0],"axis":[0,0,1],"limits":[-24,41],
+        "motor":{"speed":{"keys":[[0,40],[0.7,55],[1.2,-55],[2.35,-35],[2.9,35],[3.8,0]]},"maxEffort":32}},
+      {"kind":"ball","a":"link","b":"arm","anchor":[0.9,1.6,0]},
+      {"kind":"weld","a":"bob","b":"link","anchor":[0.9,0.9,0]}
+    ]}},
+  {"op":"camera","name":"main","position":[2.1,1.72,4.95],"lookAt":[0.49,1.13,0],"fov":29},
+  {"op":"render","duration":4,"fps":24,"size":[960,540]}
+]

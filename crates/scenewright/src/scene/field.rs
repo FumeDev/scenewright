@@ -1,12 +1,15 @@
 //! Typed, topologically ordered scalar/vec3 field IR. One instruction stream drives
 //! geometry, CLI queries and code generation. User names never become shader source.
 use super::{err, Material, Result, Scene, SceneError, V3};
+use super::mesh::{CurveExpr, CurveQuery, Lookup, LookupExpr, MeasuredCurve, Prepared};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 type Fields = BTreeMap<String, Value>;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Op {
+    Surface(Lookup),
+    Path(CurveQuery),
     Const(V3),
     Position,
     Normal,
@@ -53,6 +56,8 @@ struct Node {
 #[derive(Default, Debug)]
 pub struct Program {
     nodes: Vec<Node>,
+    surfaces: Vec<Prepared>,
+    curves: Vec<MeasuredCurve>,
     names: BTreeMap<String, usize>,
     stack: Vec<String>,
 }
@@ -223,6 +228,32 @@ impl Program {
             self.names.insert(name.to_owned(), i);
             return Ok(i);
         }
+        if key == "curve" {
+            let expr: CurveExpr = serde_json::from_value(arg.clone())
+                .map_err(|e| SceneError(format!("curve field: {e}")))?;
+            let input = match expr.fraction.as_ref().or(expr.at.as_ref()) {
+                Some(v) => self.build(v, fields, depth + 1)?,
+                None => self.push(leaf(Position, true))?,
+            };
+            if self.nodes[input].vector == expr.fraction.is_some() {
+                return err("curve field requires a vector at or a scalar fraction");
+            }
+            let (query, vector) = expr.prepare(&mut self.curves).map_err(SceneError)?;
+            return self.push(Node { op: Path(query), args: vec![input], vector });
+        }
+        if key == "surface" {
+            let expr: LookupExpr = serde_json::from_value(arg.clone())
+                .map_err(|e| SceneError(format!("surface field: {e}")))?;
+            let mut args = vec![self.build(&expr.at, fields, depth + 1)?];
+            if let Some(ray) = &expr.ray {
+                args.push(self.build(ray, fields, depth + 1)?);
+            }
+            if args.iter().any(|&i| !self.nodes[i].vector) {
+                return err("surface field requires vector at and ray expressions");
+            }
+            let (lookup, vector) = expr.prepare(&mut self.surfaces).map_err(SceneError)?;
+            return self.push(Node { op: Surface(lookup), args, vector });
+        }
         let (op, count) = match key {
             "vec3" => (Compose, 3),
             "x" => (X, 1),
@@ -313,7 +344,7 @@ impl Program {
         p.nodes.truncate(k + 1);
         Ok(p)
     }
-    pub fn scalar(expr: &Value) -> Result<Self> {
+    pub(crate) fn local(expr: &Value) -> Result<Self> {
         let p = if let Some(deps) = expr.get("dependencies") {
             Self::compile(
                 &expr["expression"],
@@ -322,10 +353,14 @@ impl Program {
         } else {
             Self::compile(expr, &Fields::new())?
         };
+        p.require_local()?;
+        Ok(p)
+    }
+    pub fn scalar(expr: &Value) -> Result<Self> {
+        let p = Self::local(expr)?;
         if p.vector() {
             return err("expected a scalar field");
         }
-        p.require_local()?;
         Ok(p)
     }
     pub(super) fn require_local(&self) -> Result<()> {
@@ -347,7 +382,14 @@ impl Program {
     pub fn evaluate(&self, p: V3, n: V3, uv: [f64; 2], t: f64) -> V3 {
         let mut vals = std::vec::Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
-            vals.push(node.eval(&vals, p, n, uv, t));
+            let value = if let Surface(lookup) = &node.op {
+                lookup.sample(&self.surfaces, vals[node.args[0]], node.args.get(1).map(|&i| vals[i]))
+            } else if let Path(query) = &node.op {
+                query.sample(&self.curves, vals[node.args[0]])
+            } else {
+                node.eval(&vals, p, n, uv, t)
+            };
+            vals.push(value);
         }
         *vals.last().unwrap()
     }
@@ -358,7 +400,7 @@ impl Program {
         if self
             .nodes
             .iter()
-            .any(|n| matches!(n.op, Position | Normal | World | UV | View))
+            .any(|n| matches!(n.op, Position | Normal | World | UV | View | Surface(_) | Path(_)))
         {
             return err("motion drivers can depend on time and constants only");
         }
@@ -377,61 +419,138 @@ impl Program {
         self.wgsl_at(prefix, domain, "pt.local")
     }
     fn wgsl_at(&self, prefix: &str, domain: bool, position: &str) -> Result<(String, String)> {
+        if !self.surfaces.is_empty() || !self.curves.is_empty() {
+            return err("surface and curve lookups are CPU geometry fields and cannot run in a shader");
+        }
         let mut code = String::new();
+        // Only instructions feeding a frequency-sensitive surface operation
+        // need offsets. The expression graph is topologically sorted, so emit
+        // each pair once, including for a warp shared by several octaves.
+        let mut varying = vec![false; self.nodes.len()];
+        let mut needed = vec![false; self.nodes.len()];
+        if !domain {
+            for (i, n) in self.nodes.iter().enumerate() {
+                varying[i] =
+                    matches!(n.op, Position | World | UV) || n.args.iter().any(|&k| varying[k]);
+            }
+            for (i, n) in self.nodes.iter().enumerate().rev() {
+                if needed[i] || matches!(n.op, Noise | Fbm(_) | Sin | Cos) {
+                    for &k in &n.args {
+                        needed[k] |= varying[k];
+                    }
+                }
+            }
+        }
         for (i, n) in self.nodes.iter().enumerate() {
-            let mut a = vec![];
-            for &k in &n.args {
-                let s = format!("{prefix}{k}");
-                a.push(if n.vector && !self.nodes[k].vector && n.op != Compose {
+            let name = format!("{prefix}{i}");
+            let ty = if n.vector { "vec3f" } else { "f32" };
+            let arg = |k: usize, suffix: &str| {
+                let s = if !suffix.is_empty() && !needed[k] {
+                    if self.nodes[k].vector {
+                        "vec3f(0.0)".into()
+                    } else {
+                        "0.0".into()
+                    }
+                } else {
+                    format!("{prefix}{k}{suffix}")
+                };
+                if n.vector && !self.nodes[k].vector && n.op != Compose {
                     format!("vec3f({s})")
                 } else {
                     s
-                });
-            }
-            let f = |v: f64| format!("{:?}", v as f32);
-            let value = match n.op {
-                Const(v) if n.vector => format!("vec3f({}, {}, {})", f(v[0]), f(v[1]), f(v[2])),
-                Const(v) => f(v[0]),
-                Position | World if domain => "p".into(),
-                Time if domain => "t".into(),
-                Normal | UV | View if domain => {
-                    return err("environment/volume fields have no surface normal, uv or view")
                 }
-                Position => position.into(),
-                Normal => "pt.normal".into(),
-                UV => "vec3f(pt.uv, 0.0)".into(),
-                Time => "pt.time".into(),
-                World => "pt.world".into(),
-                View => "pt.view".into(),
-                X | Y | Z => format!("{}.{}", a[0], format!("{:?}", n.op).to_lowercase()),
-                Add | Sub | Mul | Div => format!(
-                    "{} {} {}",
-                    a[0],
-                    match n.op {
-                        Add => "+",
-                        Sub => "-",
-                        Mul => "*",
-                        _ => "/",
-                    },
-                    a[1]
-                ),
-                Normalize => format!("{0} / max(length({0}), 1e-12)", a[0]),
-                Noise => format!("noise3({})", a[0]),
-                Fbm(k) => format!("fbm3({}, {k})", a[0]),
-                _ => format!(
-                    "{}({})",
-                    if n.op == Compose {
-                        "vec3f".into()
-                    } else {
-                        format!("{:?}", n.op).to_lowercase()
-                    },
-                    a.join(", ")
-                ),
             };
-            code += &format!(
-                "    let {prefix}{i}: {} = {value};\n",
-                if n.vector { "vec3f" } else { "f32" }
-            );
+            let filtered = varying[i] && matches!(n.op, Noise | Fbm(_) | Sin | Cos);
+            if filtered {
+                let x = arg(n.args[0], "Dx");
+                let y = arg(n.args[0], "Dy");
+                let factor = match n.op {
+                    Noise | Fbm(_) => format!("sw_filter_width({x}, {y})"),
+                    _ if n.vector => format!("sw_wave_filter3({x}, {y})"),
+                    _ => format!("sw_wave_filter({x}, {y})"),
+                };
+                code += &format!("    let {name}Filter = {factor};\n");
+            }
+            let expression = |a: &[String]| -> Result<String> {
+                let f = |v: f64| format!("{:?}", v as f32);
+                let value = match n.op {
+                    Const(v) if n.vector => format!("vec3f({}, {}, {})", f(v[0]), f(v[1]), f(v[2])),
+                    Const(v) => f(v[0]),
+                    Position | World if domain => "p".into(),
+                    Time if domain => "t".into(),
+                    Normal | UV | View if domain => {
+                        return err("environment/volume fields have no surface normal, uv or view")
+                    }
+                    Position => position.into(),
+                    Normal => "pt.normal".into(),
+                    UV => "vec3f(pt.uv, 0.0)".into(),
+                    Time => "pt.time".into(),
+                    World => "pt.world".into(),
+                    View => "pt.view".into(),
+                    X | Y | Z => format!("{}.{}", a[0], format!("{:?}", n.op).to_lowercase()),
+                    Add | Sub | Mul | Div => format!(
+                        "{} {} {}",
+                        a[0],
+                        match n.op {
+                            Add => "+",
+                            Sub => "-",
+                            Mul => "*",
+                            _ => "/",
+                        },
+                        a[1]
+                    ),
+                    Normalize => format!("{0} / max(length({0}), 1e-12)", a[0]),
+                    Noise if filtered => format!("filtered_noise3({}, {name}Filter)", a[0]),
+                    Fbm(k) if filtered => format!("filtered_fbm3({}, {name}Filter, {k})", a[0]),
+                    Sin if filtered => format!("sin({}) * {name}Filter", a[0]),
+                    Cos if filtered => format!("cos({}) * {name}Filter", a[0]),
+                    Noise => format!("noise3({})", a[0]),
+                    Fbm(k) => format!("fbm3({}, {k})", a[0]),
+                    _ => format!(
+                        "{}({})",
+                        if n.op == Compose {
+                            "vec3f".into()
+                        } else {
+                            format!("{:?}", n.op).to_lowercase()
+                        },
+                        a.join(", ")
+                    ),
+                };
+                Ok(value)
+            };
+            let a: Vec<_> = n.args.iter().map(|&k| arg(k, "")).collect();
+            let value = expression(&a)?;
+            code += &format!("    let {name}: {ty} = {value};\n");
+            if !needed[i] {
+                continue;
+            }
+            // Propagate one-pixel differences directly through affine maps.
+            // This avoids loss of precision on small features far from the
+            // origin. Nonlinear warps use the same filtered function at the
+            // displaced input, with no hardware dpdx/dpdy requirements.
+            for axis in ["Dx", "Dy"] {
+                let d: Vec<_> = n.args.iter().map(|&k| arg(k, axis)).collect();
+                let delta = match n.op {
+                    Position => format!("pt.local{axis}"),
+                    World => format!("pt.world{axis}"),
+                    UV => format!("vec3f(pt.uv{axis}, 0.0)"),
+                    Add | Sub | Compose | X | Y | Z => expression(&d)?,
+                    Mul => format!(
+                        "{} * {} + {} * {} + {} * {}",
+                        d[0], a[1], d[1], a[0], d[0], d[1]
+                    ),
+                    Div if !varying[n.args[1]] => format!("{} / {}", d[0], a[1]),
+                    _ => {
+                        let shifted: Vec<_> = a
+                            .iter()
+                            .zip(d)
+                            .map(|(v, offset)| format!("({v} + {offset})"))
+                            .collect();
+                        format!("({}) - {name}", expression(&shifted)?)
+                    }
+                };
+                code += &format!("    let {name}{axis}: {ty} = {delta};\n");
+            }
         }
         Ok((code, format!("{prefix}{}", self.nodes.len() - 1)))
     }
@@ -464,7 +583,7 @@ pub fn shader(scene: &Scene, m: &Material) -> Result<Option<String>> {
         return err("use channels or a custom shader, not both");
     }
     let mut code = String::from("fn surface(pt: SurfacePoint, base: Surface) -> Surface {\n");
-    code += if m.image.is_some() {
+    code += if m.image.is_some() || m.textures.is_some() {
         "    var s = material_surface(pt, base);\n"
     } else {
         "    var s = base;\n"
@@ -521,9 +640,10 @@ pub(super) fn assign_channels(scene: &Scene, m: &Material, target: &str) -> Resu
             continue;
         }
         let vector = match k.as_str() {
-            "color" | "emissive" | "normal" => true,
+            "color" | "emissive" | "normal" | "conductorEta" | "conductorK" | "absorption"
+            | "tangent" => true,
             "metallic" | "roughness" | "transmission" | "ior" | "opacity" | "coat" | "coatIor"
-            | "coatRoughness" => false,
+            | "coatRoughness" | "anisotropy" | "abbe" | "filmNm" | "filmIor" => false,
             _ => return err(format!("unknown material channel {k:?}")),
         };
         let prog = Program::compile(v, &scene.fields)?;

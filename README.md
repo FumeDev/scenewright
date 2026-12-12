@@ -9,6 +9,8 @@ the same document: a real-time rasterizer (hundreds of frames a second) and a pa
 transport), four labelled views in about a second.
 
 - [GUIDE.md](GUIDE.md) — how to build scenes and films (the document to give a model)
+- [Scene language](LANGUAGE.md) · [Modeling](GEOMETRY.md) · [Optics and textures](TRANSPORT.md)
+- [Characters](CHARACTER.md) · [Physics](PHYSICS.md) · [Constraints, shots and fitting](DIRECTING.md)
 - [PLAN.md](PLAN.md) — thesis, architecture, milestones, every measured result, and why the core was
   turned over from "a video with a 3D layer" to "a scene that videos are views of"
 
@@ -47,6 +49,34 @@ collides, slides and comes to rest over the scene's duration, against everything
 Nothing is recorded; the same scene gives the same motion every time, and `sw describe` says what each
 body does (what it hits, when and where it stops) without rendering a frame.
 `examples/scenes/dominoes.ops.json` is a ball down a ramp into a row of dominoes.
+
+## Build a small study
+
+Each file below is an operation batch. Run it once on an empty document. TypeScript batches
+generate the same editable operations as JSON, including any baked motion. Change a generator
+and rerun it on a fresh document to change the bake.
+
+```sh
+sw new glass.scene.json
+sw do glass.scene.json -f examples/scenes/glasshouse.ops.ts
+sw view glass.scene.json --looks front,right,top,persp --clay --size 960x540 -o layout.png
+sw check glass.scene.json --pathtrace
+sw view glass.scene.json --pathtrace --size 1920x1080 --samples 48 -o still.png
+```
+
+| Study | What to change |
+| --- | --- |
+| [Polygon cage](examples/scenes/topology.ops.json) | Edit the control geometry and inspect the subdivided result. |
+| [Spatial queries](examples/scenes/spatial.ops.json) | Move a source and inspect the surfaces that sample it. |
+| [Glass](examples/scenes/glasshouse.ops.ts) | Change the absorption of a liquid or the thickness of the coating. Compare highlights in a scene-linear EXR. |
+| [Walking mannequin](examples/scenes/walk.ops.ts) | Adjust the stride and inspect foot placement during support. |
+| [Skinned joints](examples/scenes/character.ops.ts) | Compare linear and dual-quaternion skinning on the two articulated lamps. |
+| [Fabric](examples/scenes/drape.ops.json) · [Rigid joints](examples/scenes/joints.ops.json) | Vary the wind or drive and inspect the motion. |
+| [Beads](examples/scenes/particles.ops.ts) · [Wave tank](examples/scenes/fluid.ops.ts) | Edit the emitter or acceleration and regenerate the samples. |
+| [Tracked reach](examples/scenes/rig.ops.json) | Edit the target, then [verify contact and fit the framing](DIRECTING.md) across the shot. |
+
+For motion use `sw view` with `--at` in seconds for one frame or `sw render` with `-o clip.mp4`
+for the whole sequence. See [the guide](GUIDE.md) for units and authoring conventions.
 
 ## Status
 
@@ -136,7 +166,9 @@ Requires Rust ≥ 1.93 and `ffmpeg`/`ffprobe` on the PATH. `npm install` adds th
 ## Tests
 
 ```bash
-cargo test --release
+cargo test --release --workspace -- --test-threads=1
+node_modules/.bin/tsgo -p tsconfig.json --noEmit
+node_modules/.bin/tsgo -p tsconfig.scene.json --noEmit
 ```
 
 `tests/scene.rs` covers the document (placement, operations, undo, checks, the file's stability) and, on

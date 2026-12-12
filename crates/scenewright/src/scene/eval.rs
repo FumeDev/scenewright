@@ -197,7 +197,7 @@ pub fn shape_size(scene: &Scene, path: &str, shape: &Shape) -> Result<V3> {
             let k = height.map(|h| h / size[1].max(1e-9)).unwrap_or(1.0);
             [size[0] * k, size[1] * k, size[2] * k]
         }
-        Shape::Sheet { .. } | Shape::Mesh { .. } | Shape::Tube { .. } | Shape::Isosurface { .. } | Shape::Loft { .. } | Shape::Sweep { .. } | Shape::Geometry { .. } => super::mesh::build(shape).map_err(|e| SceneError(format!("\"{path}\".shape ({}): {e}", shape.kind())))?.expect("a sheet or mesh").size,
+        Shape::Sheet { .. } | Shape::Mesh { .. } | Shape::Tube { .. } | Shape::Isosurface { .. } | Shape::Loft { .. } | Shape::Cage(_) | Shape::Patch(_) | Shape::Sweep { .. } | Shape::Geometry { .. } => super::mesh::build(shape).map_err(|e| SceneError(format!("\"{path}\".shape ({}): {e}", shape.kind())))?.expect("a sheet or mesh").size,
         Shape::Solid { tree, cell } => solid_size(&tree.to_string(), *cell).map_err(|e| SceneError(format!("\"{path}\".shape (solid): {e}")))?.0,
     })
 }
@@ -260,7 +260,7 @@ fn rest(obj: &Object) -> (V3, V3) {
 }
 
 fn animated(obj: &Object) -> bool {
-    obj.physics.as_ref().is_some_and(|p| p.is_body()) || [&obj.position, &obj.rotation, &obj.scale].iter().any(|s| s.as_ref().is_some_and(|s| s.is_animated()))
+    obj.deform.is_some() || obj.cloth.is_some() || obj.skin.is_some() || !obj.constraints.is_empty() || obj.physics.as_ref().is_some_and(|p| p.is_body()) || [&obj.position, &obj.rotation, &obj.scale].iter().any(|s| s.as_ref().is_some_and(|s| s.is_animated()))
 }
 
 struct Solver<'a> {
@@ -427,7 +427,14 @@ impl<'a> Solver<'a> {
                 (local, Some(target_name.to_string()))
             }
         };
-        let world = parent.then(&Affine::trs(position, rot, scale));
+        let mut world = parent.then(&Affine::trs(position, rot, scale));
+        for rule in &obj.constraints {
+            let target = rule.target().map(|name| {
+                let (k, _) = scene.objects.get_key_value(name).ok_or_else(|| SceneError(format!("{path}: missing constraint target {name}")))?;
+                Ok::<Affine, SceneError>(self.place(k)?.0)
+            }).transpose()?;
+            world = rule.apply(world, target, 0.0);
+        }
         self.busy.pop();
         self.world.insert(path, (world, position, against.clone()));
         Ok((world, position, against))
@@ -438,6 +445,9 @@ impl<'a> Solver<'a> {
 /// relations, a missing model file, a group with nothing in it placed by relation).
 pub fn resolve(scene: &Scene) -> Result<Resolved> {
     let mut solver = Solver { scene, world: HashMap::new(), busy: Vec::new(), sizes: HashMap::new() };
+    for (path, obj) in &scene.objects {
+        super::constraint::validate(scene, path, obj)?;
+    }
     for path in scene.objects.keys() {
         solver.place(path)?;
         solver.size(path)?;
@@ -448,11 +458,15 @@ pub fn resolve(scene: &Scene) -> Result<Resolved> {
         let (world, position, rests_on) = solver.world[path.as_str()].clone();
         let shape_size = solver.sizes.get(path.as_str()).copied().flatten();
         let own = shape_size.map(|s| super::instances::bounds(obj, s, &world));
-        let moves = scene.objects.iter().any(|(p, o)| within(path, p) && animated(o)) || animated(obj);
+        // An object's parent space depends on its own line of ancestors only.
+        // Following that line avoids scanning every sibling for each placed part.
+        let ancestors = || std::iter::successors(Some(path.as_str()), |p| parent_of(p))
+            .filter_map(|p| scene.objects.get(p));
+        let moves = ancestors().any(animated);
         if obj.rows.is_some() {
             // A fixed collider would otherwise use just the prototype at the set's origin.
             if bodies && !obj.visible.as_ref().is_some_and(|v| !v.is_animated() && v.scalar(0.) <= 0.)
-                && !scene.objects.iter().any(|(p,o)| within(path,p) && o.physics.as_ref().is_some_and(|ph| ph.body.as_deref() == Some("none"))) {
+                && !ancestors().any(|o| o.physics.as_ref().is_some_and(|ph| ph.body.as_deref() == Some("none"))) {
                 return err(format!("{path}: physics cannot collide with an instance set. Use explicit copies, or set physics.body to 'none' for scenery"));
             }
             let (rot,scale,exact)=world.decompose();
@@ -479,6 +493,13 @@ pub fn resolve(scene: &Scene) -> Result<Resolved> {
 
 /// An object's space in the world at time `t` (placement by relation stays where it was solved).
 pub fn world_at(scene: &Scene, resolved: &Resolved, path: &str, t: f64) -> Affine {
+    world_cached(scene, resolved, path, t, &mut HashMap::new())
+}
+
+// Cache shared upstream targets. A chain of copyRotation + follow rules on the
+// same target would otherwise double the cost of evaluation at every level.
+fn world_cached<'a>(scene: &'a Scene, resolved: &Resolved, path: &'a str, t: f64, seen:&mut HashMap<&'a str,Affine>)->Affine {
+    if let Some(value) = seen.get(path) { return *value; }
     // A body, and what is below it, is where the physics has carried it from its place at rest.
     if let Some(body) = super::physics::body_of(scene, path) {
         if let Some(about) = super::physics::baked(scene, resolved, t).and_then(|b| b.about(body, t)) {
@@ -486,14 +507,20 @@ pub fn world_at(scene: &Scene, resolved: &Resolved, path: &str, t: f64) -> Affin
         }
     }
     let obj = &scene.objects[path];
-    let parent = parent_of(path).map(|p| world_at(scene, resolved, p, t)).unwrap_or(Affine::IDENTITY);
+    let parent = parent_of(path).map(|p| world_cached(scene, resolved, p, t, seen)).unwrap_or(Affine::IDENTITY);
     let position = match (&obj.position, &obj.place) {
         (Some(s), None) => vec3(&s.eval(t), 0.0),
         _ => resolved.nodes[path].position,
     };
     let rot = obj.rotation.as_ref().map(|s| vec3(&s.eval(t), 0.0)).unwrap_or([0.0; 3]);
     let scale = obj.scale.as_ref().map(|s| vec3(&s.eval(t), 1.0)).unwrap_or([1.0; 3]);
-    parent.then(&Affine::trs(position, rot, scale))
+    let mut world = parent.then(&Affine::trs(position, rot, scale));
+    for rule in &obj.constraints {
+        let target = rule.target().map(|name| world_cached(scene, resolved, name, t, seen));
+        world = rule.apply(world, target, t);
+    }
+    if !obj.constraints.is_empty() { seen.insert(path,world); }
+    world
 }
 
 // ---------------------------------------------------------------- cameras

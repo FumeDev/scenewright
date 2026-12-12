@@ -1,0 +1,9 @@
+{
+  "samplesPerFrame": 4,
+  "rules": [
+    {"metric":"distance","path":"arm/elbow/tip","target":"goal","max":0.00001},
+    {"metric":"frameExtent","path":"arm","during":[0,0.99],"max":0.781},
+    {"metric":"frameExtent","path":"arm/elbow","during":[1,2],"max":0.801},
+    {"metric":"depth","path":"arm/elbow/tip","min":0.02}
+  ]
+}

@@ -16,6 +16,12 @@ fn positive(s: &Signal) -> bool {
 }
 
 pub(super) fn validate(c: &Camera, fps: f64, what: &impl Fn(&str) -> String) -> Result<()> {
+    if c.frame_fill.is_some_and(|f| !(0.01..=1.0).contains(&f) || !matches!(c.target.as_ref().or(c.look_at.as_ref()),Some(Target::Path(_) | Target::Paths(_)))) {
+        return err(format!("{} requires 0.01 to 1 and an object target",what("frameFill")));
+    }
+    if c.zoom_rate.is_some_and(|v| v<=0. || c.frame_fill.is_none()) {
+        return err(format!("{} needs frameFill and positive degrees per second",what("zoomRate")));
+    }
     if c.cuts.windows(2).any(|w| w[0] >= w[1]) || c.cuts.iter().any(|&t| {
         t <= 0.0 || !t.is_finite() || (t * fps - (t * fps).round()).abs() > 1e-6
     }) {
@@ -138,12 +144,12 @@ impl Camera {
 
 // Avoid repeating full scene scans at every subframe. Static bounds are shared
 // across evaluations, moving descendants are measured at the requested time.
-struct Subject<'a> {
+pub(super) struct Subject<'a> {
     fixed: Option<Aabb>,
     dynamic: Vec<&'a str>,
 }
 impl<'a> Subject<'a> {
-    fn new(s: &'a Scene, r: &Resolved, paths: &[&str]) -> Self {
+    pub(super) fn new(s: &'a Scene, r: &Resolved, paths: &[&str]) -> Self {
         let mut fixed: Option<Aabb> = None;
         let mut dynamic = vec![];
         for (p, obj) in &s.objects {
@@ -160,13 +166,21 @@ impl<'a> Subject<'a> {
         Self { fixed, dynamic }
     }
     fn point(&self, s: &Scene, r: &Resolved, t: f64) -> Option<V3> {
+        self.bounds(s,r,t).map(|b| b.center())
+    }
+    pub(super) fn bounds(&self, s:&Scene,r:&Resolved,t:f64)->Option<Aabb>{
         let mut bounds = self.fixed;
         for &path in &self.dynamic {
             let shape = s.objects[path].shape.as_ref()?;
-            let b = shape_box(shape, r.nodes[path].shape_size?, &world_at(s, r, path, t));
+            let w = world_at(s, r, path, t);
+            let b = match (&s.objects[path].deform, &s.objects[path].skin) {
+                (Some(d), _) => d.bounds(shape, &w, t)?,
+                (_, Some(skin)) => skin.bounds(shape, r.nodes[path].shape_size?, &w, t)?,
+                _ => shape_box(shape, r.nodes[path].shape_size?, &w),
+            };
             bounds = Some(bounds.map_or(b, |prev| prev.join(&b)));
         }
-        bounds.map(|b| b.center())
+        bounds
     }
 }
 

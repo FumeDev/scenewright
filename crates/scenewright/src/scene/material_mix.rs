@@ -12,6 +12,14 @@ pub struct Mix {
     pub b: String,
     /// Weight of b in linear parameter space. Scalar field, clamped to 0..1.
     pub weight: Value,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub mode: Option<Mode>,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Serialize,Deserialize)]
+#[serde(rename_all="camelCase")]
+pub enum Mode {
+    Parameters,
+    Lobes,
 }
 
 #[derive(Default)]
@@ -81,6 +89,7 @@ impl Graph {
     fn emit(&mut self, scene: &Scene, m: &Material) -> Result<usize> {
         if m.shader.is_some()
             || m.image.is_some()
+            || m.textures.is_some()
             || m.scatter.is_some()
             || m.base.as_deref() == Some("glass")
             || m.transmission.is_some()
@@ -109,7 +118,11 @@ impl Graph {
             }
             let (code, v) = mask.wgsl(&format!("swWeight{slot}n"), false)?;
             self.body += &code;
-            self.body += &format!("    let amount{slot} = clamp({v}, 0.0, 1.0);\n");
+            let mask=format!("clamp({v}, 0.0, 1.0)");
+            let amount=if matches!(m.mix.as_ref().and_then(|m|m.mode),Some(Mode::Lobes)) {
+                format!("sw_lobe_weight({mask}, {slot}u)")
+            } else {mask};
+            self.body += &format!("    let amount{slot} = {amount};\n");
             for k in [
                 "color",
                 "metallic",
@@ -120,6 +133,14 @@ impl Graph {
                 "coatRoughness",
                 "coatIor",
                 "normal",
+                "anisotropy",
+                "tangent",
+                "conductorEta",
+                "conductorK",
+                "absorption",
+                "abbe",
+                "filmNm",
+                "filmIor",
             ] {
                 self.body += &format!(
                     "    {out}.{k} = mix(swLayer{a}.{k}, swLayer{b}.{k}, amount{slot});\n"

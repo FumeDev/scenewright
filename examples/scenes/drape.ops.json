@@ -1,0 +1,20 @@
+[
+  {"op":"world","background":"#67727b","ground":{"color":"#767679","roughness":0.68},
+    "sun":{"azimuth":-48,"elevation":36,"intensity":2.1,"color":"#fff0de","size":7},
+    "ambient":{"sky":"#d7e7fa","ground":"#827a74","intensity":0.34}},
+  {"op":"add","path":"form/base","position":[0,0.035,0],"shape":{"kind":"cylinder","height":0.07,"radius":0.285},
+    "material":{"color":"#373c40","metallic":0.78,"roughness":0.27}},
+  {"op":"add","path":"form/stem","position":[0,0.195,0],"shape":{"kind":"cylinder","height":0.25,"radius":0.081},
+    "material":{"color":"#8e6444","metallic":0.84,"roughness":0.24}},
+  {"op":"add","path":"form/dome","position":[0,0.63,0],"shape":{"kind":"sphere","radius":0.32},
+    "material":{"color":"#99765a","metallic":0.75,"roughness":0.28},"check":false},
+  {"op":"add","path":"fabric","position":[-0.045,1.33,-0.035],"rotation":[3,16,4],"check":false,
+    "shape":{"kind":"sheet","detail":36,"outline":[[-0.73,-0.92],[0.73,-0.92],[0.73,0.92],[-0.73,0.92]]},
+    "material":{"color":"#8a3038","roughness":0.89,"translucency":0.19,
+      "shader":"fn surface(pt: SurfacePoint, base: Surface) -> Surface { var s = base; let p = pt.uv * vec2f(1.46,1.84); let warp = noise2(p*vec2f(320.0,4.0)); let weft = noise2(p*vec2f(5.0,320.0)); let fleck = noise2(p*vec2f(429.0,510.0)); let slub = noise2(p*vec2f(93.0,11.0)); let cell = p*vec2f(139.0,157.0); let twill = sin(cell.x*6.283+weft)*cos(cell.y*6.283+warp); let edge = min(pt.uv, 1.0-pt.uv)*vec2f(1.46,1.84); let border = min(edge.x,edge.y); let hem = 1.0-smoothstep(0.017,0.019,border); let stitch = (1.0-smoothstep(0.0008,0.0024,abs(border-0.012)))*smoothstep(-0.3,0.0,sin(620.0*(p.x+p.y))); let nap = pow(1.0-clamp(abs(dot(pt.normal,pt.view)),0.0,1.0),3.0); s.color = base.color * (0.72+0.10*warp+0.1*weft+0.24*fleck+0.11*slub+0.06*twill-0.18*hem) + vec3f(0.052,0.024,0.017)*(stitch+nap); s.roughness = 0.82+0.16*fleck; s.normal = bump(pt.normal,vec3f(warp-0.5,weft-0.5,fleck-0.5),0.22); return s; }"},
+    "cloth":{"density":0.32,"damping":1.6,"stretchCompliance":0.000002,"bendCompliance":1800,"subdivision":1,
+      "friction":0.62,"thickness":0.01,"iterations":10,"colliders":["form"],
+      "wind":{"keys":[[0,[0.1,0,0]],[0.65,[0.6,0,0.5]],[1.35,[-0.9,0,-0.4]],[2,[0,0,0]]]}}},
+  {"op":"camera","name":"main","position":[1.92,1.65,3.35],"lookAt":[0,0.66,0],"fov":29},
+  {"op":"render","duration":2,"fps":24,"size":[960,540]}
+]

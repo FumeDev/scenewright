@@ -1,0 +1,17 @@
+[
+  {"op":"world","background":"#323941","ground":{"color":"#6d6a66","roughness":0.67},
+   "sun":{"azimuth":-42,"elevation":27,"size":4,"intensity":1.8}},
+  {"op":"add","path":"panel","position":[0,0.55,0],"check":false,
+   "shape":{"kind":"mesh",
+    "positions":[[-0.16,-0.31,0],[0.16,-0.31,0],[0.16,0.31,0],[-0.16,0.31,0]],
+    "triangles":[[0,1,2],[2,3,0]]},
+   "material":{"color":"#f56821","roughness":0.45},
+   "deform":{"kind":"cache","rate":24,"frames":[
+      [[-0.81,-0.31,0],[-0.49,-0.31,0],[-0.49,0.31,0],[-0.81,0.31,0]],
+      [[0.49,-0.31,0],[0.81,-0.31,0],[0.81,0.31,0],[0.49,0.31,0]],
+      [[-0.81,-0.31,0],[-0.49,-0.31,0],[-0.49,0.31,0],[-0.81,0.31,0]]
+    ]}},
+  {"op":"camera","name":"main","position":[0,0.7,2.8],"lookAt":[0,0.55,0],"fov":30},
+  {"op":"render","camera":"main","engine":"pathtrace","duration":0.08333333333333333,
+   "size":[960,540],"fps":24,"samples":64,"bounces":2,"shutter":1,"denoiseStrength":0,"adaptiveThreshold":0}
+]

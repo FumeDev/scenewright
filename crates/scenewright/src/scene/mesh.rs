@@ -9,9 +9,10 @@ use std::sync::Arc;
 
 use super::{Shape, V3};
 mod pipeline;
-mod query;
+pub(super) mod query;
 pub use query::{closest, SurfaceQuery};
-pub use pipeline::{sample_shape, Interpolation, Modifier, Section, SurfaceSample};
+pub use pipeline::{sample_shape, Cage, CageEdit, Continuation, Curve, Interpolation, Modifier, Patch, Project, Section, SurfaceSample, SurfaceTarget};
+pub(crate) use pipeline::{CurveExpr, CurveQuery, Lookup, LookupExpr, MeasuredCurve, Prepared};
 
 /// Triangles as the renderers take them: 8 numbers per vertex (x, y, z, u, nx, ny, nz, v), centered on the middle of their box.
 pub struct Built {
@@ -267,7 +268,7 @@ fn tube(path: &[V3], radii: &[f64], smooth: bool, sides: usize, key: String) -> 
 
 /// The triangles of a sheet or mesh shape (`None` for every other kind). Built once per description.
 pub fn build(shape: &Shape) -> Result<Option<Arc<Built>>, String> {
-    if !matches!(shape, Shape::Sheet { .. } | Shape::Mesh { .. } | Shape::Tube { .. } | Shape::Isosurface { .. } | Shape::Loft { .. } | Shape::Sweep { .. } | Shape::Geometry { .. }) {
+    if !matches!(shape, Shape::Sheet { .. } | Shape::Mesh { .. } | Shape::Tube { .. } | Shape::Isosurface { .. } | Shape::Loft { .. } | Shape::Cage(_) | Shape::Patch(_) | Shape::Sweep { .. } | Shape::Geometry { .. }) {
         return Ok(None);
     }
     use std::hash::{Hash, Hasher};
@@ -349,7 +350,7 @@ pub fn build(shape: &Shape) -> Result<Option<Arc<Built>>, String> {
                 finish(positions.clone(), n, (0..positions.len()).map(uv).collect(), triangles.clone(), key)?
             }
         }
-        Shape::Isosurface { .. } | Shape::Loft { .. } | Shape::Sweep { .. } | Shape::Geometry { .. } => pipeline::compile(shape, key)?,
+        Shape::Isosurface { .. } | Shape::Loft { .. } | Shape::Cage(_) | Shape::Patch(_) | Shape::Sweep { .. } | Shape::Geometry { .. } => pipeline::compile(shape, key)?,
         _ => unreachable!(),
     };
     let built = Arc::new(built);

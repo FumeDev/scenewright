@@ -38,7 +38,15 @@ The native path tracer defaults to global shutter. To simulate rolling capture, 
 
 The corresponding TypeScript stage and image options take `rollingReadout` in frame intervals and `readoutBands` as a count. The real-time rasterizer and web player do not simulate this scan.
 
-Diffraction, calibrated sensor response and continuous evaluation of arbitrary hierarchical deformations remain open.
+## Deforming geometry during an exposure
+
+The native path tracer evaluates skinned vertices, cloth caches, shape keys and point caches at each shutter time, including each rolling scan group. It rebuilds normals or transforms them according to the deformation model, then updates the triangle data and acceleration structures. It restores the frame's nominal pose after each sampled image so a later guide or render reads the expected time. Neither the cloth solve nor the rigid-body solve runs again inside a scan. The fast renderer still uses a lighting cache.
+
+To see the difference, apply [exposure.ops.json](examples/scenes/exposure.ops.json) to a fresh scene. Compare frame 0 with the authored full-frame shutter against the same view with `{"op":"render","shutter":0}`. Every point in the orange panel moves 1.3 m in one frame while the object transform stays fixed. The blurred panel should span the center of the view. The instantaneous view should show it at left.
+
+In a TypeScript film, use `derive(() => { /* compute calls */ }, { shutter: true })` for a stateless group that completely overwrites its output buffers. Mark every time-dependent group in a chain, including any packing step that forwards the data. The renderer follows buffer dependencies back from a sampled image. A shader can read a simulation buffer, but a shutter-enabled group must own its output separately from frame-only writers. Ordinary `derive` and `simulate` groups remain at frame time. Cost grows with exposure samples and scan groups, including mesh and acceleration updates.
+
+The shutter samples the available cached poses by interpolation. Fast motion between sparse authored poses needs more pose samples. The web player keeps compute at frame time. Diffraction and calibrated sensor response remain open.
 
 ## Cuts within a scene
 

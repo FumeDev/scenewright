@@ -1,6 +1,6 @@
 # Geometry programs
 
-A `shape` can be a loft, sweep, level set, or a pipeline that transforms another shape. The same triangles drive placement, CPU inspection, export and rendering. Sizes are in meters and angles are degrees. As with a sphere, give the desired center in `position` or use `place`. The coordinates in a loft or sweep describe its shape. The final mesh is centered on its bounding box.
+A `shape` can be a polygon cage, rational patch, loft, sweep, level set, or a pipeline that transforms another shape. The same triangles drive placement, CPU inspection, export and rendering. Sizes are in meters and angles are degrees. As with a sphere, give the desired center in `position` or use `place`. The coordinates in a loft or sweep describe its shape. The final mesh is centered on its bounding box.
 
 ## Try a complete scene
 
@@ -56,12 +56,76 @@ An isosurface samples a scalar field within a box centered at zero. `cells` sets
  "field":{"add":[{"length":"position"},{"mul":[0.14,{"noise":{"mul":["position",8]}}]}]}}
 ```
 
+## Edit a polygon cage
+
+A `cage` carries shared points and polygons until its last edit. This example models half of a panel, reflects it across X = 0, welds the seam, gives it thickness and subdivides it.
+
+```json
+{"kind":"cage","positions":[[0,0,0],[1,0,0],[1,0.6,0.2],[0,0.6,0.2]],
+ "faces":[[0,1,2,3]],
+ "ops":[
+   {"op":"mirror","normal":[1,0,0]},
+   {"op":"solidify","thickness":0.04,"rimCrease":true},
+   {"op":"catmullClark","levels":3}
+ ]}
+```
+
+Use zero-based point indices in winding order, with 3–512 corners per face. Adjacent faces must traverse each shared edge in opposite directions. Open boundaries are allowed. Disconnected face fans at one vertex, repeated corners, invalid edges and degenerate polygons fail validation. Put a UV pair at each face corner in `cornerUvs`, a nested array matching `faces`. UVs can disagree across a shared edge. Default UVs span a unit square per quad or a circle per other polygon. `flat:true` shades each polygon independently. Use `creases:[[a,b],…]` for hard edges. `weights` maps names to arrays of scalar weights in [0,1], one per point.
+
+Each edit addresses the current cage. Subdivision appends face centers in face order and edge points sorted by endpoint indices, then replaces each face by one quad per corner. An inset keeps the inner face at the original index and appends its sides. A loop cut retains one side of each split at its old index and appends the others in face order. Deleted faces compact the face array. Unused points keep their indices and do not affect final bounds.
+
+| Edit in `ops` | Behavior |
+|---|---|
+| `{"op":"catmullClark","levels":2}` | Smooth Catmull–Clark subdivision. Open boundaries and creases follow the cubic boundary rule. Three or more creases pin a vertex. `linear:true` splits without smoothing. Levels 1–9. |
+| `{"op":"crease","edges":[[0,1],[1,2]]}` | Mark edges for sharp subdivision and shading. `clear:true` removes marks. |
+| `{"op":"loopCut","edge":[3,1],"at":0.3}` | Follow opposite edges through a quad strip to a boundary or around a closed loop. The starting direction defines the fraction. |
+| `{"op":"inset","faces":[4],"width":0.04,"depth":-0.02}` | Offset each polygon individually with mitered corners, then move its center face along the face normal. Set width to zero for a straight extrusion. |
+| `{"op":"deleteFaces","faces":[2,5]}` | Open holes and remove crease marks on deleted edges. |
+| `{"op":"bridge","from":[0,1,2,3],"to":[4,5,6,7],"steps":3}` | Join equal-length disjoint boundary loops with 1–256 quad rows. Order `from` opposite its current face winding, `to` along it, and pair corresponding corners by index. |
+| `{"op":"round","width":0.01,"segments":4}` | Rebuild every edge of a closed cage as a strip with a quadratic cross section. Close corners with triangle fans. This replaces all creases. Requires valence ≥ 3 and 1–64 segments. |
+| `{"op":"mirror","normal":[1,0,0],"offset":0,"weld":0.000001}` | Reflect through the plane given by a unit normal and signed distance. Snap points within the tolerance onto the plane and share them. Supply one side with the seam open. |
+| `{"op":"solidify","thickness":0.02,"offset":-1,"rimCrease":true}` | Offset along area-weighted point normals, reverse the inner skin and bridge open boundaries. Offset −1 leaves the outer skin in place, 1 the inner, 0 centers the thickness. |
+| `{"op":"select","name":"mask","field":{"y":"normal"}}` | Evaluate a static scalar field at each point and clamp to [0,1]. |
+| `{"op":"selectFeatures","name":"rim","boundary":true,"radius":0.05}` | Combine boundary vertices, creases, exact valence, minimum dihedral angle (`minAngle` in degrees) or an existing mask (`from`). Positive radius spreads weights with linear falloff by shortest path along edges, in meters. |
+| `{"op":"offset","by":[0,0.1,0],"selection":"rim"}` | Translate by a weighted vector. |
+| `{"op":"mapPoints","field":{"add":["position",{"mul":["normal",0.01]}]}}` | Blend each point toward a static vector field specifying absolute local coordinates. |
+| `{"op":"lattice","grid":[3,2,3],"moves":[[[1,1,1],[0,0.5,0]]]}` | Free-form deformation by a tensor product of Bernstein polynomials. Each move pairs a zero-based grid index with a displacement. Use 2–12 controls per axis. Bounds default to the active points’ box. Optional `bounds:[min,max]` clamps the field at its edges. |
+| `{"op":"relax","iterations":5,"amount":0.2,"preserveVolume":true}` | Smooth toward adjacent vertices. Hold boundary and crease points. Optional rescaling restores the total signed volume on a closed, unmasked cage without creases. |
+
+Offset, mapPoints, lattice and relax accept an optional named `selection`. Weights interpolate linearly as points are inserted. Topology checks catch invalid connectivity, but geometry edits can still fold over or intersect elsewhere. Keep offsets below the local feature size. The cage budget is 128 edits, 32 masks, one million points and one million final triangles.
+
+## Build a rational patch
+
+A `patch` uses a rectangular control net with U along each row and V down the rows. This quadratic rational Bézier arc swept along Z gives a quarter-cylinder with analytic normals.
+
+```json
+{"kind":"patch","degree":[2,1],"steps":[12,1],"chordError":0.001,
+ "control":[[[1,0,0],[1,1,0],[0,1,0]],[[1,0,1],[1,1,1],[0,1,1]]],
+ "weights":[[1,0.7071067811865476,1],[1,0.7071067811865476,1]]}
+```
+
+Each axis takes 2–512 controls with degree 1–8, defaulting to the smaller of 3 and the control count minus one. Optional positive `weights` match the control grid. The default knot vector is clamped and uniform. For a nonuniform B-spline supply `knotsU` or `knotsV` with count + degree + 1 nondecreasing numbers. Repeat both endpoints degree + 1 times and interior knots at most degree times. Normals follow the cross product of the U and V tangents. Use `flip:true` to reverse winding and normals. Parameter coordinates supply UVs.
+
+`steps:[24,24]` sets the initial grid, with every knot inserted. `chordError` doubles both resolutions until the measured midpoint deviations on cell edges and diagonals fall below the requested meters. This sampled tolerance is an estimate. The regular grid can over-refine straight regions and fails if it would exceed one million triangles.
+
+To continue a non-rational single Bézier span in U, append up to 63 entries to `continueU`. Each entry sets `continuity` from 0 through 3, below the U degree. The solver shares the endpoint and matches that many derivatives between equal-length parameter spans. Give only the remaining U degree minus continuity free points per row. U steps apply per span. This cubic example adds a second span with matching first and second derivatives.
+
+```json
+{"kind":"patch","degree":[3,1],"steps":[24,4],
+ "control":[[[0,0,0],[1,0,0],[2,0.1,0],[3,0.2,0]],
+            [[0,0,1],[1,0,1],[2,0.1,1],[3,0.2,1]]],
+ "continueU":[{"continuity":2,"control":[[[6,0,0]],[[6,0,1]]]}]}
+```
+
+[The vessel and ribbon example](examples/scenes/topology.ops.json) combines both surfaces. Run `sw analyze` on the resulting scene. For direct cages it reports polygon counts, components, boundaries, Euler characteristic, shortest edge, maximum dihedral and closed volume before triangulation. For patches it reports degrees, rational weights usage and maximum derivative residuals for each constrained join.
+
 ## Modify a mesh
 
 A `geometry` shape takes a `source` (any shape except an external model) and an ordered list of `modifiers`. Named vertex selections are local to one pipeline. Corner UVs are interpolated through subdivision independently of shared point positions. Geometry fields see the current point coordinates before final centering, area-weighted vertex normals and the first incident UV at a seam. Geometry fields are static. A material field sees the final centered mesh, so a shift in geometry can change the alignment. Sample the same UVs when exact registration matters.
 
 | Modifier | Behavior |
 |---|---|
+| `{"op":"topology","pairQuads":true,"ops":[{"op":"catmullClark"}]}` | Promote a triangle source for polygon edits. Optional `pairQuads` joins consecutive triangles with consistent winding and matching diagonal UVs. |
 | `{"op":"select","name":"top","field":{"y":"normal"}}` | Store weights clamped to [0,1]. Subsequent subdivision interpolates these values. |
 | `{"op":"selectEdges","name":"rim","boundary":true,"minAngle":45}` | Mark the endpoints of open edges or edges whose face normals differ by at least the given angle. Either condition can be omitted. |
 | `{"op":"translate","selection":"top","by":[0,0.1,0]}` | Offset vertices by a weighted vector. |
@@ -71,7 +135,70 @@ A `geometry` shape takes a `source` (any shape except an external model) and an 
 | `{"op":"extrude","field":{"y":"normal"},"by":[0,0.06,0]}` | Move triangles with a field value ≥ 0.5 at the face centroid. Join boundary edges with sidewalls. Field defaults to 1. Use `cap:true` only on a whole open sheet with an outward extrusion to retain a reversed bottom. |
 | `{"op":"bevel","width":0.01,"minAngle":30}` | Cut a planar chamfer at qualifying edges of a closed convex mesh. Width is the setback along the faces. Up to 256 cuts, default angle 30°. Keep width below neighboring feature sizes. |
 
-Translate, smooth and displace accept an optional `selection` by name. Bevel accepts a selection too and requires both endpoints to have weight ≥ 0.5. Sheet and tube sources retain their split UV seams. Prefer indexed mesh or loft for smooth subdivision across seams. A pipeline supports up to 128 modifiers, 32 selections and one million triangles.
+Triangle edits that change positions or connectivity regenerate shading normals. Finish shape changes in cage edits to keep crease normals. Translate, smooth and displace accept an optional `selection` by name. Bevel accepts a selection too and requires both endpoints to have weight ≥ 0.5. Sheet and tube sources retain their split UV seams. Prefer indexed mesh or loft for smooth subdivision across seams. A pipeline supports up to 128 modifiers, 32 selections and one million triangles.
+
+## Query another surface inside a field
+
+Static CPU fields can measure or sample another shape. A field program builds one triangle BVH per distinct target and reuses it across channels and samples. Supply `target` as a self-contained shape or wrap it in `{"shape":…,"position":[x,y,z],"rotation":[x,y,z],"scale":[x,y,z]}` to place it in the input coordinate system. Transform order is positive scale, rotation in degrees, translation. Target coordinates are those of the geometry pipeline before final bounding-box centering. Choose `at` as a vector field or let it default to `"position"`.
+
+For example, remesh a nonuniformly scaled round box with a 2 cm offset.
+
+```json
+{"kind":"isosurface","size":[1.6,1.4,1.4],"cells":36,"level":0.02,
+ "field":{"surface":{"channel":"signedDistance",
+   "target":{"shape":{"kind":"box","size":[1,1,1],"radius":0.12},"scale":[1.2,1,1]}}}}
+```
+
+| `surface.channel` | Result |
+|---|---|
+| `"distance"`, `"signedDistance"` | Meters to the hit. Signed distance is negative inside and requires a closed manifold, nearest-point mode and no distance limit. |
+| `"position"`, `"normal"`, `"faceNormal"` | Hit position, interpolated shading normal or geometric triangle normal. |
+| `"uv"`, `"barycentric"` | UV padded with zero or the three interpolation coefficients. |
+| `{"weight":"ridge"}` | Interpolated value of the target’s named vertex mask. |
+| `"hit"` | 1 for a hit, 0 for a miss. |
+
+The default is the nearest point. Supply a vector field as `ray` for first-hit projection in that direction. Set `bidirectional:true` to take the closer of both directions. Rays ignore intersections within one micrometer of their origin. Optional `maxDistance` in meters excludes hits at or beyond the limit. On a miss, position stays at the input, limited distance gives the limit and other channels return zero. Use `hit` to distinguish misses.
+
+## Conform a mesh and transfer attributes
+
+A `project` modifier uses the same target, ray and distance controls. Here the upper surface of a sphere bends a square grid with a 5 mm clearance. Projection changes point positions by default. Set `amount:0` for attribute transfer alone.
+
+```json
+{"kind":"geometry","source":{"kind":"plane","size":[0.9,0.9]},"modifiers":[
+  {"op":"subdivide","levels":4},
+  {"op":"project","target":{"kind":"sphere","radius":0.8},"ray":"normal",
+   "offset":0.005,"normals":true,"requireHit":true}
+]}
+```
+
+- `amount` blends the position toward the projected point in [0,1]. `offset` is signed distance along the target shading normal. `selection` weights movement and transfers.
+- `uv:true` or `normals:true` copies the corresponding target attributes. `weights:{"newMask":"ridge"}` samples the target’s `ridge` mask into `newMask` on the source for later edits. A point has one hit, including at seams. Split the source points when different corners need different UV islands.
+- Missed points keep their positions, UVs and normals. New weights default to zero there. `requireHit:true` makes a missed active point an error.
+- Projection works on finite tessellations. The BVH welds coincident geometry on a 10 µm grid. Dense source sampling helps capture detail, but hits can still overlap or invert triangles. A later position edit recomputes normals.
+
+## Use a path as a field or an instance source
+
+Use an array of local 3D points for a polyline. For a spline, use `{"points":[…],"interpolation":"cubic","steps":24,"closed":false}`. Cubic paths use Catmull–Rom interpolation with 1–256 samples per span. For closed paths, leave out the repeated endpoint. Both queries and distributions use arc length along that sampled path.
+
+A `curve` field returns the nearest `position`, unit `tangent`, `distance` in meters, `along` distance from the start or normalized `fraction`. Pass a vector `at` to change the query point. Alternatively supply a scalar `fraction` expression to sample at a chosen parameter, clamped on open paths or wrapped on closed ones. The `distance` channel needs a point query. Compose with `smoothstep` for a band or falloff.
+
+```json
+[
+  {"op":"field","name":"distance","expr":{"curve":{
+    "target":[[-1,0,0.25],[0,0,-0.15],[1,0,0]],"channel":"distance"}}},
+  {"op":"add","path":"ridge","shape":{"kind":"geometry","source":{"kind":"plane","size":[2,1]},
+    "modifiers":[{"op":"subdivide","levels":5},
+      {"op":"displace","field":{"sub":[1,{"smoothstep":[0,0.2,{"field":"distance"}]}]},"amount":0.15}]}}
+]
+```
+
+For repeated geometry along a path give the object an `instances` value such as `{"curve":[[0,0,0],[1,0,0],[1,0,2]],"count":16,"seed":17,"jitter":0.1}`. Samples include both endpoints of an open curve and omit the repeated endpoint of a closed curve. A single open-path sample goes at the midpoint.
+
+- `trim:[start,end]` limits the arc-length fractions. `jitter` in [0,1] randomizes positions by up to half an interval. `spacing`, `density`, `scale`, `yaw`, `seed` and `tint` work as with surface scattering.
+- The local +Z direction follows the horizontal tangent unless `align:false`. Yaw adds an angular range, default [0,0]. These instances stay upright on slopes. `offset` moves sideways along local +X of the path.
+- Fields see the original curve point as `position`, the horizontal side vector as `normal` and [fraction, distance along the path, 0] as `uv`. `scaleField` multiplies the sampled scale. A vector `warp` field supplies a new point before offset and spacing, so a surface lookup can drape rows over geometry.
+
+Surface and curve queries run in CPU geometry, instance fields and CLI field evaluation. They are unavailable in shader channels or animation drivers. See [the relief, vault and tiles example](examples/scenes/spatial.ops.json).
 
 ## Sampling and detail
 
