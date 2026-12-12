@@ -8,7 +8,8 @@ positions, what rests on what, what is wrong — in milliseconds, without render
 the same document: a real-time rasterizer (hundreds of frames a second) and a path tracer (real light
 transport), four labelled views in about a second.
 
-- [GUIDE.md](GUIDE.md) — how to build scenes and films (the document to give a model)
+- [SW_AGENT_GUIDE.md](SW_AGENT_GUIDE.md) — standalone manual for agents using an installed `sw`, with runnable examples and a command index
+- [GUIDE.md](GUIDE.md) — scene and film authoring reference with links to examples in this repository
 - [Scene language](LANGUAGE.md) · [Modeling](GEOMETRY.md) · [Optics and textures](TRANSPORT.md)
 - [Named mesh edits](EDITMESH.md) · [Spectra, caustics and denoising](LIGHTPATH.md)
 - [Characters](CHARACTER.md) · [Physics](PHYSICS.md) · [Constraints, shots and fitting](DIRECTING.md)
