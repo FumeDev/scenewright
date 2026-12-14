@@ -23,5 +23,6 @@ pub mod script;
 pub mod sink;
 pub mod solid;
 pub mod stage3d;
+pub mod studies;
 pub mod vector;
 pub mod wgsl;

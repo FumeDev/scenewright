@@ -564,6 +564,20 @@ enum Cmd {
         #[arg(short, long, default_value = "out/export")]
         out: PathBuf,
     },
+    /// Search animated shader studies by ID, title or collection (see sw doc scenewright/std study).
+    Studies {
+        /// All words must match. With --source, pass one exact ID.
+        words: Vec<String>,
+        /// Search reusable functions and show WGSL signatures.
+        #[arg(long)]
+        functions: bool,
+        /// Include upstream paths and animated preview URLs.
+        #[arg(long)]
+        json: bool,
+        /// Print the complete editable WGSL draw kernel.
+        #[arg(long, conflicts_with = "json")]
+        source: bool,
+    },
     /// Print a module's exported functions and types with their documentation:
     /// `sw doc scenewright/stage`, `sw doc scenewright/std over`, `sw doc packages/cloth`
     Doc {
@@ -1672,6 +1686,52 @@ fn test_package(dir: &Path, update: bool, only: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn studies(words: &[String], json: bool, source: bool, functions: bool) -> Result<()> {
+    use scenewright::studies::{function, kernel, CATALOG, FUNCTIONS};
+    if source {
+        let [id] = words else { anyhow::bail!("sw studies --source <id>") };
+        let code = if functions { function(id)?.to_owned() } else { kernel(id)? };
+        println!("// Adapted from https://github.com/gokayfem/glsl-studies ({id})");
+        for line in include_str!("../../../lib/studies/LICENSE").lines() {
+            println!("// {line}");
+        }
+        println!("// Third-party notices: https://github.com/gokayfem/glsl-studies/blob/1dd7db63d48a661fd8d94471dfb5574ec6803c52/THIRD_PARTY_NOTICES.md");
+        print!("{code}");
+        return Ok(());
+    }
+    let query = words.join(" ").to_lowercase();
+    if functions {
+        let mut results = std::collections::BTreeMap::new();
+        for (name, code) in FUNCTIONS.iter() {
+            if query.split_whitespace().all(|word| name.to_lowercase().contains(word)) {
+                let prefix = format!("fn sk_{name}(");
+                let signature = code.lines().find(|line| line.starts_with(&prefix)).context("missing function signature")?;
+                results.insert(name, signature.trim_end_matches(" {"));
+            }
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&results)?);
+        } else {
+            for (name, signature) in results {
+                println!("{name}\t{signature}");
+            }
+        }
+        return Ok(());
+    }
+    let matches: std::collections::BTreeMap<_, _> = CATALOG.iter().filter(|(id, study)| {
+        let text = format!("{id} {} {}", study.title, study.source).to_lowercase();
+        query.split_whitespace().all(|word| text.contains(word))
+    }).collect();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&matches)?);
+    } else {
+        for (id, study) in matches {
+            println!("{id}\t{}", study.title);
+        }
+    }
+    Ok(())
+}
+
 /// `sw doc`: what a module exports, with its documentation.
 fn doc(module: &str, filter: Option<&str>) -> Result<()> {
     use scenewright::package::{exports, read_manifest, MANIFEST};
@@ -2425,6 +2485,7 @@ fn main() -> ExitCode {
         Cmd::Serve { common, port } => serve::serve(common, *port),
         Cmd::Web { common, out } => export_web(common, out),
         Cmd::Override { script, id, values, remove, clear } => override_cmd(script, id.as_deref(), values, *remove, *clear),
+        Cmd::Studies { words, json, source, functions } => studies(words, *json, *source, *functions),
         Cmd::Doc { module, name } => doc(module, name.as_deref()),
         Cmd::Export { element, out } => export_cmd(element, out),
         Cmd::Shape { element, out, reference, view, facet, no_check } => shape_cmd(element, out, reference.as_deref(), view, *facet, *no_check),

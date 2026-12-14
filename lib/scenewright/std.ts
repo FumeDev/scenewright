@@ -19,6 +19,7 @@ import {
 import { ellipse, line, rect, type ShapeOptions } from "scenewright";
 
 export * from "scenewright";
+export * from "scenewright/studies";
 export * from "scenewright/stage";
 export * from "scenewright/splat";
 export * from "scenewright/neural";

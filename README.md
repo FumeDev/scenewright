@@ -8,6 +8,7 @@ positions, what rests on what, what is wrong — in milliseconds, without render
 the same document: a real-time rasterizer (hundreds of frames a second) and a path tracer (real light
 transport), four labelled views in about a second.
 
+- [Shader studies](lib/studies/README.md) — 1,000 offline animated shaders, reusable WGSL functions and a weathered metal finish. Search with `sw studies cloud`.
 - [SW_AGENT_GUIDE.md](SW_AGENT_GUIDE.md) — standalone manual for agents using an installed `sw`, with runnable examples and a command index
 - [GUIDE.md](GUIDE.md) — scene and film authoring reference with links to examples in this repository
 - [Scene language](LANGUAGE.md) · [Modeling](GEOMETRY.md) · [Optics and textures](TRANSPORT.md)

@@ -1140,6 +1140,13 @@ const lid = morph(foldedShell, { close }, { close: blinks({ every: 3 }) }, { pos
 They are ordinary script code in `lib/scenewright/std.ts`. Copy and modify them freely. Functions that build
 several nodes name the internal ones after the result: `bloom(x, { id: "glow" })` makes `glow.bright`, … and `glow`.
 
+## Shader studies
+
+Run `sw studies brass --json` to search full-frame effects with animated preview links. Use
+`study("example-patinated-brass")` from `scenewright/std` as a texture. To edit the source,
+run `sw studies --source example-patinated-brass > brass.wgsl`. See the
+[shader guide](lib/studies/README.md) for reusable functions, 3D surfaces and measured costs.
+
 ## Kernels: when the library does not have it, write it
 
 Four core nodes run your own GPU code (WGSL). Everything in std is built from them.

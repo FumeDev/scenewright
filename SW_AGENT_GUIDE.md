@@ -1411,6 +1411,18 @@ This controlled example recovered 0.78 in two evaluations during testing. Same-r
 
 Use a film when the output needs timed typography, media, sound, multiple composited views, custom GPU work or a captured environment. Keep an editable 3D scene in its document and read it with `world()`. Build a stage directly in TypeScript when a film needs procedural draw calls, scene-independent elements or custom animation hooks.
 
+### Shader studies
+
+Search the built-in collection with `sw studies cloud` or `sw studies brass --json`. The latter includes upstream preview URLs. Run `sw doc scenewright/studies` for options. The 1,000 full-frame studies run offline. A film can use one directly.
+
+```ts
+import { study, video } from "scenewright/std";
+export default video({size:[960,540],fps:24,duration:3}, () =>
+  study("example-patinated-brass", {speed:1, offset:0}));
+```
+
+Use `sw studies --source ID` for editable WGSL and `sw profile film.ts --frames 5` to measure cost. For a scene object, use a surface shader so that the scene lights it. Import `studyFinish` from `scenewright/studies` and set a metal material's `shader` to `studyFinish({patina:0.46, scale:0.03})`. For custom shading, `sw studies --functions noise` lists WGSL signatures. Prepend `shaderFunctions("curlNoise")` to the shader source and call `sk_curlNoise(p)` with a vec2f. Pass all function names together to include each once.
+
 ### The film contract
 
 One entry file default-exports one `video({size:[width,height],fps,duration}, build)`. Width must be divisible by four, height even, duration in seconds and positive. The default frame rate is 30. For a 3-second film at 24 fps, the 72 output frames have indices 0 through 71. The last sample starts at 71/24 seconds.

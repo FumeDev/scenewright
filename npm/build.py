@@ -1,0 +1,57 @@
+"""Build from committed engine sources and the local npm wrapper on Apple Silicon."""
+import json, os, platform, re, shutil, subprocess, tempfile
+from pathlib import Path
+
+base = Path(__file__).resolve().parent
+root = base.parent
+if (platform.system(), platform.machine()) != ('Darwin', 'arm64'):
+    raise SystemExit('Build on an Apple Silicon Mac')
+out = root / 'out'
+out.mkdir(exist_ok=True)
+source = out / 'npm-source'
+source.mkdir(exist_ok=True)
+def run(*args, cwd=source):
+    return subprocess.check_output(args, cwd=cwd)
+
+# Unpack into a fresh workspace, reusing only compiled dependencies.
+with tempfile.TemporaryDirectory(dir=out) as tmp:
+    src = Path(tmp)
+    archive = run('git','archive','HEAD','Cargo.toml','Cargo.lock','crates','lib','SW_AGENT_GUIDE.md','examples/studies.ts','examples/study-grid.ts','examples/scenes/study-finish.ops.ts',cwd=root)
+    subprocess.run(['tar','-xf','-'], input=archive, cwd=src, check=True)
+    main = src/'crates/sw/src/main.rs'
+    # The npm launcher supplies SW_LIB. Omit the checkout-specific fallback.
+    main.write_text(main.read_text().replace('Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lib")','PathBuf::from("lib")'))
+    os.environ.update(CARGO_TARGET_DIR=str(source/'target'), RUSTFLAGS=f'--remap-path-prefix={Path.home()}=/build')
+    run('cargo','build','--locked','--release','-p','sw',cwd=src)
+    metadata=json.loads(run('cargo','metadata','--locked','--filter-platform','aarch64-apple-darwin','--format-version','1',cwd=src))
+    stage=src/'dist'
+    stage.mkdir()
+    for name in ['cli.cjs','package.json','README.md']:
+        shutil.copy2(base/name,stage/name)
+    shutil.copytree(base/'skills',stage/'skills',ignore=shutil.ignore_patterns('references'))
+    refs=stage/'skills/scenewright/references'
+    refs.mkdir(exist_ok=True)
+    shutil.copy2(src/'SW_AGENT_GUIDE.md',refs)
+    # The native executable already embeds the compressed shaders and function table.
+    shutil.copytree(src/'lib',stage/'lib',ignore=shutil.ignore_patterns('shaders.bin','functions.json'))
+    shutil.copytree(src/'examples',stage/'examples')
+    (stage/'native').mkdir()
+    exe=stage/'native/sw'
+    shutil.copy2(source/'target/release/sw',exe)
+    if str(Path.home()).encode() in exe.read_bytes():
+        raise SystemExit('Home path in binary')
+    if run(str(exe),'--version').decode().strip() != 'sw '+json.loads((stage/'package.json').read_text())['version']:
+        raise SystemExit('Version mismatch')
+    notices={}
+    for p in metadata['packages']:
+        if not p['source']: continue
+        d=Path(p['manifest_path']).parent
+        files=sorted(f for f in d.iterdir() if f.is_file() and re.match('license|licence|copying|notice',f.name,re.I))
+        if not files:
+            name=p['repository'].split('github.com/')[-1].removesuffix('.git').replace('/','_')
+            files=[base/'notices'/(name+'.txt')]
+        if p['name']=='rquickjs-sys': files.append(d/'quickjs/LICENSE')
+        body='\n'.join(f.read_text() for f in files)
+        notices.setdefault(body,[]).append(p['name']+' '+p['version'])
+    (stage/'THIRD_PARTY_NOTICES.txt').write_text('\n\n'.join(', '.join(names)+'\n\n'+body for body,names in notices.items()))
+    print(run('npm','pack','--silent','--pack-destination',str(out),'--cache',str(out/'npm-cache'),cwd=stage).decode())

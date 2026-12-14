@@ -12,6 +12,7 @@ naga = { version = "30", features = ["wgsl-in", "wgsl-out"] }
 vello = "0.11"
 parley = "0.12"
 bytemuck = { version = "1", features = ["derive"] }
+flate2 = "1"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

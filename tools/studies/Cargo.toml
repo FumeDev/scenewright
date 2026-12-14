@@ -1,0 +1,8 @@
+[package]
+name = "import-studies"
+edition = "2024"
+version = "0.1.0"
+publish = false
+[workspace]
+[dependencies]
+naga = { version = "30", features = ["glsl-in","wgsl-in","wgsl-out","spv-in"] }

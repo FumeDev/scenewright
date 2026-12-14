@@ -1,0 +1,4 @@
+interface:
+  display_name: "SceneWright"
+  short_description: "Build, inspect, and render editable 3D scenes and films"
+  default_prompt: "Use $scenewright to create an editable 3D scene, inspect its framing, and render a preview."

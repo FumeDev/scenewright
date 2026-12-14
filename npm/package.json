@@ -1,0 +1,14 @@
+{
+  "name": "scenewright",
+  "version": "0.0.2",
+  "description": "GPU-powered 3D scene and video CLI for coding agents. Includes the official SceneWright skill.",
+  "license": "UNLICENSED",
+  "keywords": ["3d", "animation", "video", "wgpu", "agent-skills", "scenewright"],
+  "os": ["darwin"],
+  "cpu": ["arm64"],
+  "engines": {"node": ">=20"},
+  "bin": {"sw": "cli.cjs", "scenewright": "cli.cjs"},
+  "files": ["cli.cjs", "native/sw", "lib", "examples", "skills/scenewright", "THIRD_PARTY_NOTICES.txt"],
+  "dependencies": {"typescript": "7.0.2"},
+  "publishConfig": {"access": "public"}
+}

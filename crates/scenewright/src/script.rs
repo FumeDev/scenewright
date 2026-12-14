@@ -35,6 +35,7 @@ use crate::vector::{Fonts, TextLayout, TextStyle};
 /// The engine's own library: (module name as scripts import it, file under lib/, source).
 pub const LIBS: &[(&str, &str, &str)] = &[
     ("scenewright", "scenewright/index.ts", include_str!("../../../lib/scenewright/index.ts")),
+    ("scenewright/studies", "scenewright/studies.ts", include_str!("../../../lib/scenewright/studies.ts")),
     ("scenewright/std", "scenewright/std.ts", include_str!("../../../lib/scenewright/std.ts")),
     ("scenewright/stage", "scenewright/stage.ts", include_str!("../../../lib/scenewright/stage.ts")),
     ("scenewright/trace", "scenewright/trace.ts", include_str!("../../../lib/scenewright/trace.ts")),
@@ -1056,6 +1057,18 @@ fn run_module(path:&Path, fonts:&mut Fonts, operations:bool) -> Result<(serde_js
                 Function::new(ctx.clone(), move |msg: String| {
                     eprintln!("[script] {msg}");
                     s.borrow_mut().logs.push(msg);
+                })?,
+            )?;
+            host.set(
+                "shaderFunction",
+                Function::new(ctx.clone(), |ctx: Ctx<'_>, name: String| -> rquickjs::Result<String> {
+                    crate::studies::function(&name).map(str::to_owned).map_err(|e| rquickjs::Exception::throw_message(&ctx, &e.to_string()))
+                })?,
+            )?;
+            host.set(
+                "study",
+                Function::new(ctx.clone(), |ctx: Ctx<'_>, id: String| -> rquickjs::Result<String> {
+                    crate::studies::kernel(&id).map_err(|e| rquickjs::Exception::throw_message(&ctx, &e.to_string()))
                 })?,
             )?;
             ctx.globals().set("__sw", host)?;

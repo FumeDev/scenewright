@@ -17,6 +17,7 @@
       "scenewright": ["./lib/scenewright/index.ts"],
       "scenewright/scene": ["./lib/scenewright/scene.ts"],
       "scenewright/particles": ["./lib/scenewright/particles.ts"],
+      "scenewright/studies": ["./lib/scenewright/studies.ts"],
       "scenewright/std": ["./lib/scenewright/std.ts"],
       "scenewright/stage": ["./lib/scenewright/stage.ts"],
       "scenewright/deformed": ["./lib/scenewright/deformed.ts"],
