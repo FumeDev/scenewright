@@ -14,8 +14,39 @@ transport), four labelled views in about a second.
 - [Scene language](LANGUAGE.md) · [Modeling](GEOMETRY.md) · [Optics and textures](TRANSPORT.md)
 - [Named mesh edits](EDITMESH.md) · [Spectra, caustics and denoising](LIGHTPATH.md)
 - [Characters](CHARACTER.md) · [Physics](PHYSICS.md) · [Constraints, shots and fitting](DIRECTING.md)
-- [PLAN.md](PLAN.md) — thesis, architecture, milestones, every measured result, and why the core was
-  turned over from "a video with a 3D layer" to "a scene that videos are views of"
+
+## Install with npm
+
+The [scenewright npm package](https://www.npmjs.com/package/scenewright) includes the native CLI,
+TypeScript library and official agent skill for **Apple Silicon Macs**. Use an arm64 build of
+Node.js 20 or newer. For other platforms, see [Build from source](#build-from-source).
+
+Install FFmpeg for video and audio. With Homebrew, run the following in Terminal.
+
+```sh
+brew install ffmpeg
+npm install -g scenewright
+sw --version
+```
+
+If another tool uses the name `sw`, use `scenewright` instead. You can now
+[create your first scene](#a-scene-in-six-commands) in an empty directory.
+
+### Install the agent skill
+
+Run the command for your agent, then start a new session.
+
+```sh
+# Codex
+sw skill install "${CODEX_HOME:-$HOME/.codex}/skills"
+
+# Claude Code
+sw skill install "$HOME/.claude/skills"
+```
+
+For other agents, run `sw skill path` and point the agent at `SKILL.md` in that directory.
+The installer preserves existing skills. To update a copy, move its `scenewright` folder
+aside and run the install command again.
 
 ## A scene in six commands
 
@@ -24,11 +55,11 @@ sw new room.scene.json
 ```
 
 ```bash
-sw do room.scene.json '{"op":"add","path":"table/top","shape":{"kind":"box","size":[1.6,0.05,0.8]},"position":[0,0.725,0],"color":"#8a5a2b"}'
+sw do room.scene.json '{"op":"add","path":"plinth","shape":{"kind":"box","size":[0.6,0.75,0.6]},"place":{"on":"ground"},"color":"#8a5a2b"}'
 ```
 
 ```bash
-sw do room.scene.json '{"op":"add","path":"mug","shape":{"kind":"cylinder","radius":0.04,"height":0.1},"place":{"on":"table","at":[0.3,0.1]}}'
+sw do room.scene.json '{"op":"add","path":"mug","shape":{"kind":"cylinder","radius":0.04,"height":0.1},"place":{"on":"plinth","at":[0.1,0.1]}}'
 ```
 
 ```bash
@@ -96,14 +127,17 @@ for the whole sequence. See [the guide](GUIDE.md) for units and authoring conven
   redraws when `sw do` changes it.
 - **In the browser**: the engine compiles to WebAssembly (`crates/web`); `sw web` exports a film a browser plays.
 
-What is not done is listed at the end of each section of [PLAN.md](PLAN.md).
+## Build from source
 
-## Try it
+Use Rust 1.93 or newer and put `ffmpeg` and `ffprobe` on your PATH. The optional
+`npm install` step in the checkout adds TypeScript checking to `sw check`.
 
 ```bash
 git clone https://github.com/FumeDev/scenewright.git
 cd scenewright
 cargo build --release -p sw
+npm install
+export PATH="$PWD/target/release:$PATH"
 ```
 
 ```bash
@@ -138,9 +172,6 @@ The browser build (optional) needs two more tools; the script says which:
 Then serve the project folder over HTTP and open
 `/crates/web/www/index.html?script=examples/flag.ts&font=/path/to/a/font.ttf` (text needs a font file: a page
 cannot see the system's).
-
-Requires Rust ≥ 1.93 and `ffmpeg`/`ffprobe` on the PATH. `npm install` adds the TypeScript checker that
-`sw check` uses; without it the type-check step is skipped.
 
 ## Layout
 

@@ -1,3 +1,11 @@
+# Local agent settings, planning notes and development caches
+.claude/
+.codex/
+/PLAN.md
+.playwright-mcp/
+.ruff_cache/
+__pycache__/
+
 target/
 .DS_Store
 out/

@@ -295,7 +295,7 @@ impl VideoSink {
             Quality::Draft => cmd.args(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "20"]),
             // Dark, smooth pictures are where H.264 shows: `aq-mode 3` gives dark areas their
             // share of the bits, and the quality level is set where the measured crawl in a
-            // path-traced floor stops improving much (see PLAN.md, "output").
+            // path-traced floor stops improving much.
             Quality::Final => cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-aq-mode", "3"]),
             Quality::High => cmd.args(["-c:v", "libx264", "-preset", "medium", "-crf", "12", "-aq-mode", "3"]),
             Quality::Hardware => cmd.args(["-c:v", "h264_videotoolbox", "-b:v", "12M"]),

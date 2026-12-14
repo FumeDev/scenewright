@@ -16,7 +16,7 @@ import curtain from "./elements/curtain.ts";
 
 const DURATION = 6;
 const SUN = { azimuth: -62, elevation: 24, intensity: 1.6 };
-// Look settings, tuned against stills (see PLAN.md, "camera footage").
+// Look settings, tuned against stills.
 const SKY = 2.0;
 const EXPOSURE = 0.9;
 const DUST = 0.5;
