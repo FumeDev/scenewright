@@ -1,9 +1,11 @@
 {
   "name": "scenewright",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "GPU-powered 3D scene and video CLI for coding agents. Includes the official SceneWright skill.",
   "license": "Apache-2.0",
   "repository": {"type": "git", "url": "git+https://github.com/FumeDev/scenewright.git", "directory": "npm"},
+  "homepage": "https://github.com/FumeDev/scenewright#readme",
+  "bugs": {"url": "https://github.com/FumeDev/scenewright/issues"},
   "keywords": ["3d", "animation", "video", "wgpu", "agent-skills", "scenewright"],
   "os": ["darwin"],
   "cpu": ["arm64"],

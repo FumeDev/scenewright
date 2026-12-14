@@ -1,5 +1,7 @@
 # SceneWright
 
+[GitHub repository](https://github.com/FumeDev/scenewright) · [Agent guide](https://github.com/FumeDev/scenewright/blob/main/SW_AGENT_GUIDE.md) · [Report an issue](https://github.com/FumeDev/scenewright/issues)
+
 Create editable 3D scenes and animated films with a local GPU and a coding agent. This release includes the native CLI for **Apple Silicon Macs**, the TypeScript library, and the official skill with 28 worked example files.
 
 ## Install
@@ -27,7 +29,7 @@ Start a fresh session and ask “Use SceneWright to animate a bouncing ball, che
 
 For other agents, point them at `SKILL.md` inside the directory printed by `sw skill path`. The installer copies the skill and its references. To upgrade an existing copy, move it aside first. The installer never replaces an existing folder.
 
-## Shader studies in 0.0.2
+## Shader studies
 
 Search 1,000 offline animated studies and 263 reusable WGSL signatures. Run these commands to find previews, inspect functions and render a three-second sample.
 
