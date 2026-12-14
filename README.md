@@ -1,4 +1,4 @@
-# Scenewright (working name)
+# SceneWright
 
 A programmatic 3D engine for agents: a scene is a text document, changed by operations, drawn on the GPU.
 
@@ -101,6 +101,8 @@ What is not done is listed at the end of each section of [PLAN.md](PLAN.md).
 ## Try it
 
 ```bash
+git clone https://github.com/FumeDev/scenewright.git
+cd scenewright
 cargo build --release -p sw
 ```
 
@@ -186,3 +188,11 @@ cache, the override layer, package imports, and the live session over HTTP. Each
 ```bash
 ./target/release/sw test packages/banner
 ```
+
+## License
+
+SceneWright is licensed under the [Apache License 2.0](LICENSE).
+
+Bundled third-party materials retain their own licenses. See the shader studies’
+[MIT license](lib/studies/LICENSE), [credits](lib/studies/credit.md), and
+[third-party notices](lib/studies/THIRD_PARTY_NOTICES.md).

@@ -2,6 +2,7 @@
 name = "m0-spikes"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 publish = false
 rust-version = "1.93"
 

@@ -54,4 +54,4 @@ sw view study.scene.json --looks front,right,top,persp -o layout.png
 
 See `sw ops` for edits and `sw --help` for commands. Read the full manual at `$(sw skill path)/references/SW_AGENT_GUIDE.md`. Run TypeScript films with `sw render film.ts -o film.mp4`. Review scripts and external generators before running them.
 
-This package is distributed with the project's UNLICENSED designation. Third-party notices are included in THIRD_PARTY_NOTICES.txt.
+SceneWright is licensed under the [Apache License 2.0](LICENSE). See `THIRD_PARTY_NOTICES.txt` for dependencies and `lib/studies/` for shader licenses and credits.

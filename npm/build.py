@@ -16,7 +16,7 @@ def run(*args, cwd=source):
 # Unpack into a fresh workspace, reusing only compiled dependencies.
 with tempfile.TemporaryDirectory(dir=out) as tmp:
     src = Path(tmp)
-    archive = run('git','archive','HEAD','Cargo.toml','Cargo.lock','crates','lib','SW_AGENT_GUIDE.md','examples/studies.ts','examples/study-grid.ts','examples/scenes/study-finish.ops.ts',cwd=root)
+    archive = run('git','archive','HEAD','LICENSE','Cargo.toml','Cargo.lock','crates','lib','SW_AGENT_GUIDE.md','examples/studies.ts','examples/study-grid.ts','examples/scenes/study-finish.ops.ts',cwd=root)
     subprocess.run(['tar','-xf','-'], input=archive, cwd=src, check=True)
     main = src/'crates/sw/src/main.rs'
     # The npm launcher supplies SW_LIB. Omit the checkout-specific fallback.
@@ -26,6 +26,7 @@ with tempfile.TemporaryDirectory(dir=out) as tmp:
     metadata=json.loads(run('cargo','metadata','--locked','--filter-platform','aarch64-apple-darwin','--format-version','1',cwd=src))
     stage=src/'dist'
     stage.mkdir()
+    shutil.copy2(src/'LICENSE',stage/'LICENSE')
     for name in ['cli.cjs','package.json','README.md']:
         shutil.copy2(base/name,stage/name)
     shutil.copytree(base/'skills',stage/'skills',ignore=shutil.ignore_patterns('references'))

@@ -1,6 +1,7 @@
 {
   "name": "scenewright-workspace",
   "private": true,
+  "license": "Apache-2.0",
   "description": "Dev tooling only: the TypeScript checker used by `sw check`.",
   "devDependencies": {
     "@typescript/native-preview": "latest",

@@ -2,6 +2,7 @@
 name = "scenewright-web"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 publish = false
 rust-version = "1.93"
 description = "Scenewright in a browser: the engine compiled to WebAssembly, drawing to a canvas with WebGPU."

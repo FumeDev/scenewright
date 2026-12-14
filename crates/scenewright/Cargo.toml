@@ -2,6 +2,7 @@
 name = "scenewright"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 publish = false
 rust-version = "1.93"
 description = "Programmatic 3D engine for agents: scene documents, operations, GPU executor, perception."
