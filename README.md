@@ -15,6 +15,10 @@ transport), four labelled views in about a second.
 - [Named mesh edits](EDITMESH.md) · [Spectra, caustics and denoising](LIGHTPATH.md)
 - [Characters](CHARACTER.md) · [Physics](PHYSICS.md) · [Constraints, shots and fitting](DIRECTING.md)
 
+## Linux x64
+
+The [Linux bundle](tools/linux/README.md) runs on Debian 12 x64 with software Vulkan on CPU-only hosts. It includes the CLI, skill, standard library, type checker, fonts and video tools. Extract it and add `scenewright/bin` to PATH.
+
 ## Install with npm
 
 The [scenewright npm package](https://www.npmjs.com/package/scenewright) includes the native CLI,
@@ -100,6 +104,8 @@ sw view glass.scene.json --pathtrace --size 1920x1080 --samples 48 -o still.png
 
 | Study | What to change |
 | --- | --- |
+| [Growing dominoes](examples/scenes/chain.ops.ts) | Change the spacing or growth, then [verify impacts and inspect consecutive frames](SW_AGENT_GUIDE.md#falling-tiles-impacts-and-moving-shadows). |
+| [Surface samples](examples/scenes/surfaces.ops.ts) | Adjust physical grain size, panel spacing and roughness across eight finishes. |
 | [Polygon cage](examples/scenes/topology.ops.json) | Edit the control geometry and inspect the subdivided result. |
 | [Spatial queries](examples/scenes/spatial.ops.json) | Move a source and inspect the surfaces that sample it. |
 | [Glass](examples/scenes/glasshouse.ops.ts) | Change the absorption of a liquid or the thickness of the coating. Compare highlights in a scene-linear EXR. |

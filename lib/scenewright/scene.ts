@@ -125,6 +125,7 @@ export interface Part {
   cloth?: Cloth | null;
   skin?: import("scenewright/character").Skin;
   constraints?: Constraint[];
+  contacts?: {target:string; at:number; tolerance?:number}[];
   drivers?: {position?: Vector; rotation?: Vector; scale?: Expression; visible?: Scalar};
   definition?: string; params?: Record<string, unknown>; shape?: Shape;
   [key: string]: unknown;
@@ -162,3 +163,118 @@ export function program(...ops: (Operation | Operation[])[]): Operation[] {
   });
   return result;
 }
+
+export interface DominoOptions {
+  count: number; initialHeight: number; duration: number;
+  growth?: number; thicknessRatio?: number; widthRatio?: number; gapRatio?: number;
+  prefix?: string; start?: number; material?: string | object;
+  pivot?: "bottom-leading-edge"; motion?: "contact-constrained";
+}
+
+/** Metres, seconds. Kinematic +X cascade. Regenerate after changing dimensions. */
+export function dominoChain(options: DominoOptions): Operation[] {
+  const { count, initialHeight, duration, growth = 1, thicknessRatio = .12, widthRatio = .45,
+    gapRatio = .54, prefix = "domino", start = 0, material = "plastic",
+    pivot = "bottom-leading-edge", motion = "contact-constrained" } = options;
+  if (!Number.isInteger(count) || count < 2 || count > 128 || pivot !== "bottom-leading-edge" ||
+      motion !== "contact-constrained" || ![initialHeight,duration,growth,thicknessRatio,widthRatio,gapRatio,start].every(Number.isFinite) ||
+      !(initialHeight > 0 && duration > 0 && start >= 0 && growth >= 1 && thicknessRatio * growth < 1 &&
+        thicknessRatio > 0 && widthRatio > 0 && gapRatio > 0 && gapRatio < 1))
+    throw new RangeError("dominoChain needs 2–128 reachable tiles, growth >= 1, 0 < gapRatio < 1 and positive dimensions");
+  const time = (i:number) => start + duration * i / count;
+  const name = (i:number) => prefix + "/" + (i + 1);
+  let x = 0;
+  const tiles = Array.from({length:count}, (_,i) => {
+    const h = initialHeight * growth ** i, thickness = h * thicknessRatio;
+    if (i) x += h / growth * gapRatio + thickness;
+    return { x, h, thickness, keys: [] as [number,V3][] };
+  });
+  // Project the leading tip onto the next tile's rear face. Once struck, that
+  // face moves too, so solve backwards from the currently falling tile.
+  for (let i=0; i<count; ++i) {
+    const a = tiles[i], b = tiles[i+1];
+    const strike = b ? Math.asin((b.x-a.x-b.thickness)/a.h) : Math.PI/2;
+    function pose(u:number) {
+      const angles:number[] = [];
+      angles[i] = strike * u * (.68 + .32*u);
+      for (let j=i-1; j>=0; --j) {
+        const tile = tiles[j], next = tiles[j+1], angle = angles[j+1];
+        const d = next.x-tile.x, t = next.thickness;
+        const offset = d*Math.cos(angle)-t;
+        // At parallel faces the support changes from the falling tip to
+        // the receiver's lower rear corner against the previous front face.
+        const cornerX = d-t*Math.cos(angle), cornerY = t*Math.sin(angle);
+        if (Math.hypot(cornerX,cornerY)>tile.h) {
+          // Wide gaps can let the tip clear the bottom corner. Finish falling.
+          const release = Math.acos(Math.min(1,(d*d+t*t-tile.h*tile.h)/(2*d*t)));
+          const from = Math.atan2(d-t*Math.cos(release),t*Math.sin(release));
+          angles[j] = from + (Math.PI/2-from)*(angle-release)/(Math.PI/2-release);
+        } else {
+          angles[j] = offset>=0 ? angle + Math.asin(offset/tile.h) : Math.atan2(cornerX,cornerY);
+        }
+      }
+      return angles;
+    }
+    // Refine near changes of support. Linear interpolation must not produce a
+    // visible gap or penetration between exact poses, including at subframes.
+    function interval(lo:number, left:number[], hi:number, right:number[], depth:number) {
+      const mid = (lo+hi)/2, center = pose(mid);
+      if (depth<16 && (depth<4 || center.some((v,j)=>Math.abs(v-(left[j]+right[j])/2)>2e-5))) {
+        interval(lo,left,mid,center,depth+1);
+        interval(mid,center,hi,right,depth+1);
+      } else {
+        right.forEach((angle,j)=>tiles[j].keys.push([time(i+hi),[0,0,-angle*180/Math.PI]]));
+      }
+    }
+    a.keys.push([time(i),[0,0,0]]);
+    interval(0,pose(0),1,pose(1),0);
+  }
+  return tiles.flatMap(({x,h,thickness,keys}, i) => [
+    add(name(i), { position:[x,0,0], rotation:{keys}, check:false }),
+    add(name(i)+"/tile", { position:[-thickness/2,h/2,0], material,
+      shape:{kind:"box",size:[thickness,h,widthRatio*h]},
+      contacts: i+1<count ? [{target:name(i+1)+"/tile",at:time(i+1),tolerance:h*.0001}] : [] }),
+  ]);
+}
+
+export interface SurfaceOptions {
+  /** Metres per grain, and optional XZ panel spacing in metres. */
+  aggregateSize?: number; seams?: number; weathering?: number; roughness?: number;
+  color?: V3; detail?: "adaptive";
+}
+
+// Local-space, footprint-filtered fields. Coarse variation remains visible when
+// the aggregate, bump and directional grain become smaller than a pixel.
+function finish(color:V3, grain:number, rough:number, metal:number, relief:number, stretch:V3=[1,1,1], ground=false) {
+  return (o:SurfaceOptions={}) => {
+    const {aggregateSize=grain, roughness=rough, weathering=.24, seams=0, color:base=color} = o;
+    if (!(aggregateSize>0 && seams>=0 && roughness>=0 && roughness<=1 && weathering>=0 && weathering<=1))
+      throw new RangeError("expected positive aggregateSize, nonnegative seams and [0,1] roughness/weathering");
+    const scale = (n:number):Vector => ({mul:["position",stretch.map(v=>v/(aggregateSize*n)) as V3]});
+    const fine:Scalar = {noise:scale(1)};
+    const mottling:Scalar = {fbm:[scale(90),5]};
+    // Wide concrete and asphalt shots need independent variation beyond the
+    // aggregate. Keep the extra octaves off small manufactured finishes.
+    const patches:Scalar = {mix:[{noise:scale(2800)},{fbm:[scale(86000),4]},.55]};
+    const local:Scalar = {mix:[fine,mottling,.62]};
+    const tone:Scalar = ground ? {clamp:[{add:[local,{mul:[1.4,{sub:[patches,.5]}]}]},0,1]} : local;
+    const line = (axis:Scalar):Scalar => ({smoothstep:[.998,1,{cos:{mul:[axis,2*Math.PI/seams]}}]});
+    const joint:Scalar = seams ? {max:[line({x:"position"}),line({z:"position"})]} : 0;
+    const tint = (k:number) => base.map(v=>v*k) as V3;
+    return { metallic:metal, channels:{
+      color:{mix:[{mix:[tint(1-weathering),tint(1+weathering),tone]},tint(.35),joint]},
+      roughness:{mix:[Math.max(0,roughness-.09),Math.min(1,roughness+.09),tone]},
+      height:{mul:[aggregateSize*relief,{sub:[fine,{mul:[joint,3]}]}]},
+    }};
+  };
+}
+export const material = {
+  concrete:finish([.32,.31,.29],.003,.86,0,.09,[1,1,1],true),
+  asphalt:finish([.068,.072,.08],.007,.91,0,.16,[1,1,1],true),
+  brushedSteel:finish([.58,.61,.64],.0004,.32,.98,.025,[.025,1,1]),
+  paintedMetal:finish([.06,.21,.32],.001,.34,.15,.013),
+  rubber:finish([.024,.026,.028],.0007,.79,0,.045),
+  ceramic:finish([.81,.76,.65],.001,.21,0,.009),
+  wood:finish([.38,.16,.055],.003,.54,0,.04,[.04,1,1]),
+  fabric:finish([.14,.22,.29],.0012,.89,0,.18,[1,.35,1]),
+};

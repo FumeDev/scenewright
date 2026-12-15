@@ -20,6 +20,14 @@ Use this file on a computer with the current `sw` command installed. It includes
 | Inspect, render, debug, export or run a live session | [Rendering and delivery](#rendering-and-delivery) · [Live editing and exports](#live-editing-and-exports) |
 | Look up commands, flags and recovery steps | [Command index](#command-index) · [Troubleshooting](#troubleshooting) |
 
+### Fast feedback for agents
+
+- On Debian 12 x64, extract the Linux bundle and add its `scenewright/bin` directory to PATH. Keep the directory tree together. The launcher supplies the standard library, TypeScript compiler, FFmpeg, fonts and software Vulkan driver. Use `VK_DRIVER_FILES` to select a different driver.
+- Run `sw check FILE --strict --json`. Parse stdout even on failure. Version 1 includes `ok`, error and warning counts, type status, sampled frames, a render estimate when available and `diagnostics`. Group findings by `phase`. Use the optional `site` for location and read the message, notes and suggested fix before editing. Strict mode fails on warnings.
+- For a film, keep `sw serve film.ts --scale 0.5` running while editing. The server watches imports, reuses transpiled modules and evaluates a fresh graph. Force a refresh with `POST /api/reload`. Read `GET /api/state` for `modules.compiled`, `modules.reused`, `revision` and `builtRevision`. If the last two differ, fix the build before reviewing. Request `GET /api/frame?t=1&revision=N` with the successful revision to avoid mixing frames across edits.
+- Import `fixedStep`, `spring` and `alongPath` from `scenewright/std` for sampled simulations, damped motion and constant-speed travel. Use `linearGradient` or `pixelShader` for backgrounds and per-pixel expressions. Inspect each signature with `sw doc scenewright/std NAME`. See `examples/agent-kit.ts` in the Linux bundle or checkout.
+- Use `counter()` for changing numbers. For mutually exclusive text alternatives on one vector layer, set a common `readingGroup` so reading time follows the continuous label. Each visible value still gets layout checks. Give independent captions separate groups.
+
 ### Choose the authoring surface
 
 | Deliverable | Source of truth | How to change it |
@@ -29,7 +37,7 @@ Use this file on a computer with the current `sw` command installed. It includes
 | A composite, soundtrack, typography, animation drawn with GPU kernels or several scene documents | `film.ts` and its local imports | Default-export a video. Use `world()` to put an editable scene in it. |
 | Reusable programmatic object for a film | An element `.ts` file | Default-export an element, test the shape alone and then place it in the film. |
 
-**Use the installed command as the API reference.** This guide targets the capability set in Scenewright commit `a428d1f`. Some builds report the same version number across revisions. Check for the feature you need before depending on it.
+**Use the installed command as the API reference.** Some builds report the same version number across revisions. Check for the feature you need before depending on it.
 
 ```sh
 sw --version
@@ -1311,6 +1319,28 @@ Query `flow.at(i,t)`, `flow.active(i,t)` and `flow.stats` including `neighborPai
 
 Make success measurable before searching for a solution. Pick a metric, time interval, coordinate system and tolerance. Use conservative bounds for quick screening, surface visibility to diagnose occlusion, and rendered references when appearance matters. Check the result visually at full output size.
 
+### Falling tiles, impacts and moving shadows
+
+Start with named scene geometry when the story depends on one body moving another. Use a dynamic physics scene for free motion, bounce and friction. For art-directed impact times use `dominoChain` from `scenewright/scene`. It returns ordinary add operations for sharp boxes on leading-edge pivots. Keep the floor, tiles and lights in the same 3D scene so shadows respond to the changing pose. A screen-space dark patch under the original footprint will stay there after the tile moves.
+
+```sh
+sw examples search "falling domino physics"
+sw examples show chain.ops.ts > chain.ops.ts
+sw new chain.scene.json
+sw do chain.scene.json -f chain.ops.ts
+sw verify chain.scene.json --contacts
+sw inspect-motion chain.scene.json --around impact --index 1 --frames 7 -o strike.png
+sw inspect-motion chain.scene.json --around impact --index 5 --frames 7 -o late.png
+```
+
+The tracking example starts at 50 mm. For the 28-tile study set `count = 28`, `initialHeight = .005`, `growth = 1.5` and `duration = 18`. Use the same duration for render and chain. The optional `start` delays the first tile. A gap is measured from the leading pivot to the rear face of the next tile as a fraction of the current height. The next pivot is another full next-tile thickness beyond that face. At impact the tip reaches the rear face at an angle of asin(gap / height) from vertical. The generator samples the moving rear faces backwards through earlier neighbors, refining the keys where the supporting corner changes. Wide gaps can allow the preceding tile to clear the bottom corner and fall flat. This is kinematic animation. Regenerate it after changing spacing or dimensions. For a ball initiating a simulated cascade see `sw examples show dominoes.ops.json`.
+
+Declare an impact on any rigid sharp box with `contacts:[{target:"other/tile",at:0.5,tolerance:0.00001}]`. Times are seconds and tolerances are metres. Both `sw check` and `sw verify SCENE --contacts` test scheduled instants, including between frames. The latter prints JSON and fails on an empty schedule, separation or penetration outside tolerance. The angle suggestion assumes a +X fall and an upright receiver. For a sustained contact, bound `contactGap` above and below over a `during` interval in a verification spec. These tests use undeformed box geometry. They cannot establish visible contact through the camera, detect every collision between samples, or check lighting.
+
+Inspect the PNG at full size. The top row shows successive output frames and the bottom enlarges the impact area. Check the last upright frame, the first moving frame, the tip-to-face gap and the change in shadow length and direction. Inspect early, middle and late strikes at different scales. For an unscheduled action or film, use `--around 1.25` for a center crop at that time.
+
+For the floor, try a box with `material:material.concrete({aggregateSize:.003,weathering:.4,seams:3,roughness:.86,detail:"adaptive"})`. Import `material` from `scenewright/scene`. Grain and optional XZ panel spacing use local metres. Color is linear RGB. The fields filter fine grain by pixel footprint and vary height, roughness and tint. Match aggregate size to the surface, keep large joints visible in wide shots and inspect a close crop for shimmer. Run `sw examples show surfaces.ops.ts` for all eight finishes.
+
 ### Verify a timed requirement
 
 **File `study.verify.json`** — Use the unchanged `study.scene.json`. Test the resting height, full framing and visibility around the middle of the move.
@@ -1339,6 +1369,7 @@ Look for `passed:true`, low and high measurements, `worstError` and `worstAt`. A
 |---|---|
 | `x`, `y`, `z` | Origin position in world meters |
 | `distance` | Origin separation to a named `target` |
+| `contactGap` | Largest signed separating projection of two oriented sharp box leaves, in metres. Positive gives a lower bound on diagonal separation, zero means touch and negative means penetration. |
 | `clearance` | Signed distance between subtree world axis-aligned bounds. Negative indicates overlapping proxy boxes. |
 | `speed`, `acceleration` | Magnitudes from finite differences in m/s and m/s² |
 | `screenX`, `screenY` | Projected bounds center or group origin. Edges are −1 and +1 with Y up. |

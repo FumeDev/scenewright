@@ -217,6 +217,8 @@ pub struct ItemState {
     pub color: [f64; 4],
     /// False if the item (or a group around it) opted out of layout checks.
     pub lint: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reading_group: Option<String>,
     pub site: Option<Site>,
 }
 
@@ -429,6 +431,7 @@ impl Prepared {
             font_px,
             color: [c[0], c[1], c[2], c.get(3).copied().unwrap_or(1.0)],
             lint,
+            reading_group: x.reading_group.clone(),
             site: item.stack().first().cloned(),
         });
         if let (Kind::Group(children), VectorItem::Group { items, .. }) = (&self.kind, item) {

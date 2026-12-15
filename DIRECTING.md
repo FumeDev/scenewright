@@ -76,6 +76,7 @@ A [spec](examples/scenes/rig.verify.json) contains `rules`, `references` or both
 | --- | --- |
 | x, y, z | Object origin in world meters |
 | distance | Origin-to-origin distance to `target` |
+| contactGap | Signed separating projection against `target` for two oriented sharp boxes, in metres. Bound both sides of zero to test contact. For scheduled impacts use [sw verify --contacts](SW_AGENT_GUIDE.md#falling-tiles-impacts-and-moving-shadows). |
 | clearance | Signed separation of the two subtree world axis-aligned boxes. Negative means overlapping proxy boxes. |
 | speed, acceleration | Finite differences of world position in m/s or m/s². Near an endpoint the stencil shifts inward. |
 | screenX, screenY | Projected center of bounds or the empty group's origin. The edges are −1 and +1 with Y up. |

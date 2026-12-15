@@ -74,6 +74,7 @@ add       {"op":"add", "path":"table/top", "shape":{"kind":"box","size":[1.6,0.0
             instances  [{"pos":[0,0,0],"scale":1,"yaw":30,"tint":[1,0.8,0.6]}] or
                        {"surface":{"kind":"plane","size":[10,10]},"count":1000,"seed":42,"spacing":0.1,"scale":[0.8,1.2]}
                        {"curve":{"points":[[-1,0,0],[0,0,1],[1,0,0]],"interpolation":"cubic"},"count":24,"jitter":0.1}
+            contacts [{"target":"next/tile","at":0.5,"tolerance":0.00001}] sharp box impacts in seconds/metres, checked by sw verify --contacts
             constraints [{"kind":"follow","target":"handle","offset":[0,0.04,0],"weight":1,"during":[0,2]}]
                         follow · aim · copyRotation · distance · limit · limitRotation · twoBone · path · roll
             deform      {kind:"morph",targets:{smile:{weight:1,deltas:[[3,[0,0.01,0]]]}}} or {kind:"cache",rate:24,frames:[…]}
@@ -383,6 +384,7 @@ impl Batch {
         };
         for obj in self.scene.objects.values_mut() {
             for c in &mut obj.constraints { c.rewrite(&fix); }
+            for c in &mut obj.contacts { fix(&mut c.target); }
             if let Some(c) = &mut obj.cloth { c.rewrite(&fix); }
             if let Some(p) = &mut obj.place {
                 p.on.iter_mut().for_each(&fix);
@@ -683,6 +685,9 @@ impl Batch {
                         if let Some(c) = &mut copy.cloth {
                             c.rewrite(|p| if within(p, &path) { *p = format!("{name}{}", &p[path.len()..]); });
                         }
+                        for c in &mut copy.contacts {
+                            if within(&c.target, &path) { c.target = format!("{name}{}", &c.target[path.len()..]); }
+                        }
                         for c in &mut copy.constraints {
                             c.rewrite(|target| {
                                 if within(target, &path) {
@@ -975,6 +980,7 @@ pub fn apply(scene: &Scene, ops: &[Value]) -> Result<Applied> {
     };
     for obj in batch.scene.objects.values_mut() {
         for c in &mut obj.constraints { c.rewrite(tidy); }
+        for c in &mut obj.contacts { tidy(&mut c.target); }
         if let Some(c) = &mut obj.cloth { c.rewrite(tidy); }
         if let Some(p) = &mut obj.place {
             p.on.iter_mut().for_each(tidy);

@@ -22,6 +22,7 @@ pub mod textures;
 pub mod micromesh;
 pub mod sequence;
 pub mod verify;
+pub mod contact;
 mod drivers;
 pub mod eval;
 pub mod field;
@@ -162,6 +163,8 @@ pub struct Object {
     /// Ordered, persistent world-space kinematic relationships.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<constraint::Constraint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<contact::Contact>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub drivers: BTreeMap<String, serde_json::Value>,
     #[serde(skip)]
@@ -950,6 +953,7 @@ impl Scene {
                 }
             }
             self.validate_object(path, obj)?;
+            for c in &obj.contacts { c.validate(self, path)?; }
         }
         for (name, m) in &self.materials {
             if MATERIAL_PRESETS.contains(&name.as_str()) {

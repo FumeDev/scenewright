@@ -98,6 +98,7 @@ pub fn overrides_file(script: &Path) -> PathBuf {
 }
 
 /// A call expression in a user's TypeScript file.
+#[derive(Clone)]
 struct CallSite {
     callee: String,
     start_line: u32,
@@ -107,6 +108,7 @@ struct CallSite {
     template_line: Option<u32>,
 }
 
+#[derive(Clone)]
 pub struct SourceInfo {
     /// The modules this one really imports or re-exports (after types are gone), as written.
     pub imports: Vec<String>,
@@ -247,8 +249,15 @@ impl SourceInfo {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod preview;
+#[cfg(not(target_arch = "wasm32"))]
+pub use preview::PreviewCompiler;
+
 #[derive(Default)]
 struct State {
+    #[cfg(not(target_arch = "wasm32"))]
+    preview: Option<PreviewCompiler>,
     /// Directory of the main script; module names are relative to it.
     root: PathBuf,
     sources: HashMap<String, SourceInfo>,
@@ -339,6 +348,7 @@ impl Loader for Modules {
             None => {
                 let root = self.0.borrow().root.clone();
                 let path = root.join(name);
+                if let Some(c) = &self.0.borrow().preview { c.watch(normalize(&path)); }
                 self.0.borrow_mut().touched.push(normalize(&path));
                 let src = std::fs::read_to_string(&path)
                     .map_err(|e| rquickjs::Error::new_loading_message(name, format!("cannot read {}: {e}", path.display())))?;
@@ -346,7 +356,8 @@ impl Loader for Modules {
             }
         };
         let file_name = if is_lib(name) { format!("{name}.ts") } else { name.to_string() };
-        match strip_types(&file_name, &display, &source) {
+        let compiler = self.0.borrow().preview.clone();
+        match preview::compile(compiler.as_ref(), &file_name, &display, &source) {
             Ok((js, info)) => {
                 self.0.borrow_mut().sources.insert(name.to_string(), info);
                 Module::declare(ctx.clone(), name, js)
@@ -704,7 +715,7 @@ pub fn run_script(path: &Path, fonts: &mut Fonts) -> Result<ScriptOutput> {
             return Ok(out);
         }
     }
-    let out = run_script_now(path, fonts)?;
+    let out = run_script_now(path, fonts, None)?;
     if let (true, Some(key)) = (cached, &key) {
         cache_store(key, &out);
     }
@@ -819,17 +830,17 @@ fn cache_store(key: &Path, out: &ScriptOutput) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_operations(path: &Path) -> Result<serde_json::Value> {
-    let (ops, _, _, _, _) = run_module(path, &mut Fonts::new(), true)?;
+    let (ops, _, _, _, _) = run_module(path, &mut Fonts::new(), true, None)?;
     anyhow::ensure!(ops.is_array(), "a scene program must default-export an array of operations");
     Ok(ops)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_module(path:&Path, fonts:&mut Fonts, operations:bool) -> Result<(serde_json::Value,State,PathBuf,PathBuf,f64)> {
+fn run_module(path:&Path, fonts:&mut Fonts, operations:bool, preview:Option<PreviewCompiler>) -> Result<(serde_json::Value,State,PathBuf,PathBuf,f64)> {
     let path = path.canonicalize().with_context(|| format!("script not found: {}", path.display()))?;
     let root = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let main = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow!("bad script path"))?.to_string();
-    let state = Rc::new(RefCell::new(State { root: root.clone(), ..Default::default() }));
+    let state = Rc::new(RefCell::new(State { root: root.clone(), preview, ..Default::default() }));
     let shared_fonts = Rc::new(RefCell::new(std::mem::take(fonts)));
     // The override layer, if the script has one: handed to the library as JSON text.
     let layer_file = overrides_file(&path);
@@ -1074,7 +1085,7 @@ fn run_module(path:&Path, fonts:&mut Fonts, operations:bool) -> Result<(serde_js
             ctx.globals().set("__sw", host)?;
 
             let main_src = std::fs::read_to_string(&path)?;
-            let (js, info) = strip_types(&main, &display_path(&root, &main), &main_src).map_err(Failure::one)?;
+            let (js, info) = preview::compile(state.borrow().preview.as_ref(), &main, &display_path(&root, &main), &main_src).map_err(Failure::one)?;
             state.borrow_mut().sources.insert(main.clone(), info);
 
             let run = || -> rquickjs::Result<String> {
@@ -1158,8 +1169,8 @@ fn run_module(path:&Path, fonts:&mut Fonts, operations:bool) -> Result<(serde_js
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_script_now(path: &Path, fonts: &mut Fonts) -> Result<ScriptOutput> {
-    let (mut json, st, path, layer_file, run_ms) = run_module(path, fonts, false)?;
+fn run_script_now(path: &Path, fonts: &mut Fonts, preview: Option<PreviewCompiler>) -> Result<ScriptOutput> {
+    let (mut json, st, path, layer_file, run_ms) = run_module(path, fonts, false, preview)?;
     map_provenance(&mut json, &st.sources);
     let graph: Graph = serde_json::from_value(json.clone()).map_err(|e| {
         Failure::one(

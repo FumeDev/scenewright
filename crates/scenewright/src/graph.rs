@@ -743,6 +743,8 @@ pub struct Xform {
     /// Whether layout checks apply to this item (false for deliberately fleeting things).
     #[serde(default = "yes")]
     pub lint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_group: Option<String>,
     /// Pin the item to a 3D object: `at` is replaced, every frame, by a point on the object's
     /// box as it appears on screen. Top-level items only.
     #[serde(default)]

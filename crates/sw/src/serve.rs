@@ -30,7 +30,7 @@ use anyhow::{Context, Result};
 use scenewright::diag::Failure;
 use scenewright::exec::{Engine, Program};
 use scenewright::perceive::capture;
-use scenewright::script::{overrides_file, run_script};
+use scenewright::script::{overrides_file, PreviewCompiler};
 use serde_json::{json, Value};
 
 const VIEWPORT: &str = include_str!("viewport.html");
@@ -64,6 +64,8 @@ enum Job {
 
 /// The session: one script, compiled, with everything needed to answer questions about it.
 struct Live {
+    compiler: PreviewCompiler,
+    built_revision: Option<u64>,
     engine: Engine,
     script: PathBuf,
     scale: f64,
@@ -102,7 +104,7 @@ impl Live {
         };
         let stamp = |f: &PathBuf| before.iter().find(|b| &b.0 == f).map(|b| b.1).unwrap_or_else(|| modified(f));
         let built = (|| -> Result<(Program, Vec<PathBuf>, Vec<String>, usize)> {
-            let out = run_script(&self.script, &mut self.engine.fonts)?;
+            let out = self.compiler.build(&self.script, &mut self.engine.fonts)?;
             let roots = scenewright::stage3d::id_nodes(&out.graph);
             let mut program = Program::compile_with_roots(&mut self.engine, out.graph, self.scale, &roots)?;
             // Going back in time should not replay a simulation from its start.
@@ -115,6 +117,7 @@ impl Live {
             Ok((program, files, logs, applied)) => {
                 self.warnings = program.warnings.iter().map(|w| w.to_string()).collect();
                 self.program = Some(program);
+                self.built_revision = Some(self.revision);
                 self.error = None;
                 self.logs = logs;
                 self.overrides_applied = applied;
@@ -126,7 +129,13 @@ impl Live {
                     None => format!("error: {e:#}"),
                 });
                 // Keep watching what the last good build used, so a fix is picked up.
-                *self.watched.lock().unwrap() = before.clone();
+                let mut files = before.clone();
+                for path in self.compiler.dependencies() {
+                    if !files.iter().any(|(f,_)| f == &path) {
+                        files.push((path.clone(), modified(&path)));
+                    }
+                }
+                *self.watched.lock().unwrap() = files;
             }
         }
         self.rebuild_asked.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -139,6 +148,10 @@ impl Live {
     }
 
     fn frame_of(&self, q: &BTreeMap<String, String>) -> Result<u32> {
+        if let Some(revision) = q.get("revision") {
+            let n = revision.parse::<u64>().context("revision must be a whole number")?;
+            anyhow::ensure!(self.built_revision == Some(n), "revision {n} is not available. Check /api/state");
+        }
         let program = self.program.as_ref().context("the script has not built yet")?;
         let total = program.graph.frame_count();
         let f = match (q.get("frame"), q.get("t")) {
@@ -158,6 +171,8 @@ impl Live {
             "warnings": self.warnings,
             "logs": self.logs,
             "reloadMs": self.reload_ms,
+            "builtRevision": self.built_revision,
+            "modules": {"reused": self.compiler.stats().0,"compiled": self.compiler.stats().1},
             "reuse": {"kernelHits": self.engine.reuse_stats().0, "bufferHits": self.engine.reuse_stats().1, "bytes": self.engine.reuse_stats().2},
             "scale": self.scale,
             "overridesApplied": self.overrides_applied,
@@ -190,6 +205,10 @@ impl Live {
         let answer = (|| -> Result<Response> {
             match (r.method.as_str(), r.path.as_str()) {
                 ("GET", "/") => Ok(Response { status: 200, kind: "text/html; charset=utf-8", body: VIEWPORT.as_bytes().to_vec() }),
+                ("POST", "/api/reload") => {
+                    self.reload();
+                    Ok(Response::json(self.state()))
+                }
                 ("GET", "/api/state") => Ok(Response::json(self.state())),
                 ("GET", "/api/frame") => {
                     let f = self.frame_of(&r.query)?;
@@ -439,6 +458,8 @@ pub fn serve(common: &crate::Common, port: u16) -> Result<()> {
     let rebuild_asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let subscribers: Arc<Mutex<Vec<Sender<String>>>> = Arc::default();
     let mut live = Live {
+        compiler: PreviewCompiler::default(),
+        built_revision: None,
         engine,
         script,
         scale: common.scale,

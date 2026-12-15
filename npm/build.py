@@ -16,7 +16,7 @@ def run(*args, cwd=source):
 # Unpack into a fresh workspace, reusing only compiled dependencies.
 with tempfile.TemporaryDirectory(dir=out) as tmp:
     src = Path(tmp)
-    archive = run('git','archive','HEAD','LICENSE','Cargo.toml','Cargo.lock','crates','lib','SW_AGENT_GUIDE.md','examples/studies.ts','examples/study-grid.ts','examples/scenes/study-finish.ops.ts',cwd=root)
+    archive = run('git','archive','HEAD','LICENSE','Cargo.toml','Cargo.lock','crates','lib','SW_AGENT_GUIDE.md','examples/first.ts','examples/agent-kit.ts','examples/scenes/chain.ops.ts','examples/scenes/surfaces.ops.ts','examples/scenes/dominoes.ops.json','examples/scenes/motion.ops.ts','examples/studies.ts','examples/study-grid.ts','examples/scenes/study-finish.ops.ts',cwd=root)
     subprocess.run(['tar','-xf','-'], input=archive, cwd=src, check=True)
     main = src/'crates/sw/src/main.rs'
     # The npm launcher supplies SW_LIB. Omit the checkout-specific fallback.

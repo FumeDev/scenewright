@@ -275,11 +275,18 @@ pub fn ops_cmd() {
 }
 
 /// The scene's own checks, printed the way `sw check` prints the rest. Returns (errors, warnings).
-pub fn check_scene(file: &Path) -> Result<usize> {
+pub fn check_scene(file: &Path, report: &mut crate::check_report::Report) -> Result<usize> {
     let scene = load(file)?;
     let resolved = resolve(&scene)?;
+    for impact in scenewright::scene::contact::impacts(&scene, &resolved)? {
+        anyhow::ensure!(impact.passed, "contact {} → {} at {}s: gap {} m exceeds ±{} m, {}. Run sw verify {} --contacts", impact.path,impact.target,impact.at,impact.gap_meters,impact.tolerance,impact.diagnosis,file.display());
+    }
     let found = issues(&scene, &resolved);
     let warnings = found.iter().filter(|i| i.level == "warning").count();
+    for issue in found.iter().filter(|i| i.level == "warning") {
+        report.add(&scenewright::diag::Diagnostic::warning(format!("{}: {}",issue.about,issue.message)));
+    }
+    if report.json { return Ok(warnings); }
     println!("scene     ok — {} objects, {} cameras{}", scene.objects.len(), scene.cameras.len(), if warnings > 0 { format!(", {warnings} placement warning(s):") } else { String::new() });
     print!("{}", scenewright::scene::report::issue_lines(&found.into_iter().filter(|i| i.level == "warning").collect::<Vec<_>>()));
     Ok(warnings)

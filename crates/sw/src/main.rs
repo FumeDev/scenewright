@@ -43,10 +43,13 @@ use scenewright::sink::{Present, Quality, VideoSink};
 
 mod scene_cmd;
 mod objective;
+mod motion;
+mod examples;
 mod image_error;
 mod exr;
 mod query;
 mod explain;
+mod check_report;
 mod serve;
 
 #[derive(Parser)]
@@ -272,7 +275,20 @@ enum Cmd {
     /// Measure timed spatial, motion, framing and image constraints. Exit nonzero on violations.
     Verify {
         file: PathBuf,
-        #[arg(short = 'f', long)] spec: PathBuf,
+        #[arg(short='f',long,required_unless_present="contacts")] spec: Option<PathBuf>,
+        /// Measure all scheduled rigid box contacts as JSON.
+        #[arg(long,conflicts_with="spec")] contacts: bool,
+    },
+    /// Search and extract runnable offline examples.
+    Examples { #[command(subcommand)] action: examples::Action },
+    /// Consecutive frames and enlarged details around a scheduled impact or time in seconds.
+    InspectMotion {
+        #[command(flatten)] common: Common,
+        #[arg(long,default_value="impact")] around:String,
+        /// One-based impact number, in chronological order.
+        #[arg(long,default_value_t=1)] index:usize,
+        #[arg(long,default_value_t=7)] frames:u32,
+        #[arg(short,long,default_value="motion.png")] out:String,
     },
     /// Optimize numeric parameters in a proposed batch without modifying the source scene
     Fit {
@@ -441,6 +457,9 @@ enum Cmd {
     Check {
         #[command(flatten)]
         common: Common,
+        /// Emit one JSON report with source sites, suggestions and sample statistics
+        #[arg(long)]
+        json: bool,
         /// Skip the TypeScript type check
         #[arg(long)]
         no_types: bool,
@@ -1793,62 +1812,74 @@ fn doc(module: &str, filter: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn check(common: &Common, no_types: bool, strict: bool) -> Result<()> {
+fn check(common: &Common, no_types: bool, strict: bool, report: &mut check_report::Report) -> Result<()> {
+    macro_rules! progress {
+        ($($arg:tt)*) => { if !report.json { std::println!($($arg)*); } };
+    }
+    report.phase = "scene";
     let mut failed = false;
     let mut type_errors = 0;
     // A scene file: its own checks first (placement, sizes, cameras), then what its picture shows.
     let scene_warnings = match &common.scene {
-        Some(scene) => scene_cmd::check_scene(scene)?,
+        Some(scene) => scene_cmd::check_scene(scene, report)?,
         None => 0,
     };
     if !no_types && common.scene.is_none() {
+        report.phase = "types";
         match type_check(&common.script)? {
-            Some((true, _, ms)) => println!("types     ok ({ms:.0} ms)"),
+            Some((true, _, ms)) => { report.types = "ok"; progress!("types     ok ({ms:.0} ms)"); }
             Some((false, text, _)) => {
-                println!("types     FAILED\n{text}\n");
+                report.types = "failed";
+                report.typescript(&text);
+                progress!("types     FAILED\n{text}\n");
                 type_errors = text.lines().filter(|l| l.contains("error TS")).count().max(1);
                 failed = true;
             }
-            None => println!("types     skipped (no tsgo/tsc found; `npm i -D @typescript/native-preview` enables it)"),
+            None => { report.types = "unavailable"; progress!("types     skipped (no tsgo/tsc found; `npm i -D @typescript/native-preview` enables it)"); }
         }
     }
 
     if common.scene.is_none() && common.script.to_string_lossy().ends_with(".ops.ts") {
+        report.phase = if failed { "summary" } else { "operations" };
         anyhow::ensure!(!failed, "scene program has {type_errors} type error(s)");
         let ops = scenewright::script::run_operations(&common.script)?;
         let batch = ops.as_array().context("expected a scene operation array")?;
         let built = scenewright::scene::ops::apply(&Default::default(), batch)
             .context("checking a complete build against an empty scene. For a partial batch use sw do FILE --dry-run -f BATCH")?;
-        println!("program   ok — {} operations, {} resolved objects. Use sw check on the saved scene to check rendering.", batch.len(), built.scene.objects.len());
+        progress!("program   ok — {} operations, {} resolved objects. Use sw check on the saved scene to check rendering.", batch.len(), built.scene.objects.len());
         return Ok(());
     }
 
+    report.phase = "device";
     let mut engine = engine_for(common, Some(4))?;
+    report.phase = "script";
     let out = match load(&common.script, &mut engine) {
         Ok(o) => o,
         Err(e) => {
-            println!("script    FAILED");
+            progress!("script    FAILED");
             return Err(e);
         }
     };
-    println!("script    ok ({:.0} ms) — {} nodes, {}x{} @ {} fps, {:.2}s", out.timings.run_ms, out.graph.nodes.len(), out.graph.size[0], out.graph.size[1], out.graph.fps, out.graph.duration);
+    progress!("script    ok ({:.0} ms) — {} nodes, {}x{} @ {} fps, {:.2}s", out.timings.run_ms, out.graph.nodes.len(), out.graph.size[0], out.graph.size[1], out.graph.fps, out.graph.duration);
     let t = Instant::now();
     let id_roots = scenewright::stage3d::id_nodes(&out.graph);
+    report.phase = "kernels";
     let mut program = match Program::compile_with_roots(&mut engine, out.graph, 0.25, &id_roots) {
         Ok(p) => p,
         Err(e) => {
-            println!("kernels   FAILED");
+            progress!("kernels   FAILED");
             return Err(e);
         }
     };
-    println!("kernels   ok ({:.0} ms) — {} active nodes", t.elapsed().as_secs_f64() * 1e3, program.active_nodes().len());
+    progress!("kernels   ok ({:.0} ms) — {} active nodes", t.elapsed().as_secs_f64() * 1e3, program.active_nodes().len());
 
+    report.phase = "frames";
     // Sample frames across the timeline at quarter resolution and look at the numbers.
     let total = program.graph.frame_count();
     let mut samples: Vec<u32> = (0..8).map(|k| ((total - 1) as f64 * k as f64 / 7.0).round() as u32).collect();
     samples.dedup();
-    println!("frames    sampled at quarter resolution:");
-    println!("          {:>7} {:>10} {:>9} {:>7} {:>7} {:>10} {:>8}", "t", "brightness", "contrast", "black", "white", "over-range", "nan/inf");
+    progress!("frames    sampled at quarter resolution:");
+    progress!("          {:>7} {:>10} {:>9} {:>7} {:>7} {:>10} {:>8}", "t", "brightness", "contrast", "black", "white", "over-range", "nan/inf");
     let mut problems: Vec<Diagnostic> = Vec::new();
     let mut all_black = true;
     let (mut nan_times, mut over_times): (Vec<f64>, Vec<(f64, f32)>) = (vec![], vec![]);
@@ -1863,7 +1894,8 @@ fn check(common: &Common, no_types: bool, strict: bool) -> Result<()> {
         frame_seconds.push(started.elapsed().as_secs_f64());
         let st = stats(&cap, None)?;
         let t = f as f64 / program.fps();
-        println!("          {:>6.2}s {:>10.3} {:>9.3} {:>6.0}% {:>6.0}% {:>9.1}% {:>7.1}%", t, st.brightness, st.contrast, st.black * 100.0, st.white * 100.0, st.over_range * 100.0, st.nan_or_inf * 100.0);
+        if report.json { report.samples.push(serde_json::json!({"time": t,"stats":st})); }
+        progress!("          {:>6.2}s {:>10.3} {:>9.3} {:>6.0}% {:>6.0}% {:>9.1}% {:>7.1}%", t, st.brightness, st.contrast, st.black * 100.0, st.white * 100.0, st.over_range * 100.0, st.nan_or_inf * 100.0);
         all_black &= st.black > 0.995;
         if st.white > 0.15 {
             white_times.push((t, st.white));
@@ -2011,10 +2043,11 @@ fn check(common: &Common, no_types: bool, strict: bool) -> Result<()> {
             let per_frame = traced * grow + passes_only * (full as f64 / probed.max(1) as f64);
             let _ = taken;
             let whole = per_frame * total as f64;
+            report.estimate = Some(whole);
             let span = |s: f64| if s >= 5400.0 { format!("{:.1} hours", s / 3600.0) } else if s >= 90.0 { format!("{:.0} min", s / 60.0) } else { format!("{s:.0} s") };
             // (Say which quality this is: a fast-mode draft is many times quicker than final.)
             let quality = if program.graph.nodes.iter().any(|n| n.id.ends_with(".resolved")) { " in fast mode" } else if program.graph.nodes.iter().any(|n| n.id.ends_with(".samples-a")) { " in final quality (`--fast` is many times quicker for drafts)" } else { "" };
-            println!("render    about {} per frame as configured{quality} — about {} for the whole video (a rough estimate from small test frames; expect ±50%)", if per_frame >= 1.0 { format!("{per_frame:.0} s") } else { format!("{:.1} s", per_frame) }, span(whole));
+            progress!("render    about {} per frame as configured{quality} — about {} for the whole video (a rough estimate from small test frames; expect ±50%)", if per_frame >= 1.0 { format!("{per_frame:.0} s") } else { format!("{:.1} s", per_frame) }, span(whole));
             if whole > 20.0 * 60.0 {
                 problems.push(
                     Diagnostic::warning(format!("rendering this video will take about {}", span(whole))).note(
@@ -2027,14 +2060,16 @@ fn check(common: &Common, no_types: bool, strict: bool) -> Result<()> {
 
     // Layout: text cut off, overlapping, too small, too brief, or hard to read against the picture.
     let contrast_frames: Vec<u32> = (1..=6).map(|k| ((total - 1) as f64 * k as f64 / 7.0).round() as u32).collect();
+    report.advance(&problems, "layout");
     let layout = scenewright::lint::lint_layout(&mut engine, &mut program, &contrast_frames)?;
     if program.vector_nodes().is_empty() {
-        println!("layout    no text or shapes");
+        progress!("layout    no text or shapes");
     } else {
-        println!("layout    {} — text checked for cut-off, overlap, size, contrast and reading time", if layout.is_empty() { "ok".to_string() } else { format!("{} finding(s)", layout.len()) });
+        progress!("layout    {} — text checked for cut-off, overlap, size, contrast and reading time", if layout.is_empty() { "ok".to_string() } else { format!("{} finding(s)", layout.len()) });
     }
     problems.extend(layout);
 
+    report.advance(&problems, "3d");
     // 3D: objects out of view, hidden, tiny, cut off, sunk, floating or intersecting.
     if !program.graph.stages.is_empty() {
         let mut frames3d: Vec<u32> = (0..6).map(|k| ((total - 1) as f64 * k as f64 / 5.0).round() as u32).collect();
@@ -2050,15 +2085,17 @@ fn check(common: &Common, no_types: bool, strict: bool) -> Result<()> {
         frames3d.dedup();
         let found = scenewright::stage3d::lint_stages(&mut engine, &mut program, &frames3d)?;
         let objects: usize = program.graph.stages.iter().map(|s| s.objects.len()).sum();
-        println!("3d        {} — {objects} object(s) checked for visibility, framing and floor contact", if found.is_empty() { "ok".to_string() } else { format!("{} finding(s)", found.len()) });
+        progress!("3d        {} — {objects} object(s) checked for visibility, framing and floor contact", if found.is_empty() { "ok".to_string() } else { format!("{} finding(s)", found.len()) });
         problems.extend(found);
         // Motion: every frame, not samples — what only shows in playback.
         let started = std::time::Instant::now();
+        report.advance(&problems, "motion");
         let (found, _) = scenewright::stage3d::motion_findings(&program.graph);
-        println!("motion    {} — every frame ({total}) checked for objects passing through each other, jumps and camera rushes ({} ms)", if found.is_empty() { "ok".to_string() } else { format!("{} finding(s)", found.len()) }, started.elapsed().as_millis());
+        progress!("motion    {} — every frame ({total}) checked for objects passing through each other, jumps and camera rushes ({} ms)", if found.is_empty() { "ok".to_string() } else { format!("{} finding(s)", found.len()) }, started.elapsed().as_millis());
         problems.extend(found);
     }
 
+    report.advance(&problems, "elements");
     // Elements: each copy against what its element promised.
     if !program.graph.elements.is_empty() {
         let found: Vec<Diagnostic> = program
@@ -2076,7 +2113,7 @@ fn check(common: &Common, no_types: bool, strict: bool) -> Result<()> {
             })
             .collect();
         let names: std::collections::BTreeSet<&str> = program.graph.elements.iter().map(|e| e.name.as_str()).collect();
-        println!(
+        progress!(
             "elements  {} — {} copies of {}: size, resting on the floor, centered",
             if found.is_empty() { "ok".to_string() } else { format!("{} finding(s)", found.len()) },
             program.graph.elements.len(),
@@ -2089,16 +2126,17 @@ fn check(common: &Common, no_types: bool, strict: bool) -> Result<()> {
             let copies: Vec<_> = program.graph.elements.iter().filter(|e| e.name == *name).collect();
             let e = copies[0];
             let same = copies.iter().all(|c| c.actual.iter().zip(&e.actual).all(|(a, b)| (a - b).abs() < 1e-4));
-            println!("            {name:<w$}  declared {}, built {}{}", size(&e.declared), size(&e.actual), if same { String::new() } else { " (copies differ: their options change the size)".into() });
+            progress!("            {name:<w$}  declared {}, built {}{}", size(&e.declared), size(&e.actual), if same { String::new() } else { " (copies differ: their options change the size)".into() });
         }
         problems.extend(found);
     }
 
+    report.advance(&problems, "audio");
     // Sound.
     if !program.graph.audio.is_empty() {
         let mix = scenewright::media::mix(&program.graph.audio, program.graph.duration)?;
         let st = scenewright::media::audio_stats(&mix);
-        println!("audio     {} track(s), peak {:.1} dB, average {:.1} dB", mix.tracks.len(), st.peak_db, st.rms_db);
+        progress!("audio     {} track(s), peak {:.1} dB, average {:.1} dB", mix.tracks.len(), st.peak_db, st.rms_db);
         if st.clipped > 0.001 {
             problems.push(Diagnostic::warning(format!("the soundtrack clips ({:.1}% of samples above full scale)", st.clipped * 100.0)).note("lower `volume` on the loudest tracks; `sw audio` shows each track's peak"));
         }
@@ -2111,14 +2149,17 @@ fn check(common: &Common, no_types: bool, strict: bool) -> Result<()> {
             );
         }
     }
+    report.advance(&problems, "kernels");
     for w in &program.warnings {
-        print!("{w}");
+        report.add(w);
+        if !report.json { print!("{w}"); }
     }
     let errors = problems.iter().filter(|d| d.severity == scenewright::diag::Severity::Error).count();
     for p in &problems {
-        print!("{p}");
+        if !report.json { print!("{p}"); }
     }
     let warnings = problems.len() - errors + program.warnings.len() + scene_warnings;
+    report.phase = "summary";
     if failed || errors > 0 {
         let errors = errors + type_errors;
         anyhow::bail!("check failed: {errors} error(s), {warnings} warning(s)");
@@ -2127,9 +2168,9 @@ fn check(common: &Common, no_types: bool, strict: bool) -> Result<()> {
         if strict {
             anyhow::bail!("check failed: {warnings} warning(s) (--strict)");
         }
-        println!("ok, but with {warnings} warning(s) above — each one is something a viewer would notice");
+        progress!("ok, but with {warnings} warning(s) above — each one is something a viewer would notice");
     } else {
-        println!("ok — no warnings");
+        progress!("ok — no warnings");
     }
     Ok(())
 }
@@ -2408,6 +2449,12 @@ fn main() -> ExitCode {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let mut cli = Cli::parse();
+    let mut report = check_report::Report {
+        json: matches!(cli.command, Cmd::Check { json: true, .. }),
+        phase: "prepare",
+        types: "skipped",
+        ..Default::default()
+    };
     let json_edit = matches!(&cli.command,Cmd::Do{json:true,..});
     // A scene file given where a script is expected is drawn by the film made for it.
     let looks = match &cli.command {
@@ -2420,7 +2467,7 @@ fn main() -> ExitCode {
         _ => false,
     };
     let prepared = match &mut cli.command {
-        Cmd::Render { common, .. } | Cmd::Frame { common, .. } | Cmd::Sheet { common, .. } | Cmd::Race { common, .. } | Cmd::Review { common, .. } | Cmd::Stats { common, .. } | Cmd::Probe { common, .. } | Cmd::Table { common, .. }
+        Cmd::Render { common, .. } | Cmd::Frame { common, .. } | Cmd::Sheet { common, .. } | Cmd::InspectMotion { common, .. } | Cmd::Race { common, .. } | Cmd::Review { common, .. } | Cmd::Stats { common, .. } | Cmd::Probe { common, .. } | Cmd::Table { common, .. }
         | Cmd::Check { common, .. } | Cmd::Graph { common, .. } | Cmd::Inspect { common, .. } | Cmd::Audio { common, .. } | Cmd::Profile { common, .. } | Cmd::Serve { common, .. } | Cmd::Web { common, .. } | Cmd::View { common, .. } => {
             if is_view && !scene_cmd::is_scene(&common.script) {
                 Err(anyhow::anyhow!("`sw view` shows scene files (NAME.scene.json); for a script use `sw frame` or `sw sheet`"))
@@ -2430,6 +2477,10 @@ fn main() -> ExitCode {
         }
         _ => Ok(()),
     };
+    if report.json && prepared.is_err() {
+        report.emit(&prepared, matches!(cli.command, Cmd::Check {strict:true,..}));
+        return ExitCode::FAILURE;
+    }
     if let Err(e) = prepared {
         eprintln!("error: {e:#}");
         return ExitCode::FAILURE;
@@ -2445,7 +2496,10 @@ fn main() -> ExitCode {
         Cmd::Query{file,path,at}=>query::query_cmd(file,path,at),
         Cmd::Evaluate{file,field,at,normal,uv,time}=>scene_cmd::evaluate_cmd(file,field,at,normal,uv,*time),
         Cmd::Sample{file,path,points,seed}=>scene_cmd::sample_cmd(file,path,*points,*seed),
-        Cmd::Verify{file,spec} => objective::run(file,spec,false,None),
+        Cmd::Verify{file,spec:Some(spec),..} => objective::run(file,spec,false,None),
+        Cmd::Verify{file,..} => motion::verify(file),
+        Cmd::Examples{action} => examples::run(action),
+        Cmd::InspectMotion{common,around,index,frames,out} => motion::inspect(common,around,*index,*frames,out),
         Cmd::Fit{file,spec,out} => objective::run(file,spec,true,out.as_deref()),
         Cmd::Mesh {file,path,select,limit,preview} => scene_cmd::mesh_cmd(file,path,select.as_deref(),*limit,preview.as_deref()),
         Cmd::Textures {file,limit,budget_mib} => scene_cmd::textures_cmd(file,*limit,*budget_mib),
@@ -2469,7 +2523,14 @@ fn main() -> ExitCode {
         Cmd::Stats { common, at, region, json } => stats_cmd(common, at, region.as_deref(), *json),
         Cmd::Probe { common, at, pixel, stacks } => probe(common, at, pixel, *stacks),
         Cmd::Table { common, at, rows, distance_to, json } => table(common, at, rows, distance_to.as_deref(), *json),
-        Cmd::Check { common, no_types, strict } => check(common, *no_types, *strict),
+        Cmd::Check { common, no_types, strict, json } => {
+            let result = check(common, *no_types, *strict, &mut report);
+            if *json {
+                report.emit(&result, *strict);
+                return if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+            }
+            result
+        }
         Cmd::Graph { common, json } => graph(common, *json),
         Cmd::Inspect { common, at, all, json } => inspect(common, at, *all, *json),
         Cmd::Audio { common, out } => audio(common, out.as_deref()),

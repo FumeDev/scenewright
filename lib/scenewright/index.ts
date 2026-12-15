@@ -1059,7 +1059,10 @@ export interface TextStyle {
   align?: "left" | "center" | "right";
 }
 
-export interface TextOptions extends ItemOptions, TextStyle {}
+export interface TextOptions extends ItemOptions, TextStyle {
+  /** Successive values of one continuously visible readout in this vector layer share a reading-time check. */
+  readingGroup?: string;
+}
 
 export interface StrokeOptions {
   color?: ColorInput | Keyframes;
@@ -1111,9 +1114,10 @@ const STYLE_KEYS = ["size", "weight", "font", "maxWidth", "lineHeight", "letterS
 
 /** A block of text for a vector() layer. */
 export function text(str: string, options: TextOptions = {}): VectorItem {
-  check(options, [...ITEM_KEYS, ...STYLE_KEYS], "text()");
+  check(options, [...ITEM_KEYS, ...STYLE_KEYS, "readingGroup"], "text()");
+  if (options.readingGroup !== undefined && !options.readingGroup.trim()) throw new Error("text(): readingGroup needs a nonempty name");
   return {
-    type: "text", text: String(str), size: options.size ?? 48, weight: options.weight ?? 400,
+    type: "text", reading_group: options.readingGroup, text: String(str), size: options.size ?? 48, weight: options.weight ?? 400,
     font: options.font, max_width: options.maxWidth, line_height: options.lineHeight ?? 1.15,
     letter_spacing: options.letterSpacing ?? 0, align: options.align,
     ...itemBase(options, "text()"),

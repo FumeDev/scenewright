@@ -22,6 +22,7 @@ pub enum Metric {
     Z,
     Distance,
     Clearance,
+    ContactGap,
     Speed,
     Acceleration,
     ScreenX,
@@ -174,10 +175,10 @@ pub fn verify(
                 "{path}: invalid time range, bounds or weight, give min or max"
             ));
         }
-        let pair = matches!(rule.metric, Clearance | Distance);
+        let pair = matches!(rule.metric, Clearance | ContactGap | Distance);
         if pair != rule.target.is_some() {
             return err(format!(
-                "{path}: only distance and clearance require target"
+                "{path}: distance, clearance and contactGap require target. Omit target for other metrics"
             ));
         }
         let rays = matches!(
@@ -223,6 +224,7 @@ pub fn verify(
                     point(t),
                     world_at(s, r, rule.target.as_ref().unwrap(), t).t,
                 )),
+                ContactGap => super::contact::gap(s, r, path, rule.target.as_deref().unwrap(), t)?,
                 Clearance => {
                     let a = subject.bounds(s, r, t).ok_or_else(no_box)?;
                     let b = other.as_ref().unwrap().bounds(s, r, t).ok_or_else(no_box)?;

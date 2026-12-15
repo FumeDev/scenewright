@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+root=$(dirname "$(dirname "$(readlink -f "$0")")")
+export PATH="$root/bin:$PATH" SW_LIB="$root/lib"
+export LD_LIBRARY_PATH="$root/shared${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export FONTCONFIG_FILE="$root/fonts.conf"
+# Preserve explicit driver selections and use the CPU driver on headless hosts.
+if [ -z "${VK_DRIVER_FILES:-}${VK_ICD_FILENAMES:-}" ] && [ ! -e /dev/dri/renderD128 ] && [ ! -e /dev/nvidia0 ]; then
+ export VK_DRIVER_FILES="$root/lavapipe.json"
+fi
+exec "$root/native/${0##*/}" "$@"

@@ -12,7 +12,7 @@
  * `bloom(x, { id: "glow" })` creates "glow.bright", "glow.tight", … and finally "glow".
  */
 import {
-  anchorPoint, boxOf, group, image, key, layoutWords, path, text, timeScope, uid, videoInfo, wgsl,
+  anchorPoint, boxOf, group, image, key, sampled, rgb, type Sampled, type ImageOptions, layoutWords, path, text, timeScope, uid, videoInfo, wgsl,
   type Anchor, type Box, type ColorInput, type Ease, type ItemOptions, type Keyframes, type Signal, type Tex,
   type TextOptions, type TextStyle, type VectorItem,
 } from "scenewright";
@@ -618,12 +618,115 @@ export function counter(from: number, to: number, options: TextOptions & { start
   }
   const align = anchorPoint(anchor ?? "top-left");
   const widest = Math.max(...shown.map((s) => boxOf(text(s.label, style)).width));
+  const readingGroup = options.readingGroup ?? uid("counter");
   const items = shown.map((s, i) => {
     const until = i + 1 < shown.length ? shown[i + 1].from : null;
     const keys: [number, number, Ease?][] = [[s.from - 0.0002, 0], [s.from - 0.0001, 1, "step"]];
     if (until !== null) keys.push([until - 0.0002, 1], [until - 0.0001, 0, "step"]);
-    // The digits flash by on purpose: only the final value, which stays, is held to the layout checks.
-    return text(s.label, { ...style, at: [widest * align[0], 0], anchor: (["top-left", "top", "top-right"] as const)[align[0] * 2], opacity: key(...keys), lint: until === null });
+    // Check every intermediate digit for clipping. Read the sequence as one label.
+    return text(s.label, { ...style, at: [widest * align[0], 0], anchor: (["top-left", "top", "top-right"] as const)[align[0] * 2], opacity: key(...keys), readingGroup });
   });
   return group(items, { id, at, anchor, offset, scale, rotate, opacity, follow });
+}
+
+/**
+ * Integrate a deterministic state once at a fixed rate. Return a new state from each step.
+ * Multiple signals and annotations can sample the same history without rerunning the simulation.
+ * at(t) holds the most recent state. signal() linearly interpolates numeric observations.
+ */
+export function fixedStep<S>(initial: S, advance: (state: Readonly<S>, dt: number, time: number) => S,
+  options: { rate?: number; duration?: number } = {}) {
+  const rate = options.rate ?? videoInfo().fps;
+  const duration = options.duration ?? videoInfo().duration;
+  if (!(rate > 0 && duration > 0 && Number.isFinite(rate * duration) && rate * duration <= 1e6))
+    throw new Error("fixedStep(): use positive rate and duration with at most 1,000,000 steps");
+  const history: S[] = [initial];
+  for (let k = 1; k <= Math.ceil(rate * duration); k++) {
+    history.push(advance(history[k - 1], 1 / rate, (k - 1) / rate));
+  }
+  return {
+    at(t: number): Readonly<S> {
+      if (!Number.isFinite(t)) throw new Error("fixedStep.at(): expected finite seconds");
+      return history[Math.floor(Math.min(duration, Math.max(0, t)) * rate + 1e-9)];
+    },
+    signal(read: (state: Readonly<S>, t: number) => number | number[]): Sampled {
+      return sampled(t => read(history[Math.round(t * rate)], t), { rate, to: duration });
+    },
+  };
+}
+
+/** Analytic damped spring, starting at rest. Frequency is in Hz. Damping 1 is critical. */
+export function spring(from: number, to: number, options: { start?: number; frequency?: number; damping?: number } = {}): Sampled {
+  const { start = 0, frequency = 2, damping = 0.65 } = options;
+  if (![start, frequency, damping, from, to].every(Number.isFinite) || frequency <= 0 || damping < 0)
+    throw new Error("spring(): use finite values, positive frequency and nonnegative damping");
+  return sampled(t => {
+    const x = Math.max(0, t - start) * 2 * Math.PI * frequency;
+    const w = Math.sqrt(Math.abs(1 - damping ** 2));
+    if (w < 1e-6) return to + (from - to) * (1 + x) * Math.exp(-x);
+    if (damping < 1) return to + (from - to) * Math.exp(-damping * x) * (Math.cos(w*x) + damping * Math.sin(w*x)/w);
+    const slow = 1 / (damping + w);
+    return to + (from - to) * ((damping + w) * Math.exp(-slow*x) - slow * Math.exp(-(damping + w)*x)) / (2*w);
+  }, { rate: Math.max(videoInfo().fps, 60) });
+}
+
+/** Constant-speed travel along a 2D or 3D polyline. Points are sampled by distance, not vertex index. */
+export function alongPath(points: number[][], options: { start?: number; duration?: number; loop?: boolean } = {}): Sampled {
+  const start = options.start ?? 0, duration = options.duration ?? videoInfo().duration - start;
+  if (points.length < 2 || ![2,3].includes(points[0].length) ||
+      points.some(p => p.length !== points[0].length || !p.every(Number.isFinite)) ||
+      !Number.isFinite(start) || !Number.isFinite(duration) || duration <= 0)
+    throw new Error("alongPath(): give two or more finite points of equal dimension and positive duration");
+  const path = options.loop ? [...points, points[0]] : points;
+  const lengths = [0];
+  for (let k = 1; k < path.length; k++)
+    lengths.push(lengths[k-1] + Math.hypot(...path[k].map((x, j) => x - path[k-1][j])));
+  const length = lengths[lengths.length-1];
+  if (!(length > 0)) throw new Error("alongPath(): path has no length");
+  return sampled(t => {
+    const u = Math.max(0, (t-start)/duration);
+    const d = length * (options.loop ? u % 1 : Math.min(1, u));
+    let lo = 0, hi = lengths.length-1;
+    while (hi-lo > 1) {
+      const m = (hi+lo) >> 1;
+      if (lengths[m] < d) lo = m; else hi = m;
+    }
+    const f = (d-lengths[lo]) / (lengths[hi]-lengths[lo] || 1);
+    return path[lo].map((v,j) => v + f * (path[hi][j]-v));
+  }, { rate: videoInfo().fps });
+}
+
+/**
+ * One WGSL expression returning linear premultiplied vec4f. Provides uv, t and typed
+ * p.name fields inferred from signals. A bound texture called src is read with sample(src, uv).
+ * Example: pixelShader("vec4f(uv, p.blue, 1.0)", { params: { blue: 0.5 } })
+ */
+export function pixelShader(expression: string, options: Omit<ImageOptions, "bind" | "feedback"> & { textures?: Record<string, Tex> } = {}): Tex {
+  const { textures = {}, params = {}, ...target } = options;
+  const nameOf = (name: string) => {
+    if (!/^[a-zA-Z][a-zA-Z0-9_]*$/.test(name)) throw new Error("pixelShader(): invalid field name " + name);
+    return name;
+  };
+  const fields = Object.entries(params).map(([name, signal]) => {
+    const v = typeof signal === "object" && "keys" in signal && !Array.isArray(signal) ? signal.keys[0][1] : signal;
+    const n = typeof v === "number" ? 1 : Array.isArray(v) ? v.length : v.dims;
+    if (![1,2,3,4].includes(n)) throw new Error("pixelShader(): use one to four components for " + name);
+    return nameOf(name) + ": " + (n === 1 ? "f32" : "vec" + n + "f");
+  });
+  const declarations = Object.keys(textures).map(name => "var " + nameOf(name) + ": texture_2d<f32>;").join("\n");
+  const struct = fields.length ? "struct Params { " + fields.join(", ") + " }" : "";
+  const arg = fields.length ? ", p: Params" : "";
+  return image(wgsl`${declarations}
+${struct}
+fn image(uv: vec2f, t: f32${arg}) -> vec4f { return ${expression}; }`, { ...target, params, bind: textures });
+}
+
+/** Two-color linear gradient. Start and end are normalized image coordinates. */
+export function linearGradient(a: ColorInput, b: ColorInput, options: { start?: [number, number]; end?: [number, number]; id?: string } = {}): Tex {
+  const { start = [0,0], end = [0,1], id } = options;
+  const axis = [end[0]-start[0], end[1]-start[1]];
+  const denom = axis[0]**2 + axis[1]**2;
+  if (!(denom > 0 && Number.isFinite(denom))) throw new Error("linearGradient(): give two distinct finite endpoints");
+  return pixelShader("vec4f(mix(p.a, p.b, clamp(dot(uv-p.origin,p.axis),0.0,1.0)),1.0)",
+    { id, params: { a: rgb(a), b: rgb(b), origin: start, axis: axis.map(v => v/denom) } });
 }

@@ -19,11 +19,30 @@ struct Track {
     words: usize,
     /// Seconds with opacity above one half.
     visible: f64,
-    first_seen: Option<f64>,
+    last_frame: Option<u32>,
+    continuous: u32,
     off_frame: Vec<(f64, String)>,
     tiny: Option<f64>,
     overlaps: BTreeMap<String, Vec<f64>>,
     low_contrast: Vec<(f64, f64)>,
+}
+
+impl Track {
+    // Two overlapping values in a crossfade count as one interval. A hidden gap
+    // starts a new reading interval instead of adding unrelated flashes together.
+    fn observe(&mut self, frame: u32, fps: f64) {
+        if self.last_frame == Some(frame) { return; }
+        self.continuous = if self.last_frame == frame.checked_sub(1) { self.continuous + 1 } else { 1 };
+        self.last_frame = Some(frame);
+        self.visible = self.visible.max(self.continuous as f64 / fps);
+    }
+}
+
+fn track_key(st: &ItemState) -> String {
+    match &st.reading_group {
+        Some(group) => format!("{}/readout:{group}", st.path.split('/').next().unwrap_or_default()),
+        None => st.path.clone(),
+    }
 }
 
 fn span(ts: &[f64]) -> String {
@@ -62,32 +81,31 @@ pub fn lint_layout(engine: &mut Engine, program: &mut Program, contrast_frames: 
         return Ok(vec![]);
     }
 
-    // Geometry rules: every other frame, no rendering needed.
-    let step = 2usize;
-    for f in (0..total).step_by(step) {
+    // Include single-frame numeric updates. Discard hidden alternatives before pairing.
+    for f in 0..total {
         let t = f as f64 / fps;
         let mut texts: Vec<(ItemState, bool)> = Vec::new();
         for id in &nodes {
             let now = program.vector_states(id, f);
             let next = if f + 1 < total { program.vector_states(id, f + 1) } else { vec![] };
             for (k, st) in now.into_iter().enumerate() {
-                if st.kind != "text" || !st.lint {
+                if st.kind != "text" || !st.lint || st.opacity < 0.3 {
                     continue;
                 }
-                let rest = at_rest(&st, next.get(k).filter(|n| n.path == st.path));
+                let rest = st.reading_group.is_some() || at_rest(&st, next.get(k).filter(|n| n.path == st.path));
                 texts.push((st, rest));
             }
         }
         for (st, rest) in &texts {
-            let tr = tracks.entry(st.path.clone()).or_default();
+            let tr = tracks.entry(track_key(st)).or_default();
             if tr.label.is_empty() {
-                tr.label = st.label.clone();
+                tr.label = st.reading_group.as_ref().map(|g| format!("readout {g:?}")).unwrap_or_else(|| st.label.clone());
                 tr.site = st.site.clone();
-                tr.words = st.text.as_deref().map(|x| x.split_whitespace().count()).unwrap_or(0);
+
             }
             if st.opacity > 0.5 {
-                tr.visible += step as f64 / fps;
-                tr.first_seen.get_or_insert(t);
+                tr.words = tr.words.max(st.text.as_deref().map(|x| x.split_whitespace().count()).unwrap_or(0));
+                tr.observe(f, fps);
             }
             if st.opacity < 0.3 || !rest {
                 continue;
@@ -116,13 +134,13 @@ pub fn lint_layout(engine: &mut Engine, program: &mut Program, contrast_frames: 
                     continue;
                 }
                 // The same words drawn twice on top of each other is a shadow or an echo, not a clash.
-                if a.0.text == b.0.text {
+                if a.0.text == b.0.text || (a.0.reading_group.is_some() && track_key(&a.0) == track_key(&b.0)) {
                     continue;
                 }
                 let inter = [a.0.bounds[0].max(b.0.bounds[0]), a.0.bounds[1].max(b.0.bounds[1]), a.0.bounds[2].min(b.0.bounds[2]), a.0.bounds[3].min(b.0.bounds[3])];
                 let smaller = area(&a.0.bounds).min(area(&b.0.bounds));
                 if smaller > 0.0 && area(&inter) / smaller > 0.12 {
-                    tracks.entry(a.0.path.clone()).or_default().overlaps.entry(b.0.label.clone()).or_default().push(t);
+                    tracks.entry(track_key(&a.0)).or_default().overlaps.entry(b.0.label.clone()).or_default().push(t);
                 }
             }
         }
@@ -138,7 +156,7 @@ pub fn lint_layout(engine: &mut Engine, program: &mut Program, contrast_frames: 
             let now = program.vector_states(id, f);
             let next = if f + 1 < total { program.vector_states(id, f + 1) } else { vec![] };
             for (k, st) in now.iter().enumerate() {
-                if st.kind != "text" || !st.lint || st.opacity < 0.9 || !at_rest(st, next.get(k).filter(|n| n.path == st.path)) {
+                if st.kind != "text" || !st.lint || st.opacity < 0.9 || (st.reading_group.is_none() && !at_rest(st, next.get(k).filter(|n| n.path == st.path))) {
                     continue;
                 }
                 let mask = program.text_mask(engine, &st.path, f, w, h)?;
@@ -187,7 +205,7 @@ pub fn lint_layout(engine: &mut Engine, program: &mut Program, contrast_frames: 
                 let (lt, lb) = ((lt / nt as f64).min(1.0), (lb / nb as f64).min(1.0));
                 let ratio = (lt.max(lb) + 0.05) / (lt.min(lb) + 0.05);
                 if ratio < 2.5 {
-                    tracks.entry(st.path.clone()).or_default().low_contrast.push((t, ratio));
+                    tracks.entry(track_key(st)).or_default().low_contrast.push((t, ratio));
                 }
             }
         }
@@ -222,8 +240,8 @@ pub fn lint_layout(engine: &mut Engine, program: &mut Program, contrast_frames: 
             );
         }
         let needed = 0.4 + tr.words as f64 * 0.22;
-        if tr.first_seen.is_some() && tr.visible + 1e-6 < needed && tr.words > 0 {
-            out.push(diag(format!("{what} is readable for only {:.1}s; {} word(s) need about {needed:.1}s", tr.visible, tr.words)).note("keep it on screen longer, or shorten the text"));
+        if tr.last_frame.is_some() && tr.visible + 1e-6 < needed && tr.words > 0 {
+            out.push(diag(format!("{what} is readable for only {:.1}s; {} word(s) need about {needed:.1}s", tr.visible, tr.words)).note("hold the text longer or shorten it. For changing values of one readout use a shared readingGroup"));
         }
     }
     Ok(out)
