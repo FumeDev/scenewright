@@ -2,10 +2,14 @@
 
 Use this file on a computer with the current `sw` command installed. It includes a complete first project, recipes for the scene and film APIs, and a command reference. No engine checkout, global skill, example directory, npm project or Blender installation is needed. Work in a writable project folder. Commands use a POSIX shell. Adapt quoting for other shells.
 
-**First read for a new agent** — Read [First project](#first-project) and [Scene editing](#scene-editing). Then jump to the chapter for the current task. For an existing project, begin with `sw describe` or `sw graph`. Keep the user's scene, source operations, media, history and overrides intact. For a compact outline in a terminal, run `grep -n '^##' SW_AGENT_GUIDE.md`.
+For new 3D films, start with [Native scenes inside films](#native-scenes-inside-films). For a document or a first CLI session read [First project](#first-project) and [Scene editing](#scene-editing). Then jump to the chapter for the current task. For an existing project, begin with `sw describe` or `sw graph`. Keep the user's scene, source operations, media, history and overrides intact. For a compact outline in a terminal, run `grep -n '^##' SW_AGENT_GUIDE.md`.
 
 | Task | Where to start |
 |---|---|
+| Combine typed native 3D with labels, WGSL and shared depth | [Native scenes inside films](#native-scenes-inside-films) |
+| Frame a moving subject and compare lights | [Direct a native shot](#direct-a-native-shot) |
+| Solve timed mechanisms, handoffs and loops | [Mechanisms](#mechanisms-timed-handoffs-and-collision-checks) |
+| Check flicker, holds, contact, loop seams and restart exports | [Adaptive previews and motion diagnostics](#adaptive-previews-and-motion-diagnostics) |
 | Locate the source for a task or save all examples | [Example map](#find-a-runnable-example) · [Extract the files](#optional-extraction-from-one-markdown-file) |
 | Start empty and get a still or movie | [First project](#first-project) |
 | Change an existing scene, place parts, undo or reuse a definition | [Scene editing](#scene-editing) |
@@ -932,6 +936,52 @@ For atmospheric scattering choose one bounded `world.volume` or `world.fog`. Cle
 The two scalar coefficients are nonnegative, sum to extinction and must have a positive sum. The volume occupies a sphere, and the optional density field multiplies both by a value in 0–1. Alternatively supply `shader` with `fn fog_density(p:vec3f,t:f32)->f32`. The phase parameter must lie strictly between −1 and 1. Keep density features wider than the sampling scale. Shadow segments and free flights use bounded sampling, so very narrow spikes may be missed. Legacy `fog` also supports `density` and `color`. Inspect haze with direct light, a backlit silhouette and a dark background. A strong indirect clamp can remove real energy.
 
 
+## Direct a native shot
+
+Use `sw direct` before animating a native camera by hand when the subject moves, crowding threatens its silhouette, or a light setup is hard to judge. Name the object or group that must remain legible. On a still, start with a single command. For an animation, put timed goals into a brief. Keep the original until you have checked the proposal.
+
+```sh
+sw examples show rig.ops.json > rig.ops.json
+sw examples show direct.json > direct.json
+sw new shot.scene.json
+sw do shot.scene.json -f rig.ops.json
+sw direct shot.scene.json --subject arm --lighting studio -o candidate.json
+sw direct shot.scene.json -f direct.json --details -o track.json > report.json
+sw do shot.scene.json -f track.json --dry-run
+sw do shot.scene.json -f track.json
+sw view shot.scene.json -t 1 -o check.png
+```
+
+Use one proposal at a time. The command writes a JSON report to stdout and, with `-o`, saves a new array of ordinary operations. It refuses to overwrite a file. Without `-o` the report includes the operations. Use `--details` for per-time checks, sightline blockers and full operations. `--strict` exits with failure after reporting missed goals. Applying the proposal creates a new camera and selects it for the whole scene, replacing any shot list while preserving previous cameras. Save or copy the original if you need the cuts. For TypeScript, put the shared operations in an exported script, materialize them with `sw do shot.scene.json -f build.ops.ts`, then use `studio().use(ops).edits('./track.json')` in the film.
+
+```json
+{
+  "subject": "arm",
+  "fill": 0.72,
+  "visibility": 0.9,
+  "anchor": [0.4, 0.5],
+  "azimuth": -25,
+  "elevation": 20,
+  "sweep": 65,
+  "fov": 35,
+  "samples": 9,
+  "grid": [64, 36],
+  "beats": [
+    {"at": 1, "fill": 0.8, "azimuth": 0},
+    {"at": 2, "azimuth": 25}
+  ],
+  "lighting": "studio",
+  "lightFrames": 2,
+  "lightSamples": 4
+}
+```
+
+- `subject` names a native object or subtree. Beats inherit earlier values. Use increasing absolute seconds inside the duration. The subject changes on the beat. For a continuous move, use a common parent as the subject and change the angle or framing. A cut list remains the better fit for abrupt changes of viewpoint.
+- `fill` is the preferred projected framing limit around the subject center, from 0.1 to 0.98. `anchor` sets the center on screen from top left, default [0.5, 0.5]. Fitting keeps a margin and may reduce fill near an edge. `azimuth` and `elevation` are preferred angles in degrees. `sweep` allows 0 to 180 degrees of search to either side. Zero locks azimuth. `fov` is vertical in degrees. `camera` optionally names the new camera.
+- `samples` sets the search density, 2 to 128 for animation. The planner adds beats, measures the proposed camera between search times, and balances visibility against camera speed and changes of speed. It tracks a centered single subject using native motion. `grid` sets the ray grid. Increase it for small details. Visibility estimates use opaque pinhole geometry, ignoring glass, lens effects and the implicit ground.
+- `lighting` defaults to `keep` for a CPU-only search. Choose `studio`, `soft` or `dramatic` to compare the existing light against camera-relative keys, ambient fill and a metered exposure adjustment in rendered previews. The scene's renderer is used. `lightFrames` sets 1 to 8 sampled times, default 2 for animation. `lightSamples` sets 1 to 256 samples for path tracing, default 4. The original lighting stays if it scores best.
+- Check `passed`, `before`, `after` and `suggestions`. The pass checks subject projection, conservative frame containment, anchor error within 0.07 and `visibility` (default 0.85). The lighting loss measures subject tone, tonal span, silhouette contrast and clipping. Lower is better. A pass covers sampled geometry only. Inspect actual frames for opaque foreground objects, shadow placement, readability and whether the motion serves the story.
+
 ## Cameras and shots
 
 Start with physical scale, a desired point of attention and a frame boundary. Decide where the viewer stands before choosing a focal length. Moving the camera changes perspective. Changing focal length at a fixed position changes the field of view. Use a low viewpoint and a distant stand for compressed trackside perspective, or a close wide view for a stronger near-to-far size difference.
@@ -985,6 +1035,36 @@ sw render cuts.scene.json --realtime --shot 2 -o out/second.mp4
 For discontinuities inside one camera's own signals, declare frame-aligned `cuts:[1,3]` on that camera in a sufficiently long scene. The keys must still supply the changed view. Hold the previous pose through the last exposure before the cut. Pick one cut mechanism for a sequence. Keep cuts and large physical jumps separate so motion warnings remain meaningful.
 
 ## Animation and simulation
+
+### Mechanisms, timed handoffs and collision checks
+
+For machines, clocks or interacting objects, run `sw examples show mechanism.ops.ts > mechanism.ops.ts`. Import from `scenewright/mechanism`. Use `program(..., course.ops, latch.ops)` or `s.use(course.ops, latch.ops)`. Units are metres, seconds, kilograms and degrees, with +Y up.
+
+```ts
+import {mechanism, screw, drive, rolling, flight, gate, auditMotion} from "scenewright/mechanism";
+const course = mechanism({
+  name:"mill", start:[-.24,.065,0], radius:.012, mass:.012, count:8, duration:4, loop:true,
+  cues:{crest:{phase:.25}, release:{after:"crest",offset:1.2}},
+  steps:[
+    screw("rise",[-.24,.365,0],{center:[-.29,0],until:"crest"}),
+    drive("cross",[.19,.365,0],{seconds:1}),
+    rolling("drop",[.27,.305,0],{until:"release"}),
+    flight("jump",[.2,.145,.06],{seconds:.2}),
+    drive("return",[-.24,.065,0],{until:4}),
+  ],
+});
+const latch = gate({name:"latch",center:[-.025,.376,0],offset:[0,.043,0],
+  size:[.01,.028,.044], period:4, rise:.12, hold:.12,
+  times:course.events.filter(e=>e.name==="cross").map(e=>e.at+.5)});
+auditMotion(course.runners,{obstacles:[...course.obstacles,latch.obstacle],strict:true});
+```
+
+* Supply **sphere centers**, including the final return to the starting point. Staggered runners share one route. `course.at(t,runner)` gives the analytical position, velocity, acceleration and active step. Use this for cameras, indicators and labels. Events mark step entry, including the seam. `schedule(cues,period)` resolves absolute seconds, fractional phases and relative offsets, rejecting missing and cyclic references.
+* `rolling` solves a homogeneous sphere on a straight incline under gravity. Omit timing to inherit entry speed or provide `speed`. Specifying `seconds` or `until` solves the required entry speed. `flight` solves ballistic launch velocity to hit a target on time. Without timing it starts with zero vertical velocity. Use `bounce(name,to,{seconds})` after a fall to solve a fixed spherical bumper’s normal and restitution. Read `segment.rebound` and reject landings that require added energy. `funnel(name,to,{center:[x,z],turns,seconds})` prescribes a narrowing downward spiral inside a conical guide. Its final angle must match `turns`. Review cone clearance separately. `drive` and `spiral(name,to,{center:[x,z],turns,seconds})` prescribe constant speed. `lift` eases a carriage between stops with an empty return. `screw` uses a vertical rise and advances one pitch per runner. Pick sufficient radius and pitch.
+* Inspect `course.segments` for `entryImpulse` in N·s and peak tangential drive force `peakForce` in N. Add `maxImpulse` or `maxForce` to reject impossible handoffs. Supply visible catches, launchers and supports for nonzero impulses. These tracks implement a prescribed motion plan. For unscripted impacts, `projectile({name,start,target,seconds,release,radius,mass})` emits a native dynamic sphere with CCD. Merge `worldPhysics` into world.physics. Collisions can alter the nominal arrival. `impact(a,b,normal,restitution)` solves the frictionless normal impulse between masses with velocities.
+* `gearTrain({teeth:[24,12,18],module:.005,origin:[0,.1,0],duration:4,turns:3,loop:true})` computes center distances, external tooth phase, signed ratios and integer loop closure. `bearings` bends the train in XY. Optional `masses`, `load`, `ease:true` and `maxTorque` check disk inertia and reflected drive torque. `cradle({center:[0,.2,0],radius:.014,period:1})` solves the finite-amplitude pendulum length with ideal elastic transfer. `gate` and `seesaw` use peak `times`, `period`, `rise` and optional `hold`.
+* Default `mechanism` checks **runner pairs only**. Call `auditMotion` explicitly for translating boxes, rail capsules and event contacts such as `required:[{a:"mill/runner0",b:"mill/return/left/1",at:3}]`. Use `strict:true` to fail on penetration or missed contact. It solves continuous minimum clearance on linear position keys. Spheres and obstacles must share a coordinate system and time window. Default tolerance is 10 µm. Check any custom assemblies and rotating parts separately. The audit does not cover rotating screws, tooth contact, textured spin, nonlinear parent transforms, unlisted accessories or native rigid-body dynamics.
+
 
 Choose what determines the motion. Make a separate scene for each file labeled **complete batch** in this section. After saving the code block to the named file, run the following, substituting the appropriate filename and time.
 
@@ -1438,6 +1518,67 @@ This controlled example recovered 0.78 in two evaluations during testing. Same-r
 - The default error compares normalized display RGB and ignores alpha. `linear:true` removes the sRGB transfer function from both images. Tone mapping and exposure remain. `pyramidLevels` (1–8) adds successively halved scales. `edgeWeight` (0–1) blends intensity and gradient errors. Keep it below one to retain sensitivity to color.
 - Each valid candidate can cost a native traced render per reference. Use small frames, few samples, one GPU job at a time and a bounded evaluation count. The scene directory needs to be writable for temporary candidates. Judge the best result at the delivery resolution and tolerate normal Monte Carlo variation.
 
+## Native scenes inside films
+
+Use `scenewright/author` first for 3D films with animated geometry, physical contact, visible cast shadows, camera tracking or geometry-dependent effects. The script builds ordinary native scene operations. Keep labels, graphs and custom pixels in the same film. Run `sw examples show author.ts`, `sw doc scenewright/author studio` and `sw doc scenewright/author NativeFrame` to see a working orbital model and the method signatures.
+
+```ts
+import { key, video, wgsl } from "scenewright";
+import { studio, material } from "scenewright/author";
+
+export default video({ size: [960, 540], fps: 30, duration: 4 }, () => {
+  const s = studio({ world: { lighting: "studio", background: "#111926", ground: false } });
+  s.plane("table", { size: [12,12], position: [0,0,0], castShadow: false, material: material.slate() });
+  const dial = s.cylinder("dial", { radius: .45, height: .08, position: [0,.04,0],
+    rotation: key([0,[0,0,0]], [4,[0,360,0]]), material: material.brushedBrass() });
+  s.camera("main", { target: dial, fill: .68, elevation: 44, azimuth: key([0,-20], [4,20]) });
+  const shot = s.frame();
+  return shot.effect(wgsl`
+fn image(uv: vec2f) -> vec4f {
+    let picture = sw_color(uv);
+    let part = ${shot.id(dial)}u;
+    if (sw_id(uv) != part) { return picture; }
+    let pin = sw_world(part, vec3f(.36, .04, 0.0));
+    let mark = 1.0 - smoothstep(.015, .021, distance(sw_point(uv), pin));
+    return picture + vec4f(mark * vec3f(1.0, .43, .12), 0.0);
+}`);
+});
+```
+
+- For the normal picture, simply `return s.render()`. Both `s.render(view)` and `s.frame(view)` accept `{ camera, engine, samples, transparent, hide }`. Use `{transparent:true}` when layering over another picture. For glass, scattering and true reflections use `engine:"pathtrace"`. Iterate with `sw check film.ts --realtime` then inspect actual traced frames.
+- Helpers return the object's **path string**. Spaces use metres, +Y up and +Z toward the default front camera. Give a parent an explicit origin with `s.group("rotor",{position:[0,.5,0]})` and parent its parts by naming them `rotor/arm`, `rotor/pin`. Use `s.set(path, patch)` to edit, `s.add(path, {shape, ...})` for any native shape, `s.use(ops)` for generated operations and `s.settings({shots:[{at:0,camera:"wide"},{at:2,camera:"detail"}]})` for cuts on the same clock.
+- Check `s.inspect().objects[path]` for native rest bounds, center, placement and motion flags. `s.inspect().issues` reports placement issues. Set render duration and fps on a standalone builder before inspecting dynamic simulations. Validate contacts and inspect neighboring frames separately.
+- For labels use `text("Rotor", { follow: shot.follow(path), anchor:"bottom", offset:[0,-12] })` in `vector([...])`. Use a **shape path**, including its groups. A group itself has no pixels.
+- `shot.picture` is the undistorted picture. `shot.beauty` and `shot.effect(kernel)` include the requested lens finish. `shot.mask(path)` is the visible white silhouette. `shot.ids`, `shot.depth` and `shot.pass("normals" | "albedo" | "roughness" | "metallic" | "uv" | "curvature" | "emission" | "properties")` reuse the native buffers. Normals are encoded as 0.5 + 0.5 times the world normal. These guides are center-sampled raster surfaces, including when the beauty is traced. Depth includes the automatic floor. IDs and material passes omit that floor. Use a named plane for a textured receiver.
+- In `shot.effect`, call `sw_color(uv)`, `sw_id(uv)` (u32, zero background), `sw_depth(uv)` (forward metres), `sw_point(uv)` (nearest world point), `sw_eye()`, `sw_ray(uv)` (normalized), `sw_project(world)` (UV plus forward metres), `sw_size(id)` (local dimensions), `sw_center(id)` (object origin), or `sw_world(id,local)` (rigid local-to-world mapping). Only use valid nonzero IDs for lookups. Use a depth comparison for occlusion. The camera and object transforms come from the actual stage. No second geometry description is needed.
+- For custom GPU passes, `shot.geometry(path)` returns the stage's original vertex and index buffers by material part, plus draw transforms, triangle count and optional instances. A vertex is two vec4f values holding position with U and normal with V. Indices are packed u32. Static meshes can already be in world coordinates. For deformations or instanced copies, `sw_point` follows the visible surface while `sw_world` follows the object transform.
+
+### Editable native scenes and direction
+
+A standalone `build.ops.ts` can use the same `studio()` calls and finish with `export default s.operations()`. Give this builder `s.settings({size:[960,540],fps:30,duration:4})` so the scene and film agree. Run the following commands on a new scene.
+
+```sh
+sw new build.scene.json
+sw do build.scene.json -f build.ops.ts
+sw direct build.scene.json --subject dial --lighting studio -o edits.json
+```
+
+In your film import `ops` from `"./build.ops.ts"` and use `const s = studio().use(ops).edits("./edits.json")`. Keep the original operations and apply the new edits once. For an existing native document, `frame("./build.scene.json")` from `scenewright/author` supplies the same passes.
+
+### Procedural finishes
+
+Run `sw examples show surfaces.ops.ts` to view all 28 samples. Use `material` from either `scenewright/scene` or `scenewright/author`. Settings include linear RGB `color`, `accent` for inclusions, `aggregateSize` and XZ `seams` in local metres, `roughness`, `weathering`, and `seed` to offset repeated patterns. Check close and wide frames.
+
+| Surface | Functions |
+|---|---|
+| Ground and stone | concrete, asphalt, granite, terrazzo, slate, marble |
+| Metal | brushedSteel, brushedBrass, paintedMetal, castIron, anodizedAluminum, patinatedCopper, gold |
+| Manufactured | enamel, ceramic, porcelain, carbonFiber, rubber |
+| Natural and fibre | wood, fabric, leather, cork, paper, wax |
+| Transmissive | sapphireGlass, amberGlass, frostedGlass, acrylic |
+
+For repeated objects, share one recipe with `const brass = s.material("brass", material.brushedBrass())`, then assign `material: brass`. Transmission, dispersion and volume scattering require path tracing.
+
 ## Films and compositing
 
 Use a film when the output needs timed typography, media, sound, multiple composited views, custom GPU work or a captured environment. Keep an editable 3D scene in its document and read it with `world()`. Build a stage directly in TypeScript when a film needs procedural draw calls, scene-independent elements or custom animation hooks.
@@ -1840,6 +1981,29 @@ sw test packages/badge --only entry
 
 The test stores three images in `packages/badge/golden/`. Keep those pictures and run `sw test packages/badge` after changes. Inspect differences before replacing an established baseline. Set `samples` in the test entry to bound tracer costs.
 
+## Adaptive previews and motion diagnostics
+
+Run a fast review as soon as a shot works. Use a complete scan before delivery when a missed transition, a flash or a loop seam would spoil the result. All three commands below accept films and native scenes. The first two write machine-readable JSON with `--json`. Save reports separately from the source.
+
+```sh
+sw preview film.ts --budget 3s --frames 12 -o preview.png --json > preview.json
+sw critique film.ts --all --json -o issues.png > review.json
+sw inspect-motion film.ts --around 1.2 --frames 7 -o close.png
+```
+
+Open the sheets. Check whether the action is readable on a phone, then inspect a consecutive strip at each suspicious time. Correct the cause in the original scene, animation or shader. Rerun the same analysis. Confirm fixes at delivery resolution.
+
+- `preview` writes a sheet by default. `critique` produces the same diagnostics and writes a sheet only with `-o`. Both include endpoints, sample cut and scheduled impact neighborhoods, refine intervals with large picture changes and prioritize findings for the sheet. Pass `--at 0.4,1.2` for additional events in seconds. `--probes 48` sets the default maximum sample count. `--budget 3s` is a soft sampling budget after compilation, with at least three samples if available. A single frame or replay of simulation state can exceed it.
+- `--all` checks every adjacent pair and triple. For a loop add `--loop` to compare the last-to-first jump with normal motion. Render a strip across the wrap as well. The check cannot prove velocity continuity. Intentional holds, cuts, white graphics and flashes may produce review notes. Declare shot cuts so the detector can exclude those transitions. The low-resolution review caps the long edge at 384 pixels and defaults to four samples per pixel for path tracing. Give `--samples N` for a different limit.
+- The `sw.critique.v1` report includes `coverage` (sampled count, total, adjacent pairs and completeness), measured `frames`, `events`, `contacts`, `cuts`, `selected` indices and `diagnostics`. Findings include a frame range, time, evidence, a proposed edit and arguments for `inspect-motion`. `passed` means no hard error among the observations. It cannot certify unobserved frames or creative quality. `--strict` fails on nonfinite pixels, failed scheduled box contacts in a native document or a requested loop discontinuity. Inspect every review note even when the process exits successfully.
+- Scheduled contact checks read the native document. If a film builds the scene in code, use `sw do` on the shared operations first. Use `auditMotion` for clearance between events. Use `sw direct` for camera and lighting changes.
+
+### Restart a long render
+
+`sw render film.ts -o final.mp4` automatically checkpoints exports of five seconds or longer in independent chunks of about two seconds. Run the same command again after interruption. The adjacent `final.mp4.sw-resume` directory holds complete chunks and a digest of the graph, input files, executable, renderer and quality settings. Corrupt, incomplete and changed chunks are rebuilt. Stateful simulation nodes replay earlier steps as needed. The final mux adds audio once and verifies video packet count and duration with FFprobe before replacing the requested MP4. Keep FFmpeg and FFprobe on PATH.
+
+Use `--checkpoint-frames 30` to change the interval or force checkpoints for a shorter MP4. Use `--keep-checkpoints` to retain completed chunks for subsequent identical exports. Use `--no-checkpoint` for one continuous encode. Chunk boundaries can change compression. Preview scale, sample count and delivery quality are separate choices.
+
 ## Rendering and delivery
 
 ### Choose a rendering path
@@ -1976,9 +2140,12 @@ Commands marked **frame** accept `--at SECONDS` or `--frame INDEX` and optional 
 | `check SOURCE` | Check compilation, kernels, sample frames and applicable layout and motion diagnostics. `--strict` fails on warnings. `--no-types` skips TypeScript checking. |
 | `view SCENE` | Still or grid. `--at 1 --looks front,main,top,persp -o views.png`. Single scene camera for multilayer EXR. |
 | `frame SOURCE` | **frame**. Write a texture with `-o FILE.png`, `.pfm` or `.exr`. |
+| `direct SCENE` | `--subject PATH --lighting studio -o edits.json` or `-f brief.json --details`. |
+| `preview SOURCE` | Adaptive sheet. `--budget 3s --probes 48 --frames 12 -o preview.png --json`. |
+| `critique SOURCE` | Motion diagnostics. `--all --json`, optional `--loop --strict -o review.png`. |
 | `sheet SOURCE` | `--count 8 --from 0 --to 2` or `--times 0,0.5,1`. Optional `--cols 3 --tile 320 --node ID -o sheet.png`. |
 | `review SOURCE` | Strips around cuts and flagged motion. `--frames 7 --around 0.4 --tile 320 --limit 10 -o DIR`. |
-| `render SOURCE` | `-o FILE.mp4`, `--quality final`, `--from T --to U` or `--shot N`. Use `--no-encode` for timing only. |
+| `render SOURCE` | `-o FILE.mp4`, `--quality final`, `--from T --to U` or `--shot N`. Use `--no-encode` for timing only. MP4 supports `--checkpoint-frames N`, `--keep-checkpoints` and `--no-checkpoint`. |
 | `graph SOURCE` | List node IDs and source locations. Use `--json` for the compiled graph. |
 | `inspect SOURCE` | **frame**. Inspect items, bounds and visibility. `--all` includes transparent items. Supports `--json`. |
 | `stats SOURCE` | **frame**. Check brightness, contrast, clipping, nonfinite values and occupied bounds. `--region X,Y,W,H --json`. |

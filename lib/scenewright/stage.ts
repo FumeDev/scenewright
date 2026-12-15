@@ -1583,11 +1583,57 @@ function sunDirection(az: number, el: number): V3 {
   return [Math.sin(a) * Math.cos(e), Math.sin(e), Math.cos(a) * Math.cos(e)];
 }
 
-interface DepthInfo {
+/** Read-only access to the buffers and signals already used by a stage.
+ * Positions stored in vertices are in draw space. Apply position + offset,
+ * rotation and scale from params to reach world space. A static mesh may
+ * already be transformed, in which case these params are identity. */
+export interface StageBindings {
+  ids: Tex;
+  camera: { target: Signal; azimuth: Signal; elevation: Signal; fov: Signal; distance: Signal };
+  pieces: {
+    name: string; index: number; label: string; instanced: boolean;
+    params: Record<string, Signal>; bind: Record<string, Buf>; count: number; copies: number; isGround: boolean;
+  }[];
+}
+interface DepthInfo extends StageBindings {
   id: string; near: number; far: number; made?: Tex;
-  pieces: { label: string; shader?: Kernel; instanced: boolean; params: Record<string, Signal>; bind: Record<string, Buf>; count: number; copies: number; isGround: boolean }[];
+  images?: Tex;
+  diagnostics?: Map<string, Tex>;
+  pieces: (StageBindings["pieces"][number] & { shader?: Kernel })[];
 }
 const depths = new Map<string, DepthInfo>();
+
+/** The same geometry, ID texture and camera as stage(), with no additional draw. */
+export function stageBindings(shot: Tex): StageBindings {
+  const info = depths.get(shot.id);
+  if (!info) throw new Error("stageBindings(): pass the texture that stage() returned");
+  return info;
+}
+
+/** Rasterize a surface attribute from the original geometry and material
+ * bindings. Like object IDs this uses one center sample and omits the floor.
+ * For camera-space depth in meters, including the floor, use stageDepth. */
+export function stagePass(shot: Tex, name: Exclude<StageOptions["pass"], undefined | "depth">): Tex {
+  const info = depths.get(shot.id);
+  if (!info) throw new Error("stagePass(): pass the texture that stage() returned");
+  const cache = info.diagnostics ??= new Map<string, Tex>();
+  const cached = cache.get(name);
+  if (cached) return cached;
+  let first: Tex | undefined;
+  for (const p of info.pieces) {
+    if (p.isGround) continue;
+    const bind = info.images ? { ...p.bind, stage_images: info.images } : p.bind;
+    const made = draw(stageKernel("color", p.shader, p.instanced, false, false, !!info.images, name), {
+      id: `${p.label}.pass-${name}`, vertices: p.count, instances: p.copies,
+      params: p.params, bind, blend: "opaque",
+      ...(first ? { into: first } : { depth: true, msaa: 1 as const, clear: [0, 0, 0, 0] as [number, number, number, number] }),
+    });
+    first ??= made;
+  }
+  if (!first) throw new Error("stagePass(): no visible geometry");
+  cache.set(name, first);
+  return first;
+}
 
 /**
  * How far away the nearest surface of a stage is at every pixel, floor included: r = meters
@@ -1998,8 +2044,9 @@ export function stage(objects: Object3D[], options: StageOptions = {}): Tex {
 
   // What stageDepth() needs to draw this stage's depth on request.
   const depthInfo: DepthInfo = {
-    id, near: 0.05, far,
-    pieces: prepared.map((p) => ({ label: p.label, shader: p.shader, instanced: p.instanced, params: p.params, bind: p.bind, count: p.count, copies: p.copies, isGround: p.isGround })),
+    id, near: 0.05, far, ids: ids!, images: options.images,
+    camera: { target: shared.cam_target, azimuth: shared.cam_azimuth, elevation: shared.cam_elevation, distance: shared.cam_distance, fov },
+    pieces: prepared.map((p) => ({ name: p.name, index: p.index, label: p.label, shader: p.shader, instanced: p.instanced, params: p.params, bind: p.bind, count: p.count, copies: p.copies, isGround: p.isGround })),
   };
   depths.set(root!.id, depthInfo);
   depths.set(id, depthInfo);

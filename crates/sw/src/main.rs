@@ -43,7 +43,10 @@ use scenewright::sink::{Present, Quality, VideoSink};
 
 mod scene_cmd;
 mod objective;
+mod direct_cmd;
 mod motion;
+mod checkpoint;
+mod critique;
 mod examples;
 mod image_error;
 mod exr;
@@ -290,6 +293,18 @@ enum Cmd {
         #[arg(long,default_value_t=7)] frames:u32,
         #[arg(short,long,default_value="motion.png")] out:String,
     },
+    /// Select frames adaptively, save a sheet, and diagnose motion, exposure and continuity
+    Preview {
+        #[command(flatten)] common: Common,
+        #[command(flatten)] options: critique::Options,
+    },
+    /// Report visual and temporal defects with suggested corrections. Use --all for every frame.
+    Critique {
+        #[command(flatten)] common: Common,
+        #[command(flatten)] options: critique::Options,
+    },
+    /// Plan camera movement, subject visibility and lighting. Suggest editable scene operations.
+    Direct { #[command(flatten)] options: direct_cmd::Options },
     /// Optimize numeric parameters in a proposed batch without modifying the source scene
     Fit {
         file: PathBuf,
@@ -331,6 +346,8 @@ enum Cmd {
         /// Render every frame but skip encoding (measures render speed)
         #[arg(long)]
         no_encode: bool,
+        #[command(flatten)]
+        checkpoints: checkpoint::Options,
         /// Only this shot: 1 is from the start to the first cut, 2 from there to the next, …
         /// (cuts come from cameras([...]); `sw race` and `sw review` list them)
         #[arg(long, conflicts_with_all = ["from", "to"])]
@@ -641,16 +658,21 @@ fn load(script: &Path, engine: &mut Engine) -> Result<ScriptOutput> {
 }
 
 fn open(common: &Common) -> Result<Session> {
+    Ok(compile_session(common, None)?.0)
+}
+
+fn compile_session(common: &Common, resume: Option<(&checkpoint::Options, &str)>) -> Result<(Session, String)> {
     anyhow::ensure!(common.scale > 0.0 && common.scale <= 4.0, "--scale must be in (0, 4]");
     let mut engine = engine_for(common, None)?;
     let out = load(&common.script, &mut engine)?;
+    let signature = if resume.is_some_and(|(options, out_path)| options.interval(out.graph.frame_count(), out.graph.fps, out_path).is_some()) { checkpoint::key(&out, common, &engine)? } else { String::new() };
     let script_ms = out.timings.run_ms;
     let t = Instant::now();
     let program = Program::compile(&mut engine, out.graph, common.scale)?;
     for w in &program.warnings {
         eprint!("{w}");
     }
-    Ok(Session { engine, program, script_ms, compile_ms: t.elapsed().as_secs_f64() * 1e3 })
+    Ok((Session { engine, program, script_ms, compile_ms: t.elapsed().as_secs_f64() * 1e3 }, signature))
 }
 
 fn frame_of(at: &At, program: &Program) -> Result<u32> {
@@ -1035,10 +1057,10 @@ fn parse_nums<const N: usize>(s: &str, what: &str) -> Result<[f64; N]> {
     v.try_into().map_err(|_| anyhow::anyhow!("{what}: expected {N} comma-separated numbers, got {s:?}"))
 }
 
-fn render(common: &Common, out: &str, quality: &str, from: Option<f64>, to: Option<f64>, no_encode: bool, shot: Option<usize>) -> Result<()> {
+fn render(common: &Common, out: &str, quality: &str, from: Option<f64>, to: Option<f64>, no_encode: bool, shot: Option<usize>, checkpoints:&checkpoint::Options) -> Result<()> {
     let quality = Quality::parse(quality)?;
     let total_t = Instant::now();
-    let mut s = open(common)?;
+    let (mut s, signature) = compile_session(common, (!no_encode).then_some((checkpoints, out)))?;
     let fps = s.program.fps();
     let (from, to) = match shot {
         None => (from, to),
@@ -1078,30 +1100,35 @@ fn render(common: &Common, out: &str, quality: &str, from: Option<f64>, to: Opti
     }
 
     let present = Present::for_video(&s.engine.gpu, w, h);
-    let mut sink = if no_encode { None } else { Some(VideoSink::new(&s.engine.gpu, &present.target, fps, quality, out, wav.as_deref())?) };
     let t = Instant::now();
-    let mut told = Instant::now();
-    for f in first..last {
-        s.program.render_frame(&mut s.engine, f)?;
-        // A slow render (path tracing) says how far it is every few seconds.
-        if told.elapsed().as_secs_f64() > 5.0 {
-            told = Instant::now();
-            s.engine.gpu.wait_idle();
-            let done = (f - first + 1) as f64;
-            let per = t.elapsed().as_secs_f64() / done;
-            let left = per * (last - f - 1) as f64;
-            eprintln!("frame {}/{} · {:.2} s per frame · about {} left", f - first + 1, last - first, per, if left >= 90.0 { format!("{:.0} min", left / 60.0) } else { format!("{left:.0} s") });
+    if let Some(step) = checkpoints.interval(last-first, fps, out).filter(|_| !no_encode) {
+        let job = checkpoint::Job { start:first, end:last, step, quality, audio:wav.as_deref(), out, keep:checkpoints.keep() };
+        job.draw(&mut s, &present, &signature)?;
+    } else {
+        let mut sink = if no_encode { None } else { Some(VideoSink::new(&s.engine.gpu, &present.target, fps, quality, out, wav.as_deref())?) };
+        let mut told = Instant::now();
+        for f in first..last {
+            s.program.render_frame(&mut s.engine, f)?;
+            // A slow render (path tracing) says how far it is every few seconds.
+            if told.elapsed().as_secs_f64() > 5.0 {
+                told = Instant::now();
+                s.engine.gpu.wait_idle();
+                let done = (f - first + 1) as f64;
+                let per = t.elapsed().as_secs_f64() / done;
+                let left = per * (last - f - 1) as f64;
+                eprintln!("frame {}/{} · {:.2} s per frame · about {} left", f - first + 1, last - first, per, if left >= 90.0 { format!("{:.0} min", left / 60.0) } else { format!("{left:.0} s") });
+            }
+            if let Some(sink) = &mut sink {
+                present.draw(&s.engine.gpu, s.program.output().view);
+                sink.push_frame(&s.engine.gpu)?;
+            } else if f % 8 == 7 {
+                s.engine.gpu.wait_idle();
+            }
         }
-        if let Some(sink) = &mut sink {
-            present.draw(&s.engine.gpu, s.program.output().view);
-            sink.push_frame(&s.engine.gpu)?;
-        } else if f % 8 == 7 {
-            s.engine.gpu.wait_idle();
+        match sink {
+            Some(sink) => sink.finish(&s.engine.gpu)?,
+            None => s.engine.gpu.wait_idle(),
         }
-    }
-    match sink {
-        Some(sink) => sink.finish(&s.engine.gpu)?,
-        None => s.engine.gpu.wait_idle(),
     }
     if let Some(p) = &wav {
         let _ = std::fs::remove_file(p);
@@ -2467,7 +2494,7 @@ fn main() -> ExitCode {
         _ => false,
     };
     let prepared = match &mut cli.command {
-        Cmd::Render { common, .. } | Cmd::Frame { common, .. } | Cmd::Sheet { common, .. } | Cmd::InspectMotion { common, .. } | Cmd::Race { common, .. } | Cmd::Review { common, .. } | Cmd::Stats { common, .. } | Cmd::Probe { common, .. } | Cmd::Table { common, .. }
+        Cmd::Preview { common, .. } | Cmd::Critique { common, .. } | Cmd::Render { common, .. } | Cmd::Frame { common, .. } | Cmd::Sheet { common, .. } | Cmd::InspectMotion { common, .. } | Cmd::Race { common, .. } | Cmd::Review { common, .. } | Cmd::Stats { common, .. } | Cmd::Probe { common, .. } | Cmd::Table { common, .. }
         | Cmd::Check { common, .. } | Cmd::Graph { common, .. } | Cmd::Inspect { common, .. } | Cmd::Audio { common, .. } | Cmd::Profile { common, .. } | Cmd::Serve { common, .. } | Cmd::Web { common, .. } | Cmd::View { common, .. } => {
             if is_view && !scene_cmd::is_scene(&common.script) {
                 Err(anyhow::anyhow!("`sw view` shows scene files (NAME.scene.json); for a script use `sw frame` or `sw sheet`"))
@@ -2496,6 +2523,9 @@ fn main() -> ExitCode {
         Cmd::Query{file,path,at}=>query::query_cmd(file,path,at),
         Cmd::Evaluate{file,field,at,normal,uv,time}=>scene_cmd::evaluate_cmd(file,field,at,normal,uv,*time),
         Cmd::Sample{file,path,points,seed}=>scene_cmd::sample_cmd(file,path,*points,*seed),
+        Cmd::Preview { common, options } => critique::run(common, options, true),
+        Cmd::Critique { common, options } => critique::run(common, options, false),
+        Cmd::Direct { options } => direct_cmd::run(options),
         Cmd::Verify{file,spec:Some(spec),..} => objective::run(file,spec,false,None),
         Cmd::Verify{file,..} => motion::verify(file),
         Cmd::Examples{action} => examples::run(action),
@@ -2515,7 +2545,7 @@ fn main() -> ExitCode {
             ESTIMATE.store(true, std::sync::atomic::Ordering::Relaxed);
             frame(common, &At { at: Some(*at), frame: None, node: None }, &out)
         }
-        Cmd::Render { common, out, quality, from, to, no_encode, shot } => render(common, out, quality, *from, *to, *no_encode, *shot),
+        Cmd::Render { common, out, quality, from, to, no_encode, shot, checkpoints } => render(common, out, quality, *from, *to, *no_encode, *shot, checkpoints),
         Cmd::Frame { common, at, out } => frame(common, at, out),
         Cmd::Sheet { common, count, times, from, to, cols, tile, node, out } => sheet(common, *count, times.as_deref(), (*from, *to), *cols, *tile, node.as_deref(), out),
         Cmd::Race { common, times, json } => race_cmd(common, times.as_deref(), *json),

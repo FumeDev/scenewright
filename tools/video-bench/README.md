@@ -31,6 +31,20 @@ The brief is identical apart from engine and skill instructions. Every agent get
 
 The base image, distribution packages and Rust stable toolchain can change. Review setup.log for actual versions. Software rendering performance may differ substantially from a GPU workstation. Procedural asset rules and engine use are prompt instructions. Inspect the sources and events before judging compliance.
 
+## Optional prebuilt SceneWright environment
+
+For repeat runs, use an already available trusted Blaxel image built with the [Linux image recipe](../linux/README.md). Supply the Blaxel image ID and the 64-character SHA-256 from the matching local build's `/opt/sw/runtime.digest`. A local Docker tag alone cannot identify a remote image. Leave `SW_LINUX_BUNDLE` unset for this mode.
+
+```sh
+# Preview the selection locally. No credentials or paid jobs are needed.
+python3 tools/video-bench/run.py --tools scenewright --prompts 1 \
+  --sw-image "$SW_BLAXEL_IMAGE" --sw-digest "$SW_BLAXEL_DIGEST"
+```
+
+The launcher also reads those two environment variables automatically. Only SceneWright uses the selected image. Blender and HyperFrames retain their normal setup. For a paid run the usual `uv run` and explicit `--run` apply.
+
+The prebuilt route skips installation, compilation, bundle upload and worker upload. Before passing any key to the proxy, the launcher checks the requested digest against the embedded manifest and verifies its files, installed skill, local worker hash and executable availability. A mismatch fails the attempt and requests sandbox cleanup. The run records the image in `image`, the manifest fingerprint in `revision` and retrieves `runtime.digest`, `runtime.sha256` and `setup.log` for inspection. A fingerprint detects drift in a trusted image. It cannot establish trust in an unknown image.
+
 ## Results
 
 A fresh directory under out/video-bench/ (or a new path specified by --out) contains summary.csv and one directory per attempt. Results include prompt.txt, result.json, Codex events.jsonl, logs and, on successful delivery, video.mp4, ffprobe metadata and source.tar.gz. Treat generated code and archives as untrusted. The format check verifies resolution, average frame rate and duration within 0.1 seconds. It does not score visual quality. Failed runs produce a nonzero batch exit. Missing usage is unknown, never reported as free.

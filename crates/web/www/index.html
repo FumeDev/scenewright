@@ -111,6 +111,8 @@ globalThis.__sw = {
   measure: (text, style) => Array.from(session.measure(text, style)),
   words: (text, style) => session.words(text, style),
   pathBounds: (d) => Array.from(session.pathBounds(d)),
+  inlineScene: (ops, from, view) => session.inlineScene(ops, from, view),
+  inspectScene: (ops, from) => session.inspectScene(ops, from),
   bvh: (meshes) => session.bvh(meshes),
   log: (message) => console.log("[script]", message),
   option: (name) => (name === "tier" && query.has("realtime") ? "realtime" : ""),

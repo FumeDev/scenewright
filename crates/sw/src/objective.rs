@@ -46,6 +46,29 @@ fn image_loss(file: &Path, dir: &Path, scene: &Scene, r: &Reference) -> Result<f
         .resize_exact(w, h, image::imageops::FilterType::Lanczos3)
         .to_rgb8();
     let target = crate::image_error::Target::new(r, dir, &target)?;
+    let frame = render_plate(
+        file,
+        scene,
+        [w, h],
+        samples,
+        r.at.unwrap_or(0.),
+        r.camera.as_deref(),
+        true,
+    )?;
+    target.compare(&frame)
+}
+
+/// Render a candidate scene as a normal view. Fit always requests the path
+/// tracer. The director can keep the scene's own rendering engine.
+pub(super) fn render_plate(
+    file: &Path,
+    scene: &Scene,
+    [w, h]: [u32; 2],
+    samples: u32,
+    at: f64,
+    camera: Option<&str>,
+    pathtrace: bool,
+) -> Result<image::RgbImage> {
     // Sibling of the original keeps relative asset paths intact. Exclusive creation protects user files.
     let input = Scratch::write(
         file.parent().unwrap_or(Path::new(".")),
@@ -57,17 +80,19 @@ fn image_loss(file: &Path, dir: &Path, scene: &Scene, r: &Reference) -> Result<f
     cmd.arg("view")
         .arg(&input.0)
         .args([
-            "--pathtrace",
             "--size",
             &format!("{w}x{h}"),
             "--samples",
             &samples.to_string(),
             "-t",
-            &r.at.unwrap_or(0.).to_string(),
+            &at.to_string(),
             "-o",
         ])
         .arg(&output.0);
-    if let Some(cam) = &r.camera {
+    if pathtrace {
+        cmd.arg("--pathtrace");
+    }
+    if let Some(cam) = camera {
         cmd.arg("--camera").arg(cam);
     }
     let res = cmd.output()?;
@@ -76,8 +101,7 @@ fn image_loss(file: &Path, dir: &Path, scene: &Scene, r: &Reference) -> Result<f
         "image evaluation: {}",
         String::from_utf8_lossy(&res.stderr)
     );
-    let frame = image::open(&output.0)?.to_rgb8();
-    target.compare(&frame)
+    Ok(image::open(&output.0)?.to_rgb8())
 }
 pub fn run(file: &Path, spec_path: &Path, fit: bool, out: Option<&Path>) -> Result<()> {
     let spec: Spec = serde_json::from_str(&fs::read_to_string(spec_path)?)?;

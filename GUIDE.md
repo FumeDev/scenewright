@@ -1,6 +1,8 @@
 # Working with Scenewright
 
-Two things can be made, and the second is built on the first:
+For new **3D films**, start with `sw examples show author.ts` and [Native scenes inside films](SW_AGENT_GUIDE.md#native-scenes-inside-films). Use `studio()` and `material` from `scenewright/author` for shared geometry, typed animation, lighting, shadows and cameras. Use the native depth, masks, transforms and camera inside WGSL effects. For physical mechanisms, see `sw examples show mechanism.ops.ts` and [Mechanisms](SW_AGENT_GUIDE.md#mechanisms-timed-handoffs-and-collision-checks). For complex tracking or lighting try [sw direct](SW_AGENT_GUIDE.md#direct-a-native-shot). Before delivery run `sw preview FILE --budget 3s --json -o review.png`, open the sheet, then check motion with `sw critique FILE --all --json`. [Preview and recovery](SW_AGENT_GUIDE.md#adaptive-previews-and-motion-diagnostics) covers findings and resumable renders.
+
+Two editable formats work together.
 
 - a **scene** — a 3D place in a text file (`room.scene.json`) that you change with operations and read
   back as facts and pictures. Start here for anything 3D.

@@ -23,6 +23,7 @@ pub mod micromesh;
 pub mod sequence;
 pub mod verify;
 pub mod contact;
+pub mod direct;
 mod drivers;
 pub mod eval;
 pub mod field;

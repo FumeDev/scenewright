@@ -45,6 +45,8 @@ pub const LIBS: &[(&str, &str, &str)] = &[
     ("scenewright/face", "scenewright/face.ts", include_str!("../../../lib/scenewright/face.ts")),
     ("scenewright/solid", "scenewright/solid.ts", include_str!("../../../lib/scenewright/solid.ts")),
     ("scenewright/shape", "scenewright/shape.ts", include_str!("../../../lib/scenewright/shape.ts")),
+    ("scenewright/author", "scenewright/author.ts", include_str!("../../../lib/scenewright/author.ts")),
+    ("scenewright/mechanism", "scenewright/mechanism.ts", include_str!("../../../lib/scenewright/mechanism.ts")),
     ("scenewright/scene", "scenewright/scene.ts", include_str!("../../../lib/scenewright/scene.ts")),
     ("scenewright/particles", "scenewright/particles.ts", include_str!("../../../lib/scenewright/particles.ts")),
     ("scenewright/world", "scenewright/world.ts", include_str!("../../../lib/scenewright/world.ts")),
@@ -525,8 +527,26 @@ pub fn host_words(fonts: &mut Fonts, text: &str, style: &str) -> String {
 /// A scene file placed and flattened for the renderers (see `scene::lower`), as JSON.
 pub fn host_scene(file: &Path, view: &str) -> std::result::Result<String, String> {
     let scene = crate::scene::Scene::load(file).map_err(|e| e.0)?;
+    let resolved = crate::scene::eval::resolve(&scene).map_err(|e| format!("{}: {}", file.display(), e.0))?;
+    lower_scene(&scene, &resolved, file, view)
+}
+
+/// Shared by the native and browser hosts. Inline scenes follow exactly the same
+/// operation validation, placement and lowering path as a scene read from disk.
+pub fn host_inline_scene(ops: &str, dir: &Path, view: Option<&str>) -> std::result::Result<String, String> {
+    let ops: Vec<serde_json::Value> = serde_json::from_str(ops).map_err(|e| format!("scene operations: {e}"))?;
+    let empty = crate::scene::Scene { dir: dir.to_path_buf(), ..Default::default() };
+    let applied = crate::scene::ops::apply(&empty, &ops).map_err(|e| e.0)?;
+    if let Some(view) = view {
+        lower_scene(&applied.scene, &applied.resolved, Path::new("inline scene"), view)
+    } else {
+        Ok(crate::scene::report::describe_json(&applied.scene, &applied.resolved).to_string())
+    }
+}
+
+fn lower_scene(scene: &crate::scene::Scene, resolved: &crate::scene::eval::Resolved, file: &Path, view: &str) -> std::result::Result<String, String> {
     let view: crate::scene::lower::View = serde_json::from_str(view).map_err(|e| format!("scene view: {}", crate::scene::explain_serde(&e.to_string())))?;
-    let out = crate::scene::lower::lower(&scene, &view).map_err(|e| format!("{}: {}", file.display(), e.0))?;
+    let out = crate::scene::lower::lower_resolved(scene, resolved, &view).map_err(|e| format!("{}: {}", file.display(), e.0))?;
     Ok(out.to_string())
 }
 
@@ -1053,6 +1073,22 @@ fn run_module(path:&Path, fonts:&mut Fonts, operations:bool, preview:Option<Prev
                     let full = if Path::new(&file).is_absolute() { PathBuf::from(&file) } else { root.join(normalize(&dir.join(&file))) };
                     s.borrow_mut().touched.push(normalize(&full));
                     host_scene(&full, &view).map_err(|m| rquickjs::Exception::throw_message(&ctx, &m))
+                })?,
+            )?;
+            let s = state.clone();
+            host.set(
+                "inlineScene",
+                Function::new(ctx.clone(), move |ctx: Ctx<'_>, ops: String, from: String, view: String| -> rquickjs::Result<String> {
+                    let dir = s.borrow().root.join(Path::new(&from).parent().unwrap_or(Path::new("")));
+                    host_inline_scene(&ops, &dir, Some(&view)).map_err(|m| rquickjs::Exception::throw_message(&ctx, &m))
+                })?,
+            )?;
+            let s = state.clone();
+            host.set(
+                "inspectScene",
+                Function::new(ctx.clone(), move |ctx: Ctx<'_>, ops: String, from: String| -> rquickjs::Result<String> {
+                    let dir = s.borrow().root.join(Path::new(&from).parent().unwrap_or(Path::new("")));
+                    host_inline_scene(&ops, &dir, None).map_err(|m| rquickjs::Exception::throw_message(&ctx, &m))
                 })?,
             )?;
             let s = state.clone();

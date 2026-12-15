@@ -7,19 +7,28 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 import uuid
 from pathlib import Path
-from dotenv import dotenv_values
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 TOOLS = ("scenewright", "hyperframes", "blender")
 MODEL = "gpt-6.3-astra"
+BASE_IMAGE = "blaxel/node-slim:latest"
+NEW_EXAMPLES = (
+    "examples/author.ts",
+    "examples/scenes/mechanism.ops.ts",
+    "examples/scenes/direct.json",
+    "examples/scenes/rig.ops.json",
+)
 
 
 def keys():
+    from dotenv import dotenv_values
+
     d = dotenv_values(
         ROOT.parent / "latted/fun-little-book-thing/.env", interpolate=False
     )
@@ -73,7 +82,53 @@ async def execute(s, command, name, secret=False, path=None):
         raise RuntimeError(f"{name} {r.status} ({r.exit_code})")
 
 
-async def setup(s, tool, revision):
+def prebuilt_config(image, digest, bundle):
+    """Validate image selection before loading credentials or allocating a VM."""
+    if not image and not digest:
+        return {}
+    if bundle:
+        raise ValueError("Select one of SW_LINUX_BUNDLE or a prebuilt image")
+    if not image or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@/:-]*", image):
+        raise ValueError("Provide a Blaxel image ID with --sw-image")
+    match = re.fullmatch(r"(?:sha256:)?([a-fA-F0-9]{64})", digest or "")
+    if not match:
+        raise ValueError("Provide the 64-hex runtime digest with --sw-digest")
+    return dict(prebuilt_image=image, revision="sha256:" + match[1].lower())
+
+
+async def verify_image(s, revision):
+    """Require the chosen runtime manifest and the launcher's exact worker."""
+    expected = revision.removeprefix("sha256:")
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError("Invalid runtime digest")
+    worker = hashlib.sha256((HERE / "worker.py").read_bytes()).hexdigest()
+    await execute(
+        s,
+        f"""(
+set -eu
+echo "Checking prebuilt SceneWright runtime {expected}"
+test "$(cat /opt/sw/runtime.digest)" = "{expected}"
+echo '{expected}  /opt/sw/runtime.sha256' | sha256sum --strict -c -
+sha256sum --strict --quiet -c /opt/sw/runtime.sha256
+echo '{worker}  /root/worker.py' | sha256sum --strict -c -
+sha256sum --strict --quiet -c /root/skills.sha256
+codex --version
+runuser -u filmmaker -- test -w /work
+runuser -u filmmaker -- test -r /home/filmmaker/.agents/skills/scenewright/SKILL.md
+runuser -u filmmaker -- sw direct --help
+runuser -u filmmaker -- ffmpeg -version
+runuser -u filmmaker -- ffprobe -version
+) >/tmp/setup.log 2>&1""",
+        "verify-image",
+    )
+
+
+async def setup(s, tool, revision, prebuilt=False):
+    if prebuilt:
+        if tool != "scenewright":
+            raise ValueError("The prebuilt image is only for SceneWright")
+        await verify_image(s, revision)
+        return
     if tool == "scenewright" and revision.startswith("sha256:"):
         with open(os.environ["SW_LINUX_BUNDLE"], "rb") as f:
             i = 0
@@ -82,6 +137,12 @@ async def setup(s, tool, revision):
                 i += 1
         await s.fs.write("/tmp/sw.sha256", revision[7:] + "  /tmp/sw-bundle.tgz\n")
     elif tool == "scenewright":
+        # Older revisions remain runnable before the new files land at HEAD.
+        available = subprocess.check_output(
+            ["git", "ls-tree", "-r", "--name-only", revision, "--", *NEW_EXAMPLES],
+            cwd=ROOT,
+            text=True,
+        ).splitlines()
         archive = subprocess.check_output(
             [
                 "git",
@@ -98,6 +159,7 @@ async def setup(s, tool, revision):
                 "examples/scenes/surfaces.ops.ts",
                 "examples/scenes/dominoes.ops.json",
                 "examples/scenes/motion.ops.ts",
+                *available,
                 "npm/skills/scenewright",
                 "*.md",
             ],
@@ -140,9 +202,10 @@ else: raise SystemExit(1)
         )
 
 
-async def agent(s, tool, prompt, path):
+async def agent(s, tool, prompt, path, prebuilt=False):
     await s.fs.write("/root/prompt", prompt)
-    await s.fs.write("/root/worker.py", (HERE / "worker.py").read_text())
+    if not prebuilt:
+        await s.fs.write("/root/worker.py", (HERE / "worker.py").read_text())
     await execute(
         s,
         f"python3 /root/worker.py {MODEL} {tool} >/root/agent.log 2>&1",
@@ -237,6 +300,8 @@ async def run_one(S, path, row, prompt):
     path.mkdir(parents=True)
     name = "video-" + uuid.uuid4().hex[:16]
     row.update(sandbox=name, model=MODEL, reasoning="medium", status="started")
+    prebuilt = bool(row.get("prebuilt_image"))
+    row["image"] = row.get("prebuilt_image", BASE_IMAGE)
     row["skill"] = {
         "blender": "Blender MCP official guides with benchmark adapter",
         "hyperframes": "HeyGen official skills",
@@ -255,17 +320,17 @@ async def run_one(S, path, row, prompt):
         s = await S.create(
             dict(
                 name=name,
-                image="blaxel/node-slim:latest",
+                image=row["image"],
                 region="us-pdx-1",
                 memory=8192,
             )
         )
-        await setup(s, row["tool"], row.get("revision"))
+        await setup(s, row["tool"], row.get("revision"), prebuilt)
         await prepare_tool(s, row["tool"])
         row["setup_seconds"] = round(time.monotonic() - started, 3)
         save()
         print(path.name, "running Codex", flush=True)
-        await agent(s, row["tool"], prompt, path)
+        await agent(s, row["tool"], prompt, path, prebuilt)
         await collect(s, path, row)
         row["status"] = "ok"
     except asyncio.CancelledError:
@@ -280,6 +345,8 @@ async def run_one(S, path, row, prompt):
         try:
             if s:
                 logs = ["/tmp/setup.log"]
+                if prebuilt:
+                    logs.extend(["/opt/sw/runtime.sha256", "/opt/sw/runtime.digest"])
                 if "setup_seconds" in row:
                     logs.extend(
                         [
@@ -349,8 +416,6 @@ def summary(folder):
 
 
 async def main():
-    import re
-
     parser = argparse.ArgumentParser(
         description="Preview by default. --run starts paid Blaxel and OpenAI jobs."
     )
@@ -361,6 +426,16 @@ async def main():
     )
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument(
+        "--sw-image",
+        default=os.environ.get("SW_BLAXEL_IMAGE"),
+        help="Use this trusted prebuilt Blaxel sandbox image for SceneWright only",
+    )
+    parser.add_argument(
+        "--sw-digest",
+        default=os.environ.get("SW_BLAXEL_DIGEST"),
+        help="Expected SHA-256 from the local image's /opt/sw/runtime.digest",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         default=ROOT / "out/video-bench" / time.strftime("%Y%m%d-%H%M%S"),
@@ -368,6 +443,14 @@ async def main():
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("jobs must be positive")
+    image = {}
+    if "scenewright" in args.tools:
+        try:
+            image = prebuilt_config(
+                args.sw_image, args.sw_digest, os.environ.get("SW_LINUX_BUNDLE")
+            )
+        except ValueError as e:
+            parser.error(str(e))
     bodies = prompts()
     plan = {}
     for i in args.prompts:
@@ -378,10 +461,13 @@ async def main():
                     prompt=i,
                     tool=tool,
                     seconds=int(re.search(r"(\d+)-second", bodies[i])[1]),
+                    **(image if tool == "scenewright" else {}),
                 ),
                 brief(bodies[i], tool),
             )
     print(MODEL, "medium", len(plan), "runs", args.out)
+    if image:
+        print("SceneWright prebuilt", image["prebuilt_image"], image["revision"])
     if not args.run:
         print("Preview only. Use --run to launch.", " ".join(plan))
         return
@@ -390,7 +476,7 @@ async def main():
     from blaxel.core import SandboxInstance
 
     args.out.mkdir(parents=True, exist_ok=False)
-    if "scenewright" in args.tools:
+    if "scenewright" in args.tools and not image:
         if bundle := os.environ.get("SW_LINUX_BUNDLE"):
             with open(bundle, "rb") as f:
                 revision = "sha256:" + hashlib.file_digest(f, "sha256").hexdigest()

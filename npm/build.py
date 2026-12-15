@@ -1,6 +1,10 @@
-"""Build from committed engine sources and the local npm wrapper on Apple Silicon."""
-import json, os, platform, re, shutil, subprocess, tempfile
+"""Pack the Apple Silicon CLI. Use --working-tree to qualify uncommitted sources locally."""
+import argparse, json, os, platform, re, shutil, subprocess, tempfile
 from pathlib import Path
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--working-tree", action="store_true", help="test local engine changes without a commit")
+args = parser.parse_args()
 
 base = Path(__file__).resolve().parent
 root = base.parent
@@ -16,8 +20,27 @@ def run(*args, cwd=source):
 # Unpack into a fresh workspace, reusing only compiled dependencies.
 with tempfile.TemporaryDirectory(dir=out) as tmp:
     src = Path(tmp)
-    archive = run('git','archive','HEAD','LICENSE','Cargo.toml','Cargo.lock','crates','lib','SW_AGENT_GUIDE.md','examples/first.ts','examples/agent-kit.ts','examples/scenes/chain.ops.ts','examples/scenes/surfaces.ops.ts','examples/scenes/dominoes.ops.json','examples/scenes/motion.ops.ts','examples/studies.ts','examples/study-grid.ts','examples/scenes/study-finish.ops.ts',cwd=root)
-    subprocess.run(['tar','-xf','-'], input=archive, cwd=src, check=True)
+    inputs = [
+        'LICENSE', 'Cargo.toml', 'Cargo.lock', 'crates', 'lib', 'SW_AGENT_GUIDE.md', 'GUIDE.md',
+        'examples/first.ts', 'examples/agent-kit.ts', 'examples/author.ts', 'examples/scenes/direct.json',
+        'examples/scenes/rig.ops.json', 'examples/scenes/mechanism.ops.ts', 'examples/scenes/chain.ops.ts',
+        'examples/scenes/surfaces.ops.ts', 'examples/scenes/dominoes.ops.json', 'examples/scenes/motion.ops.ts',
+        'examples/studies.ts', 'examples/study-grid.ts', 'examples/scenes/study-finish.ops.ts',
+    ]
+    if args.working_tree:
+        # Keep the normal release path pinned to HEAD. Restrict development
+        # builds to the same source directories and explicit example files.
+        paths = run('git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', *inputs, cwd=root)
+        for name in paths.decode().split('\0'):
+            if not name or not (root/name).is_file():
+                continue
+            if not (root/name).resolve().is_relative_to(root):
+                raise SystemExit(f'Input outside checkout: {name}')
+            (src/name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(root/name, src/name)
+    else:
+        archive = run('git', 'archive', 'HEAD', *inputs, cwd=root)
+        subprocess.run(['tar','-xf','-'], input=archive, cwd=src, check=True)
     main = src/'crates/sw/src/main.rs'
     # The npm launcher supplies SW_LIB. Omit the checkout-specific fallback.
     main.write_text(main.read_text().replace('Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lib")','PathBuf::from("lib")'))
@@ -33,6 +56,7 @@ with tempfile.TemporaryDirectory(dir=out) as tmp:
     refs=stage/'skills/scenewright/references'
     refs.mkdir(exist_ok=True)
     shutil.copy2(src/'SW_AGENT_GUIDE.md',refs)
+    shutil.copy2(src/'GUIDE.md',refs)
     # The native executable already embeds the compressed shaders and function table.
     shutil.copytree(src/'lib',stage/'lib',ignore=shutil.ignore_patterns('shaders.bin','functions.json'))
     shutil.copytree(src/'examples',stage/'examples')

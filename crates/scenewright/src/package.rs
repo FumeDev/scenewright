@@ -110,17 +110,17 @@ pub fn relative_to(root: &Path, file: &Path) -> PathBuf {
 /// One documented export of a TypeScript module.
 pub struct Export {
     pub name: String,
-    /// "function", "interface", "type" or "const".
+    /// "function", "interface", "class", "type" or "const".
     pub kind: &'static str,
     /// The declaration up to its body, on one or more lines.
     pub signature: String,
     /// The doc comment's text, without the comment marks.
     pub doc: String,
-    /// For interfaces: the whole body (fields with their comments).
+    /// Interface fields or public class method signatures, with their comments.
     pub body: Option<String>,
 }
 
-/// The exported functions, interfaces, types and constants of a TypeScript source, with the doc
+/// The exported functions, classes, interfaces, types and constants of a TypeScript source, with the doc
 /// comment that precedes each. A reader for humans and models, not a parser: it follows the
 /// engine library's style (declarations start at the beginning of a line).
 pub fn exports(source: &str) -> Vec<Export> {
@@ -137,6 +137,8 @@ pub fn exports(source: &str) -> Vec<Export> {
             ("function", r)
         } else if let Some(r) = rest.strip_prefix("interface ") {
             ("interface", r)
+        } else if let Some(r) = rest.strip_prefix("class ") {
+            ("class", r)
         } else if let Some(r) = rest.strip_prefix("type ") {
             ("type", r)
         } else if let Some(r) = rest.strip_prefix("const ") {
@@ -146,6 +148,11 @@ pub fn exports(source: &str) -> Vec<Export> {
             continue;
         };
         let name: String = after.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        if name.is_empty() {
+            // A re-export such as `export type { T } from "..."`, with no local body.
+            i += 1;
+            continue;
+        }
         // The doc comment directly above.
         let mut doc = String::new();
         if i > 0 && lines[i - 1].trim_end().ends_with("*/") {
@@ -177,6 +184,49 @@ pub fn exports(source: &str) -> Vec<Export> {
                     j += 1;
                 }
                 signature = signature.trim_end().trim_end_matches('{').trim_end().to_string();
+            }
+            "class" => {
+                // Library style: one-line method declarations indented two spaces.
+                // Keep inline object types and defaults in the argument list.
+                signature = rest.trim_end().trim_end_matches('{').trim_end().to_string();
+                let mut text = String::new();
+                let mut comment = String::new();
+                while j + 1 < lines.len() && !line.trim_end().ends_with('}') {
+                    j += 1;
+                    let l = lines[j];
+                    if l == "}" {
+                        break;
+                    }
+                    if l.starts_with("  /**") || l.starts_with("   *") {
+                        comment.push_str(l);
+                        comment.push('\n');
+                        continue;
+                    }
+                    let Some(member) = l.strip_prefix("  ").filter(|s| !s.starts_with(' ')) else {
+                        continue;
+                    };
+                    if !member.starts_with("private ") && !member.starts_with("protected ") && !member.starts_with("constructor(") {
+                        if let Some(start) = member.find('(') {
+                            let mut depth = 0;
+                            for (offset, c) in member.char_indices().filter(|(n, _)| *n >= start) {
+                                match c {
+                                    '(' => depth += 1,
+                                    ')' => depth -= 1,
+                                    '{' if depth == 0 => {
+                                        text.push_str(&comment);
+                                        text.push_str("  ");
+                                        text.push_str(member[..offset].trim_end());
+                                        text.push_str(";\n");
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    comment.clear();
+                }
+                body = Some(text);
             }
             "interface" => {
                 signature = rest.trim_end().trim_end_matches('{').trim_end().to_string();
@@ -225,6 +275,28 @@ mod tests {
         assert_eq!(e[0].signature, "function thing(size: number, options: { id?: string } = {}): Tex");
         assert_eq!(e[0].doc, "Draw a thing.\n  thing(1)");
         assert!(e[1].body.as_deref().unwrap().contains("size?: number;"));
+    }
+
+    #[test]
+    fn class_docs_show_the_public_api_without_implementation_details() {
+        let src = r#"export type { A } from "./a";
+/** Make a frame. */
+export class Frame {
+  private config = 1;
+  private read() { return this.config; }
+  /** Project this point. */
+  project(v: { x: number }, options = {}): number {
+    return v.x;
+  }
+  get depth(): number { return this.read(); }
+}
+export const next = 1;
+"#;
+        let e = exports(src);
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].signature, "class Frame");
+        assert_eq!(e[0].body.as_deref(), Some("  /** Project this point. */\n  project(v: { x: number }, options = {}): number;\n  get depth(): number;\n"));
+        assert_eq!(e[1].name, "next");
     }
 
     #[test]

@@ -32,12 +32,12 @@ struct Geometry {
     bounds: Aabb,
     surface: Option<Surface>,
 }
-pub(super) struct Source {
+pub(in crate::scene) struct Source {
     fixed: Option<Geometry>,
     base: Option<Arc<Built>>,
     cloth: Option<physics::ClothBake>,
 }
-pub(super) type Cache = BTreeMap<String, Arc<Source>>;
+pub(in crate::scene) type Cache = BTreeMap<String, Arc<Source>>;
 
 impl Source {
     fn new(s: &Scene, r: &Resolved, path: &str, obj: &Object, shape: &Shape) -> Result<Self> {
@@ -169,7 +169,7 @@ impl Geometry {
     }
 }
 
-pub(super) struct Probe {
+pub(in crate::scene) struct Probe {
     grid: [usize; 2],
     objects: Vec<(String, bool, Arc<Source>)>,
     diagnostics: Vec<String>,
@@ -232,7 +232,7 @@ fn rect(p: &Pose, aspect: f64, b: Aabb, grid: [usize; 2]) -> ([usize; 2], [usize
 }
 
 impl Probe {
-    pub(super) fn new(
+    pub(in crate::scene) fn new(
         s: &Scene,
         r: &Resolved,
         rule: &Rule,
@@ -296,7 +296,13 @@ impl Probe {
             diagnostics,
         })
     }
-    pub(super) fn measure(&self, s: &Scene, r: &Resolved, p: &Pose, t: f64) -> Result<Visibility> {
+    pub(in crate::scene) fn measure(&self, s: &Scene, r: &Resolved, p: &Pose, t: f64) -> Result<Visibility> {
+        self.trace(s, r, p, t, None)
+    }
+    /// Optionally retain a row-major mask of visible subject cells for photometric evaluation.
+    pub(in crate::scene) fn trace(
+        &self, s: &Scene, r: &Resolved, p: &Pose, t: f64, mut mask: Option<&mut Vec<bool>>,
+    ) -> Result<Visibility> {
         let [w, h] = self.grid;
         let [width, height] = s.render.size();
         let aspect = width as f64 / height as f64;
@@ -355,6 +361,9 @@ impl Probe {
         let mut visible = 0;
         let mut blocker_rays = BTreeMap::new();
         for (depth, barrier) in hits {
+            if let Some(m) = &mut mask {
+                m.push(depth.is_finite() && barrier.is_none());
+            }
             if !depth.is_finite() {
                 continue;
             }

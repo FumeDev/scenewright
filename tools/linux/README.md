@@ -17,3 +17,21 @@ Keep the extracted tree together. Copy the entire `skills/scenewright` folder to
 Use a Debian 12 x64 builder with stable Rust, npm, Python 3, build-essential, pkg-config, libfontconfig1-dev, ffmpeg, fonts-dejavu-core, libvulkan1 and mesa-vulkan-drivers. Run `bash tools/linux/build.sh` from the root. The script runs a strict smoke test, then writes an archive and checksum to `out/`. Use `python3 tools/test-agent-workflow.py /absolute/path/to/scenewright/bin/sw` from the checkout for the extended test.
 
 The bundle includes third-party software under its own terms. Review source distribution obligations for the selected Debian packages and Rust dependencies before public redistribution.
+
+## Build a local benchmark image
+
+From the repository root, use Docker with BuildKit and Linux amd64 support. The commands below build, smoke-test and inspect the image locally. They use no credentials, publish nothing and start no cloud jobs. Docker needs network access to pull the base images and build dependencies. On Apple Silicon, enable amd64 emulation or use a native amd64 builder for faster Rust compilation.
+
+```sh
+docker build --platform linux/amd64 -f tools/linux/Dockerfile -t scenewright-bench:local .
+docker run --platform linux/amd64 --rm --network none --entrypoint bash scenewright-bench:local -ec '
+  sha256sum --strict --quiet -c /opt/sw/runtime.sha256
+  runuser -u filmmaker -- sw direct --help
+  runuser -u filmmaker -- ffmpeg -version
+  cat /opt/sw/runtime.digest
+'
+```
+
+The builder uses the checked-out files, including local edits, and the Linux bundle above. Dockerfile.dockerignore restricts the build context. Keep credentials, generated files and unrelated data out of the allowed source directories. The runtime includes software Vulkan, FFmpeg, the TypeScript checker, native examples, the official skill and guide, Codex CLI 0.177.4 and the same worker as the benchmark launcher. It follows the [Blaxel sandbox image format](https://docs.blaxel.ai/Sandboxes/Templates) and uses the sandbox API as the entry point.
+
+The Dockerfile pins amd64 base manifests, Rust, TypeScript and Codex. Cargo uses the lockfile. Debian updates and transitive package resolution can still change outputs. The build records installed package versions and hashes the actual runtime files in `/opt/sw/runtime.sha256`. Its SHA-256 is the expected `/opt/sw/runtime.digest` for a prebuilt benchmark. This fingerprint is distinct from a Docker image ID and a Linux bundle checksum. Keep the digest from your trusted build together with the matching Blaxel image ID. The [benchmark launcher](../video-bench/README.md) requires both for prebuilt runs.

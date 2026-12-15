@@ -14,13 +14,18 @@
  *
  * The command line renders a scene file directly (`sw view room.scene.json`), which is `sceneFilm`.
  */
-import { image, measure, materialPages, picture, rect, rgb, scriptStack, text, vector, video, videoInfo, type Signal, type Tex } from "scenewright";
+import { image, measure, materialPages, picture, rect, rgb, scriptStack, text, uid, vector, video, videoInfo, type Signal, type Tex } from "scenewright";
+import type { Operation } from "scenewright/scene";
 import { passes, environment, environmentView, boxMesh, cylinderMesh, gridMesh, latheMesh, model, sphereMesh, stage, torusMesh, type Mesh, type Object3D, type ObjectOptions, type StageOptions } from "scenewright/stage";
 import { solidMesh, type Solid } from "scenewright/solid";
 import { deformed, type Deformation } from "scenewright/deformed";
 import { skinned, type Skin } from "scenewright/character";
 
-declare const __sw: { scene(file: string, from: string, view: string): string; emit(name: string, data: string): void };
+declare const __sw: {
+  scene(file: string, from: string, view: string): string;
+  inlineScene(ops: string, from: string, view: string): string;
+  emit(name: string, data: string): void;
+};
 
 type V3 = [number, number, number];
 
@@ -541,7 +546,7 @@ fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
 }
 
 /** What a lens and sensor add to a finished picture: darker corners, grain. */
-function throughLens(picture: Tex, lens: Lowered["lens"]): Tex {
+function throughLens(picture: Tex, lens: Lowered["lens"], id = "scene.lens"): Tex {
   if (!lens || !(lens.vignette || lens.grain || lens.distortion || lens.dispersion || lens.balance)) return picture;
   return image(`struct Params { vignette: f32, grain: f32, distortion: f32, dispersion: f32, red: f32, green: f32, blue: f32 }
 var picture: texture_2d<f32>;
@@ -567,7 +572,7 @@ fn image(uv: vec2f, t: f32, p: Params) -> vec4f {
     let mid = 4.0 * luma(rgb) * (1.0 - min(luma(rgb), 1.0));
     rgb += (n.x * 0.75 + n * 0.25) * p.grain * 0.12 * (0.35 + 0.65 * mid);
     return vec4f(max(rgb, vec3f(0.0)), s.a);
-}`, { id: "scene.lens", bind: { picture }, params: {
+}`, { id, bind: { picture }, params: {
   vignette: lens.vignette ?? 0, grain: lens.grain ?? 0, distortion: lens.distortion ?? 0, dispersion: lens.dispersion ?? 0,
   red: lens.balance?.[0] ?? 1, green: lens.balance?.[1] ?? 1, blue: lens.balance?.[2] ?? 1
 } });
@@ -584,6 +589,27 @@ export function world(src: string, view: View = {}): Tex {
   const data = read(src, { transparent: true, ...view, size: film.size, duration: film.duration, fps: film.fps });
   const shot = draw(data, `scene:${src.replace(/^\.\//, "").replace(/\.scene\.json$/, "")}`);
   return data.transparent ? shot : onColor(shot, data.background, "scene.out");
+}
+
+/** The native renderer's output and local-to-draw transforms, retained so
+ * custom passes can reuse the exact same camera and mesh buffers. */
+export function nativeLayer(source: string | Operation[], view: View = {}) {
+  const { size, duration, fps } = videoInfo();
+  const opts = { ...view, size, duration, fps };
+  // Inline drivers and physics need the containing film's clock before
+  // placement, as well as the camera and renderer after placement.
+  const data: Lowered = typeof source === "string" ? read(source, opts)
+    : JSON.parse(__sw.inlineScene(JSON.stringify([...source, { op: "render", size, duration, fps }]),
+        scriptStack()[0]?.file ?? "", JSON.stringify(opts)));
+  if (!data.objects.length) throw new Error("A native layer needs at least one visible shape");
+  const id = uid("world");
+  const stage = draw(data, id, id);
+  const picture = data.transparent || data.pass ? stage : onColor(stage, data.background, id + ".out");
+  return {
+    stage, picture,
+    finish: (texture: Tex) => throughLens(texture, data.lens, uid(id + ".lens")),
+    objects: data.objects.map(o => ({ path: o.id.slice(1), name: id + o.id, size: o.size, matrix: o.matrix })),
+  };
 }
 
 /** A film of one scene alone: what `sw view`, `sw render` and `sw frame` show for a scene file. */

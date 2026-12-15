@@ -143,6 +143,16 @@ impl Session {
         Prepared::path_bounds(d).map(|b| b.to_vec()).map_err(|e| fail(format!("path(): {e}")))
     }
 
+    #[wasm_bindgen(js_name = inlineScene)]
+    pub fn inline_scene(&self, ops: &str, from: &str, view: &str) -> Result<String, JsValue> {
+        script::host_inline_scene(ops, Path::new(from).parent().unwrap_or(Path::new("")), Some(view)).map_err(fail)
+    }
+
+    #[wasm_bindgen(js_name = inspectScene)]
+    pub fn inspect_scene(&self, ops: &str, from: &str) -> Result<String, JsValue> {
+        script::host_inline_scene(ops, Path::new(from).parent().unwrap_or(Path::new("")), None).map_err(fail)
+    }
+
     pub fn bvh(&self, meshes: &str) -> Result<String, JsValue> {
         script::host_bvh(meshes).map_err(fail)
     }

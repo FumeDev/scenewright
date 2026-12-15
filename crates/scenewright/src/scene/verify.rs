@@ -8,7 +8,7 @@ use super::{
     Result, Scene, SceneError, V3,
 };
 mod simplex;
-mod visibility;
+pub(super) mod visibility;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;

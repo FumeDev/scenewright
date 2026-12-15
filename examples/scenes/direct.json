@@ -1,0 +1,17 @@
+{
+  "subject": "arm",
+  "camera": "armTrack",
+  "fill": 0.73,
+  "visibility": 0.92,
+  "azimuth": -24,
+  "elevation": 16,
+  "fov": 32,
+  "samples": 9,
+  "beats": [
+    {"at": 1, "azimuth": -5, "elevation": 24, "fill": 0.78},
+    {"at": 2, "azimuth": 25, "elevation": 18}
+  ],
+  "lighting": "studio",
+  "lightFrames": 2,
+  "lightSamples": 4
+}
