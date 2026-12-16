@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Impossible Knot · Blind screening</title>
+<style>
+*{box-sizing:border-box}body{background:#101212;color:#eff3f2;font:15px/1.5 system-ui,sans-serif;margin:0 auto;padding:24px 3vw 60px;max-width:1480px}
+header,nav,.spread{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+h1{font-size:clamp(24px,3.5vw,48px);letter-spacing:-.05em;margin:0;font-weight:540}
+small,.muted{color:#abb6b4}small{letter-spacing:.12em;font-size:11px;text-transform:uppercase}
+a{color:#98e8c4;text-decoration:none}a:hover{text-decoration:underline}button,select{font:inherit;border:1px solid #46504e;border-radius:8px;background:#202525;color:inherit;padding:8px 14px;cursor:pointer}
+button:hover,button:focus,summary:hover{background:#303938}button.primary{background:#abeccc;color:#081a10;font-weight:600}
+#films{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:18px 0 8px}
+figure{padding:0;margin:0;min-width:0}
+video{background:#060707;display:block;width:100%;aspect-ratio:9/16;max-height:61vh;object-fit:contain;border-radius:10px}
+figcaption{display:flex;justify-content:space-between;align-items:center;gap:4px;margin-top:8px}
+figcaption b{font-size:17px}figcaption button{font-size:12px;padding:3px 9px}
+input{accent-color:#98e8c4;flex:1;min-width:90px;cursor:ew-resize}
+nav{justify-content:flex-start}output{font-variant-numeric:tabular-nums}
+#markers{margin-top:14px;gap:7px}#markers button{font-size:13px;color:#bfcac8;background:transparent}
+section,details{margin-top:22px;border-top:1px solid #34413f;padding-top:14px}
+summary{cursor:pointer;padding:8px 0}h2{margin:4px 0;font-size:23px;font-weight:550;letter-spacing:-.03em}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:14px}td,th{padding:10px 9px;text-align:left;border-bottom:1px solid #313836;white-space:nowrap}th{color:#b5c5c1;font-size:12px;font-weight:500}
+.score{color:#aaf5ce;font-weight:700}.scroll{overflow:auto}.flag{color:#ffc096}#notes p{max-width:90ch}
+@media(max-width:650px){body{padding:14px 10px 40px}#films{gap:6px}button,select{font-size:13px;padding:6px 8px}figcaption{flex-wrap:wrap}figcaption b{font-size:13px}#markers button{padding:4px;font-size:11px}input{flex-basis:50%}}
+</style>
+<header><div><small>11 &nbsp; / &nbsp; 3 films &nbsp; · &nbsp; 30 seconds</small><h1>The Impossible Knot</h1></div><button id="reveal">Reveal engines</button></header>
+<div id="films"></div>
+<nav><button id="play" class="primary">▶ Play all</button><button id="back" aria-label="Previous frame">−1f</button><button id="next" aria-label="Next frame">+1f</button><input id="seek" aria-label="Position" type="range" step="any" min="0" max="30" value="0"><output id="clock">0.00 / 30s</output><select id="rate" aria-label="Speed"><option value=".25">¼×</option><option value=".5">½×</option><option value="1" selected>1×</option></select></nav>
+<nav id="markers"></nav>
+<p id="notice" class="muted">Space toggles playback. Use the arrow keys to step through contact frames. Double-click any film to enlarge it.</p>
+<details><summary>Read the complete brief</summary><p id="brief" style="white-space:pre-wrap"></p></details>
+<section><div class="spread"><h2>Blind judge</h2><button id="show">Show scores</button></div>
+<div hidden id="scores"></div></section>
+<script type="application/json" id="data">__KNOT_DATA__</script>
+<script>
+const $=id=>document.getElementById(id),data=JSON.parse($('data').textContent),clips=data.clips;
+const escapeText=v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const duration=Math.round(clips[0].duration),number=data.number||11;
+$('seek').max=duration;
+$('clock').value='0.00 / '+duration+'s';
+if(data.title){
+ document.title=data.title+' · Blind screening';
+ document.querySelector('header small').textContent=number+' / 3 films · '+duration+' seconds';
+ document.querySelector('header h1').textContent=data.title;
+ const nav=document.createElement('nav');
+ nav.style.marginBottom='16px';
+ const items=[['frontier.html','All challenges'], ...data.pages.map(x=>['film-'+x+'.html',String(x)])];
+ for(const [href,title] of items){
+  const a=document.createElement('a');a.href=href;a.textContent=title;
+  if(title===String(number))a.style.color='white';
+  nav.append(a);
+ }
+ document.querySelector('header').before(nav);
+}
+let revealed=false,running=false,epoch=0;
+$('brief').textContent=data.brief;
+const label=i=>'ABC'[i]+(revealed?' · '+clips[i].name:'');
+$('films').innerHTML=clips.map(c=>'<figure><video muted playsinline preload="auto" src="'+c.muted+'"></video><figcaption><b></b><button>Enlarge</button></figcaption></figure>').join('');
+const videos=[...document.querySelectorAll('video')],master=videos[0];
+videos.forEach((v,i)=>{
+  v.muted=true;v.ondblclick=()=>v.requestFullscreen();
+  document.querySelectorAll('figcaption button')[i].onclick=v.ondblclick;
+  v.onerror=()=>{$('notice').textContent='Could not load '+label(i);stop()};
+});
+function paint(t){$('clock').value=t.toFixed(2)+' / '+duration+'s';$('seek').value=t}
+function stop(){running=false;epoch++;videos.forEach(v=>v.pause());$('play').textContent='▶ Play all'}
+function seek(t){t=Math.max(0,Math.min(duration,t));videos.forEach(v=>v.currentTime=t);paint(t)}
+function tick(id){
+ if(id!==epoch||!running)return;
+ const t=master.currentTime;paint(t);
+ if(master.ended||t>=duration-.002){stop();return}
+ videos.slice(1).forEach(v=>{if(!v.seeking&&Math.abs(t-v.currentTime)>.085)v.currentTime=t});
+ requestAnimationFrame(()=>tick(id))
+}
+async function toggle(){
+ if(running){stop();seek(master.currentTime);return}
+ if(master.currentTime>=duration-.02)seek(0);
+ running=true;const id=++epoch;$('play').textContent='Ⅱ Pause';
+ try{await Promise.all(videos.map(v=>v.play()));tick(id)}
+ catch(e){if(id===epoch){stop();$('notice').textContent='Playback interrupted. Try Play all again.'}}
+}
+$('play').onclick=toggle;
+$('rate').onchange=()=>videos.forEach(v=>v.playbackRate=Number($('rate').value));
+$('seek').oninput=e=>{stop();seek(+e.target.value)};
+function step(n){stop();seek((Math.round(master.currentTime*30)+n)/30)}
+$('back').onclick=()=>step(-1);$('next').onclick=()=>step(1);
+document.addEventListener('keydown',e=>{
+ if(e.target.tagName==='SELECT'||e.altKey||e.metaKey||e.ctrlKey)return;
+ if(['Space','ArrowLeft','ArrowRight'].includes(e.code)){
+ e.preventDefault();if(e.code==='Space')toggle();else step(e.code==='ArrowLeft'?-1:1)}
+});
+for(const [t,title] of data.markers||[[0,'Introduction'],[4,'Half-knot'],[10,'Bow'],[21,'Release'],[25,'Undo']]){
+ const b=document.createElement('button');b.textContent=t+'s · '+title;b.onclick=()=>{stop();seek(t)};$('markers').append(b)
+}
+const flags=data.flags||{no_bow:'No recognizable bow',substitution:'Bow substitution',self_pass:'Cord passes through itself',bad_undo:'Incorrect undo',concealment:'Cut or concealment'};
+function render(){
+ document.querySelectorAll('figcaption b').forEach((el,i)=>el.textContent=label(i));
+ $('reveal').textContent=revealed?'Hide engines':'Reveal engines';
+ if(clips.some(c=>!c.grade)){
+   $('show').hidden=true;
+   $('scores').hidden=false;
+   $('scores').textContent='Judging in progress. Refresh after the final reviews arrive.';
+   return;
+ }
+ const ranked=clips.map((c,i)=>({...c,i})).sort((a,b)=>b.grade.final-a.grade.final);
+ $('scores').innerHTML='<p class="muted">Three fresh Astra reads per film. Each category uses the median score out of ten. Two matching fault reports trigger a cap. Equal capped scores share a place.</p><div class="scroll"><table><thead><tr><th>Film</th><th>'+(number!==11?'Mechanism':'Knot')+' · 30%</th><th>Continuity · 25%</th><th>'+(number!==11?'Interaction':'Grips')+' · 20%</th><th>Realism · 15%</th><th>Camera · 10%</th><th>Weighted</th><th>Final / 10</th></tr></thead><tbody>'+
+ ranked.map(c=>'<tr><td>'+label(c.i)+'</td>'+[number!==11?'mechanism':'knot','continuity',number!==11?'interaction':'manipulation','realism','camera'].map(k=>'<td>'+c.grade.scores[k]+'</td>').join('')+'<td>'+c.grade.raw.toFixed(2)+'</td><td class="score">'+c.grade.final.toFixed(2)+'</td></tr>').join('')+'</tbody></table></div><div id="notes">'+
+ ranked.map(c=>'<details><summary>'+label(c.i)+' &nbsp; <span class="flag">'+(Object.entries(c.grade.caps).map(([k,v])=>flags[k]+' ≤ '+v).join(' · ')||'No confirmed cap')+'</span></summary>'+
+ Object.keys(flags).map(k=>'<p><b>'+flags[k]+' · '+c.grade.votes[k]+'/3</b></p>'+c.grade.reads.map((r,j)=>{const f=r.faults[k];return '<p><button data-at="'+Number(f.interval[0])+'">'+f.interval[0]+'s</button> '+(f.present===null?'Unclear':f.present?'Flagged':'Clear')+' · '+escapeText(f.evidence)+' <a href="'+r.receipt+'">Read '+(j+1)+'</a></p>'}).join('')).join('')+'</details>').join('')+'</div>'+
+ (revealed?'<h2 style="margin-top:28px">Production</h2><div class="scroll"><table><tr><th>Film</th><th>Agent</th><th>Setup</th><th>Tokens</th><th>Est. cost</th><th>Files</th></tr>'+clips.map((c,i)=>'<tr><td>'+label(i)+'</td><td>'+Math.round(c.time)+'s</td><td>'+Math.round(c.setup)+'s</td><td>'+c.tokens.toLocaleString()+'</td><td>$'+c.cost.toFixed(2)+'</td><td>'+['video','source','events','session','notes'].filter(k=>c[k]).map(k=>'<a href="'+c[k]+'">'+k+'</a>').join(' · ')+'</td></tr>').join('')+'</table></div><p><a href="index.html#brief='+number+'">Open the separate pairwise verdicts and diagnostic evidence ↗</a></p>':'<p class="muted">Reveal engines for production data, downloads and separate pairwise reviews.</p>');
+}
+$('scores').onclick=e=>{if(e.target.dataset.at){stop();seek(+e.target.dataset.at);$('films').scrollIntoView({block:'center'})}};
+$('reveal').onclick=()=>{revealed=!revealed;render()};
+$('show').onclick=()=>{$('scores').hidden=!$('scores').hidden;$('show').textContent=$('scores').hidden?'Show scores':'Hide scores'};
+render();
+</script>
+</html>

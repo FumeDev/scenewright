@@ -25,6 +25,7 @@ runuser -u filmmaker -- bash -euc '
   codex --version
   ffmpeg -version
   ffprobe -version
+  for demo in weave probe relations gesture cord cinch pleat turning relief sitter parade decant mosaic caustic studio-step atrium banner flex stride thread relay flock atelier cape handle reeve parcel arcade crank swatch hem buoy hold strand fold carve; do sw verify "/opt/sw/examples/$demo.ts" --json; done
   sw check /opt/sw/examples/author.ts --strict --json
   sw new rig.scene.json
   sw do rig.scene.json -f /opt/sw/examples/scenes/rig.ops.json

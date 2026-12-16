@@ -22,6 +22,12 @@ pub mod textures;
 pub mod micromesh;
 pub mod sequence;
 pub mod verify;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod rehearsal;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod readback;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod cloth;
 pub mod contact;
 pub mod direct;
 mod drivers;

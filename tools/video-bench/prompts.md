@@ -1,113 +1,364 @@
-## 01 The Infinite Domino Effect
-Create a 20-second cinematic vertical video demonstrating how a tiny domino can knock over a skyscraper-sized domino.
+## 11 The Impossible Knot
+Create a 30-second, photorealistic, vertical 9:16 cinematic video of an exquisitely engineered robotic machine tying a real shoelace into a perfect bow and then untying it.
 
-Begin with a human fingertip pushing a 5 mm domino on a concrete floor. Each successive domino is 1.5 times larger than the previous one. Follow the chain reaction with a continuous tracking shot, gradually pulling back as the dominoes grow. Reveal surrounding objects for scale, progressing from a coffee cup to a car, a house, and eventually a city skyline.
+The scene
 
-End with an enormous domino crashing into the ground, sending a shockwave of dust across the city.
+A pristine, cream-colored leather sneaker sits on a dark brushed-aluminum platform inside a sophisticated industrial design laboratory. The shoelace is a single continuous braided cotton cord, with its left half deep crimson and its right half electric blue. Both ends have brushed-metal aglets.
 
-Use realistic gravity, contact, shadows, atmospheric perspective, camera shake, and synchronized impact sounds. Display the current domino's height with a small floating measurement label throughout.
+Four miniature articulated robotic arms surround the sneaker. Each has independently moving mechanical fingers, exposed precision gears, brushed titanium surfaces, black rubber gripping pads and visible joints.
 
-## 02 Inside a Mechanical Watch
-Create a 20-second premium 3D explainer showing how a mechanical wristwatch works.
+The visual quality should feel like a luxury industrial design commercial photographed with a macro cinema lens.
 
-Start with a luxury silver watch floating against a dark studio background. Smoothly separate the crystal, hands, dial, and movement into an exploded view. Fly the camera between the layers and reveal the operating gear train.
+0–4 seconds — Introduction
 
-Show a tightly wound mainspring transferring energy through interlocking brass gears to an oscillating balance wheel. Ensure meshing gears rotate in opposite directions at mathematically correct ratios. Highlight the energy transfer with a traveling amber glow.
+Begin extremely close to the braided fibers of the untied shoelace. Slowly pull back to reveal the sneaker and robotic assembly. The lace rests naturally against the leather under gravity. The robotic fingers approach and visibly close around the two loose ends.
 
-Finish by reassembling the watch in one continuous motion and transitioning into a macro shot of the ticking second hand.
+4–10 seconds — The first knot
 
-Use brushed metal, sapphire glass, realistic reflections, shallow depth of field, elegant technical annotations, and precise mechanical sound design.
+The arms lift the lace ends, cross the crimson end over the blue end, pass it underneath and through the opening, then pull both ends apart to tighten a genuine overhand half-knot against the tongue of the sneaker.
 
-## 03 Why Traffic Jams Exist
-Create a 20-second vertical educational animation explaining phantom traffic jams.
+Show the slack progressively disappearing as tension travels through the cord. The leather tongue compresses slightly under the tightening knot.
 
-Begin with an aerial view of a perfectly circular highway containing 120 individual cars traveling at the same speed. Surround the road with a minimalist miniature city.
+10–21 seconds — The bow
 
-One red car briefly brakes. Simulate individual driver reaction times and following distances so that the disturbance gradually amplifies into a traffic jam traveling backward around the highway.
+One gripper folds the crimson lace into a loop while another holds its base. The blue lace wraps around the crimson loop. A third gripper pushes a folded section of the blue lace through the newly formed opening.
 
-Color each vehicle dynamically according to its actual speed, from green to yellow to red. Transition from an aerial view into a close tracking shot of a driver approaching the congestion, then pull back to reveal the backward-moving traffic wave.
+Two grippers catch the resulting loops and pull them outward simultaneously, tightening a recognizable, correctly constructed shoelace bow with two loops and two free tails.
 
-Include a synchronized animated graph of average vehicle speed and an arrow showing the direction of the congestion wave. Every visualization must reflect the underlying simulation.
+The viewer must be able to follow exactly how the knot was formed.
 
-## 04 How a Transformer Thinks
-Create a 25-second cinematic visualization of how a transformer neural network processes the sentence “The cat sat on the”.
+21–25 seconds — The reveal
 
-Begin with white typography floating in a dark, infinite space. Separate the sentence into tokens. Transform each token into a colorful three-dimensional embedding vector represented by a column of luminous numerical cells.
+The robotic fingers release the completed bow and withdraw. The loops settle naturally, bouncing slightly under gravity. The bow remains tied without external support.
 
-Visualize query, key, and value projections as three distinct transformation stages. Show attention scores being calculated through animated connections between tokens, with line thickness and brightness proportional to attention weight.
+The camera smoothly orbits to reveal the reverse side of the knot, clearly showing the actual interwoven geometry.
 
-Transition into a floating attention matrix, then fly through multiple stacked transformer layers containing thousands of animated elements.
+25–30 seconds — The undo
 
-End with a probability distribution over possible next tokens, highlighting “mat” as the selected continuation.
+One robotic gripper catches the free blue tail and pulls it steadily away. The blue loop shrinks, slips through the center of the knot, and releases the crimson loop. The loosened lace falls naturally onto the sneaker, leaving the original half-knot intact.
 
-Use internally consistent illustrative numerical values, smooth camera movements, restrained typography, and a sophisticated dark scientific aesthetic.
+Strict physical requirements
 
-## 05 Anatomy of an F1 Overtake
-Create a 20-second broadcast-quality 3D reconstruction of two fictional Formula racing cars battling through a high-speed corner.
+- The shoelace must remain one continuous cord of constant length and thickness throughout.
+- The red and blue sections must retain their identities at all times.
+- No section of the cord may pass through another section, the sneaker, or a robotic finger.
+- Every manipulation must result from visible mechanical contact.
+- Grippers must open, grasp, carry and release the cord convincingly.
+- Unsupported sections must respond naturally to gravity, inertia, friction and tension.
+- The knot must be geometrically correct and genuinely capable of being untied by pulling the free tail.
+- All mechanical components must remain physically connected to their respective assemblies.
 
-The blue car approaches the red car from behind, enters its slipstream, pulls alongside under braking, takes the inside line, and completes the overtake on corner exit.
+Cinematography
 
-Cover the same continuous event using an aerial tracking camera, a low trackside telephoto camera, an onboard camera, and a slow-motion replay from above.
+Use a single uninterrupted camera shot with a slow, approximately 120-degree orbit throughout the sequence. Maintain a clear view of the knot during every critical operation. Use realistic moving contact shadows, soft studio reflections, detailed materials, subtle depth of field and restrained camera motion.
 
-During the replay, overlay both racing lines directly onto the asphalt, visualize braking zones, and display synchronized speed, throttle, brake pressure, and time-gap graphics derived from the cars' motion.
+No cuts, transitions, time jumps, hidden substitutions, text, diagrams, explanatory overlays or intentional occlusion of difficult movements.
 
-Maintain exact spatial and temporal continuity across every camera cut. Include spinning wheels, suspension movement, tire deformation, motion blur, track markings, barriers, and realistic engine audio.
+Render at 1080 × 1920, 30 fps. Audio is irrelevant.
 
-## 06 A Million Particles Become a Product
-Create a 15-second luxury perfume commercial in a black reflective studio.
+## 12 The Perfect Pour
+Create a 25-second photorealistic cinematic slow-motion video of a sophisticated robotic bartending machine preparing a layered cocktail inside a dark luxury bar.
 
-Begin with one million individually animated golden particles suspended in darkness. A swirling vortex pulls them into the silhouette of a rectangular perfume bottle. The particles progressively condense into transparent thick glass containing amber liquid.
+Render vertically at 1080 × 1920, 30 fps.
 
-Fly the camera through the particle cloud during the transformation. Reveal a metallic gold cap descending into place, generating a circular ripple across the reflective floor.
+The scene features a transparent, geometrically faceted crystal tumbler sitting on a polished black marble countertop. Three irregular, partially melted ice cubes rest inside the glass. Behind it, a mechanical brass apparatus holds two transparent glass containers filled with different liquids.
 
-A narrow strip of light travels across the bottle, revealing refraction, internal reflections, and the engraved fictional brand name “AUREL”.
+0–5 seconds — The first pour
 
-End with the bottle surrounded by a slowly orbiting halo of residual particles and the tagline “Time, distilled.”
+Begin with an extreme macro shot of the ice cubes. Tiny condensation droplets form on the outside of the glass.
 
-Make the transition from particles to solid geometry seamless. Use premium luxury advertising art direction and synchronized sound design.
+The first container gradually tilts, pouring a thick, translucent ruby-red syrup into the tumbler. The syrup should stretch into a continuous viscous stream, fold over itself upon landing, coat the ice cubes, and gradually accumulate at the bottom.
 
-## 07 How Light Actually Travels
-Create a 20-second visually spectacular educational animation explaining ray tracing.
+5–12 seconds — The collision
 
-Start with a photorealistic studio scene containing a chrome sphere, a glass prism, a rough ceramic sphere, and a rectangular area light.
+The second container tilts and releases a much faster stream of clear golden liquid.
 
-Freeze the camera, pull outside it, and reveal the camera itself along with a floating grid representing its image sensor. Emit thousands of thin luminous rays from the camera through the sensor grid.
+The stream strikes the upper ice cube, splitting into smaller streams that travel around its irregular surfaces. The impact pushes the ice cubes apart, causing them to rotate, collide with the glass walls and gradually float upward.
 
-Show rays reflecting off the chrome sphere, refracting through glass, scattering across the ceramic surface, and connecting with the light source. Highlight one individual ray and follow its complete path through multiple bounces.
+The two liquids begin mixing through intricate swirling tendrils, while the denser red syrup remains more concentrated near the bottom.
 
-Gradually reconstruct the final rendered image on the floating sensor as samples accumulate.
+12–18 seconds — The splash
 
-All illustrated ray intersections, reflection angles, and refraction directions must be calculated from the actual scene geometry.
+A fourth ice cube falls from above into the partially filled glass.
 
-## 08 The World's Most Satisfying Marble Machine
-Create a seamless 20-second looping animation of an elaborate mechanical marble machine inside a transparent glass cube.
+Show the impact displacing liquid outward into a detailed crown-shaped splash. Several individual droplets escape the glass, travel through the air and land on the marble countertop, where they flatten, merge and form small reflective puddles.
 
-Design an interconnected system containing a rotating Archimedes screw, spiral ramps, a Newton's cradle, alternating seesaws, rotating gears, funnels, magnetic-looking gates, and a miniature elevator.
+Air bubbles become trapped beneath the falling cube and rise naturally toward the surface.
 
-Animate 50 polished steel marbles traveling continuously through the machine. Every mechanism must visibly serve a purpose. Marbles must roll, bounce, transfer momentum, activate mechanisms, and return to the beginning without teleportation or intersecting solid surfaces.
+18–25 seconds — The settling
 
-Slowly orbit the camera around the machine while maintaining a clear view of its inner workings.
+The camera slowly orbits the tumbler as waves reflect from the glass walls and gradually settle. The ice cubes bob with decreasing amplitude.
 
-Use a warm ivory background, pastel enamel components, brushed brass, transparent acrylic, soft studio shadows, and satisfying synchronized mechanical audio. The final frame must connect seamlessly to the first.
+A single condensation droplet travels down the exterior of the glass, collecting smaller droplets along its path before joining the puddle below.
 
-## 09 From One Cell to a Living Organism
-Create a 20-second cinematic microscopic animation showing a single translucent biological cell dividing into a complex multicellular structure.
+Strict requirements
 
-Begin with one softly illuminated cell suspended in dark blue fluid. Show its internal structures moving, its nucleus separating, and its membrane pinching inward until two daughter cells form.
+- Liquid volume must be conserved throughout the entire animation, including the source containers.
+- Both containers must visibly empty as they pour.
+- The liquids must interact with the actual geometry of the glass and ice.
+- Ice cubes must exhibit believable buoyancy and displacement.
+- Liquid must never penetrate the glass walls.
+- The falling ice cube must remain identifiable after impact.
+- Refraction must respond continuously to the changing liquid surface.
+- Light passing through the tumbler must generate moving, colored caustics on the countertop.
+- No hidden substitutions, cuts, crossfades or disconnected splash effects.
 
-Accelerate time as the cells continue dividing into 4, 8, 16, 32, and eventually thousands of individual cells. Each cell must maintain volume relationships, deform against its neighbors, and occupy physical space without visibly intersecting.
+Use a single continuous camera movement, cinematic macro photography, physically believable motion blur and premium beverage-commercial lighting.
 
-Continuously pull the camera backward as the growing cluster develops into an intricate, hollow, organic structure.
+Every asset and animation must be generated procedurally. Audio is irrelevant.
 
-Use translucent membranes, subsurface scattering, microscopic floating particles, fluid-like motion, and restrained scientific annotations showing the current cell count. Treat this as a stylized illustration of cell division.
+## 13 The Origami Crane
+Create a 30-second photorealistic cinematic animation showing a single square sheet of Japanese origami paper being folded into a traditional origami crane by an automated precision folding machine.
 
-## 10 The Universe Inside a Glass of Water
-Create a 25-second cinematic journey through progressively smaller scales of reality in one uninterrupted camera movement.
+Render vertically at 1080 × 1920, 30 fps.
 
-Begin above Earth, descend through clouds into a coastal city, approach an apartment window, enter a sunlit kitchen, and dive into a glass of water sitting on a wooden table.
+The paper is deep vermilion on one side and ivory on the other. Both sides contain a delicate printed pattern of small, asymmetrical gold flowers. A single distinctive blue flower appears near one corner, allowing viewers to track that exact region of the paper throughout the process.
 
-Continue through the water until individual water molecules become visible. Approach a single molecule, reveal its atomic structure, and continue toward a hydrogen nucleus before transitioning into an abstract visualization of quantum probability.
+The folding machine consists of polished steel fingers, narrow adjustable pressure bars, rotating clamps and a dark walnut work surface.
 
-Display a continuously updating logarithmic scale indicator showing the approximate physical width of the camera's view, progressing from thousands of kilometers to subatomic distances.
+0–5 seconds — Initial creases
 
-Every transition must preserve forward momentum, visual orientation, and the apparent identity of the destination. Avoid visible cuts, fades to black, and disconnected scenes. Use procedural detail that becomes visible as the camera approaches each new scale.
+Begin directly above the completely flat sheet. Two mechanical fingers grip opposite corners and fold the paper diagonally into a triangle.
+
+A pressure bar moves across the fold, creating a visible permanent crease. The fingers unfold the sheet and repeat the process along the opposite diagonal.
+
+The previously created creases must remain visible.
+
+5–12 seconds — The preliminary base
+
+Create the additional necessary creases, then collapse the sheet into a traditional origami square base.
+
+The camera gradually lowers to a three-quarter angle so the viewer can see different layers approaching and stacking against one another.
+
+12–20 seconds — The bird base
+
+Perform the necessary kite folds and petal folds on both sides. Mechanical fingers must lift individual paper layers, open pockets and reverse existing folds to create the elongated bird base.
+
+Show the paper bending slightly before each crease becomes sharp.
+
+20–26 seconds — The crane
+
+Perform inside reverse folds to form the neck and tail. Create the head using another reverse fold. Separate the two wings and gently pull them outward, expanding the central body into its three-dimensional form.
+
+26–30 seconds — The reveal
+
+The folding machine releases the completed crane.
+
+The camera moves around it at table level while a soft breeze causes the wings to flex subtly. End close enough to see the paper fibers, folded edges, printed flowers and accumulated crease lines.
+
+Strict requirements
+
+- The entire crane must originate from one continuous square sheet.
+- No cutting, tearing, stretching, duplication or replacement of geometry.
+- The total paper surface area must remain constant.
+- Every fold must be physically achievable using the preceding paper configuration.
+- The red and ivory sides must remain consistent.
+- The gold pattern and distinctive blue flower must remain attached to their original material coordinates.
+- Paper layers must never pass through one another.
+- Mechanical fingers must visibly cause each manipulation.
+- Creases must persist after unfolding.
+- The completed crane must follow an actual traditional origami construction.
+
+Use one uninterrupted camera shot, soft natural window lighting, realistic paper translucency, contact shadows and restrained Japanese industrial design.
+
+No text, diagrams, transitions or time jumps. Audio is irrelevant.
+
+## 14 The Skeleton Escape
+Create a 25-second cinematic video featuring a fully articulated, anatomically accurate human skeleton escaping from a collapsing archaeological exhibition.
+
+Render vertically at 1080 × 1920, 30 fps.
+
+The skeleton has realistic aged ivory bones, subtle surface imperfections, individually articulated fingers and toes, a segmented spine, movable shoulder blades, a hinged jaw and fully modeled anatomical joints.
+
+The environment is a richly detailed natural history museum with polished stone floors, glass display cases, marble columns, warm evening light and floating dust.
+
+The skeleton should behave like an athletic human performer with natural weight and expressive body language.
+
+0–4 seconds — Awakening
+
+The skeleton stands motionless inside an open exhibition platform.
+
+Its skull turns toward a distant disturbance. The shoulders follow, then the torso twists. It shifts its weight onto one leg, bends its knees and steps down from the elevated platform.
+
+4–9 seconds — Running
+
+The skeleton accelerates into a natural sprint down the museum corridor.
+
+Show convincing heel strikes, toe push-offs, pelvis rotation, spinal counter-rotation, shoulder movement and alternating arm swings.
+
+The camera tracks backward at waist height.
+
+9–14 seconds — The vault
+
+A waist-high wooden exhibition barrier falls across the skeleton's path.
+
+Without stopping, the skeleton plants its right hand on top of the barrier, transfers its body weight through the arm, swings both legs sideways over the obstacle and lands on the opposite side.
+
+The hand must remain planted against the same point on the barrier until release.
+
+14–20 seconds — The jump
+
+A section of the museum floor collapses, revealing a two-meter gap.
+
+The skeleton takes two preparation steps, launches from the edge, travels through a believable ballistic arc and catches a horizontal brass railing on the far side with both hands.
+
+The body swings beneath the railing under gravity. The fingers visibly curl around the metal.
+
+20–25 seconds — Recovery
+
+The skeleton performs a controlled pull-up, places one knee onto the ledge, pushes itself upright and turns to look back at the collapsing corridor.
+
+End with the skeleton standing in a balanced pose as dust settles around its feet.
+
+Strict requirements
+
+- Maintain consistent bone lengths, proportions and anatomical identity.
+- No disconnected bones or impossible joint rotations.
+- Feet must remain locked to the floor during planted phases.
+- Hands must remain locked to their contact surfaces while bearing weight.
+- The pelvis and center of mass must respond naturally to every movement.
+- Running, jumping, hanging and climbing must transition smoothly into one another.
+- Fingers must articulate individually during the railing grip.
+- Bones must not penetrate the floor, obstacles or one another.
+- The environment must react to physical contact through dust, displaced debris and moving shadows.
+
+Use a single continuous dynamic tracking shot. Keep the entire skeleton visible during the vault and jump.
+
+Do not use downloaded character models, motion-capture data, prerecorded animations or external assets. Generate the skeleton, rig and movement procedurally.
+
+Audio is irrelevant.
+
+## 15 The Shattering Cathedral
+Create a 25-second photorealistic cinematic slow-motion destruction sequence inside a monumental Gothic cathedral.
+
+Render vertically at 1080 × 1920, 30 fps.
+
+The cathedral features enormous carved limestone arches, ornate stone columns, intricately patterned stained-glass windows held together by dark lead strips, wooden benches and a polished marble floor.
+
+Afternoon sunlight passes through a large circular stained-glass rose window, projecting a recognizable multicolored pattern onto the floor.
+
+0–5 seconds — Establishing the scene
+
+Begin with a slow camera movement across the colored light projection on the marble floor. Tilt upward toward the enormous rose window.
+
+Dust particles drift through the sunlight. Everything remains completely still.
+
+5–10 seconds — The impact
+
+A heavy bronze cathedral bell breaks free from its damaged overhead mounting and swings downward under gravity, striking the lower edge of the rose window and its surrounding stone frame.
+
+The exact point of contact must be clearly visible.
+
+Cracks propagate outward through neighboring glass panels. Individual shards separate while the lead framework bends, stretches and partially remains attached to the surrounding stone.
+
+10–16 seconds — Progressive collapse
+
+The impact damages the stone arch surrounding the window.
+
+Several individual stone blocks shift out of position. Adjacent blocks lose support, causing a progressive structural collapse starting from the damaged area.
+
+Large pieces break into smaller fragments when they strike other structures. Remaining sections of the cathedral stay intact where they retain sufficient support.
+
+16–21 seconds — Secondary impacts
+
+The bronze bell hits a wooden bench, breaking its seat and legs into splintered pieces before hitting the marble floor and rolling onto its side.
+
+Glass shards bounce and slide across the floor. Stone fragments crush smaller objects beneath them. Fine dust rises from individual impact locations.
+
+21–25 seconds — The aftermath
+
+The camera passes near the settling debris and turns back toward the damaged window.
+
+A few remaining glass fragments fall from the bent lead frame. The bell rocks once before reaching rest.
+
+Sunlight now passes through the missing window sections, replacing the corresponding colored projections on the floor with unfiltered daylight.
+
+Strict requirements
+
+- Fractures must originate from actual impact and stress locations.
+- Glass, limestone, wood, lead and bronze must each exhibit visibly different physical behavior.
+- Broken fragments must preserve the original material, color, texture and shape of their parent objects.
+- The original intact geometry must disappear precisely where fragments separate.
+- Include at least 2,000 independently moving glass and stone fragments.
+- Large debris must interact with smaller debris and surrounding structures.
+- Dust must originate from physical impacts and respond to the resulting motion.
+- The bell must retain its recognizable shape, mass and momentum.
+- The colored light projection must change continuously as specific glass panels break.
+- No arbitrary explosions, uniform radial particle bursts or instantaneous disappearance of structures.
+
+Use a single continuous camera shot that clearly captures the initial collision, progressive destruction and aftermath.
+
+Maintain physically convincing scale, detailed debris, volumetric lighting, realistic motion blur and cinematic exposure.
+
+All geometry and destruction must be generated procedurally. Audio is irrelevant.
+
+## 16 The Impossible Reflection
+Create a 25-second photorealistic cinematic demonstration of how light travels through a complex optical apparatus inside a dark precision-engineering laboratory.
+
+Render vertically at 1080 × 1920, 30 fps.
+
+The apparatus contains a narrow white light source, two large adjustable front-surface mirrors, an equilateral triangular glass prism, a transparent glass sphere, a convex magnifying lens, a polished chrome sphere and a matte white projection screen.
+
+Everything is mounted on a detailed black optical breadboard using adjustable brass and brushed-steel mechanisms.
+
+A small red mechanical beetle with six independently moving legs and a unique asymmetric white marking on its shell walks across the apparatus throughout the demonstration.
+
+0–5 seconds — The light path
+
+A narrow white beam emerges from the light source and travels through a faint atmospheric haze.
+
+The beam strikes the first mirror, reflects toward the second mirror and enters the triangular glass prism.
+
+Show the exact locations where the beam interacts with each optical surface.
+
+5–10 seconds — Dispersion
+
+The prism separates the white beam into a continuous visible spectrum.
+
+The separated colors travel through the convex lens and form a focused rainbow projection on the white screen.
+
+A motor slowly rotates the prism by 15 degrees. The spectrum must move and change width continuously according to the new optical configuration.
+
+10–15 seconds — The obstruction
+
+The red mechanical beetle walks directly through part of the separated spectrum.
+
+Colored illumination moves across its curved shell and articulated legs. Its body blocks selected wavelengths from reaching the projection screen, producing a corresponding moving interruption in the rainbow.
+
+The beetle then walks behind the transparent glass sphere, becoming visibly distorted, magnified and partially inverted through the glass.
+
+15–20 seconds — Recursive reflections
+
+The camera moves between the two large mirrors, revealing a corridor of repeated reflections.
+
+The beetle, prism, light source, moving mechanisms and camera-relative environment must appear consistently in successive reflections.
+
+At least five distinct reflection depths should be visible.
+
+The chrome sphere must simultaneously reflect a curved, panoramic view of the same changing environment.
+
+20–25 seconds — The final alignment
+
+A motor rotates the second mirror, redirecting the light beam away from the prism and directly through the glass sphere.
+
+The rainbow projection disappears. A concentrated moving caustic appears on the optical breadboard beneath the sphere.
+
+The beetle crosses the caustic, temporarily interrupting it, before stopping beside the sphere.
+
+End on a macro close-up containing the real beetle, its distorted image through the glass, and its reflection in the chrome sphere simultaneously.
+
+Strict requirements
+
+- Light paths must obey reflection and refraction geometry.
+- The prism must produce wavelength-dependent dispersion.
+- Every mirror adjustment must affect all downstream light interactions.
+- The beetle must maintain its exact geometry, movement and asymmetric markings across every optical representation.
+- Reflections must respond correctly to camera translation and rotation.
+- The glass sphere must distort objects according to their actual position and distance.
+- Interrupted light must produce corresponding changes in illumination, shadows and projected patterns.
+- Caustics must move consistently with the light source and optical geometry.
+- No screen-space duplicates, manually animated rainbow textures, prerecorded reflections or independent decorative light beams.
+
+Use one uninterrupted camera movement with premium scientific cinematography, realistic material imperfections, subtle atmospheric scattering and controlled depth of field.
+
+All assets must be generated procedurally. Audio is irrelevant.

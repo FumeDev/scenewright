@@ -47,6 +47,50 @@ pub const LIBS: &[(&str, &str, &str)] = &[
     ("scenewright/shape", "scenewright/shape.ts", include_str!("../../../lib/scenewright/shape.ts")),
     ("scenewright/author", "scenewright/author.ts", include_str!("../../../lib/scenewright/author.ts")),
     ("scenewright/mechanism", "scenewright/mechanism.ts", include_str!("../../../lib/scenewright/mechanism.ts")),
+    ("scenewright/carve", "scenewright/carve.ts", include_str!("../../../lib/scenewright/carve.ts")),
+    ("scenewright/strand", "scenewright/strand.ts", include_str!("../../../lib/scenewright/strand.ts")),
+    ("scenewright/contact", "scenewright/contact.ts", include_str!("../../../lib/scenewright/contact.ts")),
+    ("scenewright/cinema", "scenewright/cinema.ts", include_str!("../../../lib/scenewright/cinema.ts")),
+    ("scenewright/surfaces", "scenewright/surfaces.ts", include_str!("../../../lib/scenewright/surfaces.ts")),
+    ("scenewright/sculpt", "scenewright/sculpt.ts", include_str!("../../../lib/scenewright/sculpt.ts")),
+    ("scenewright/relations", "scenewright/relations.ts", include_str!("../../../lib/scenewright/relations.ts")),
+    ("scenewright/rigging", "scenewright/rigging.ts", include_str!("../../../lib/scenewright/rigging.ts")),
+    ("scenewright/anatomy", "scenewright/anatomy.ts", include_str!("../../../lib/scenewright/anatomy.ts")),
+    ("scenewright/paper", "scenewright/paper.ts", include_str!("../../../lib/scenewright/paper.ts")),
+    ("scenewright/forge", "scenewright/forge.ts", include_str!("../../../lib/scenewright/forge.ts")),
+    ("scenewright/rope", "scenewright/rope.ts", include_str!("../../../lib/scenewright/rope.ts")),
+    ("scenewright/portrait", "scenewright/portrait.ts", include_str!("../../../lib/scenewright/portrait.ts")),
+    ("scenewright/tether", "scenewright/tether.ts", include_str!("../../../lib/scenewright/tether.ts")),
+    ("scenewright/formation", "scenewright/formation.ts", include_str!("../../../lib/scenewright/formation.ts")),
+    ("scenewright/fracture", "scenewright/fracture.ts", include_str!("../../../lib/scenewright/fracture.ts")),
+    ("scenewright/liquid", "scenewright/liquid.ts", include_str!("../../../lib/scenewright/liquid.ts")),
+    ("scenewright/models", "scenewright/models.ts", include_str!("../../../lib/scenewright/models.ts")),
+    ("scenewright/puppet", "scenewright/puppet.ts", include_str!("../../../lib/scenewright/puppet.ts")),
+    ("scenewright/optics", "scenewright/optics.ts", include_str!("../../../lib/scenewright/optics.ts")),
+    ("scenewright/actor", "scenewright/actor.ts", include_str!("../../../lib/scenewright/actor.ts")),
+    ("scenewright/casting", "scenewright/casting.ts", include_str!("../../../lib/scenewright/casting.ts")),
+    ("scenewright/cloth", "scenewright/cloth.ts", include_str!("../../../lib/scenewright/cloth.ts")),
+    ("scenewright/bodies", "scenewright/bodies.ts", include_str!("../../../lib/scenewright/bodies.ts")),
+    ("scenewright/volumes", "scenewright/volumes.ts", include_str!("../../../lib/scenewright/volumes.ts")),
+    ("scenewright/footwork", "scenewright/footwork.ts", include_str!("../../../lib/scenewright/footwork.ts")),
+    ("scenewright/threading", "scenewright/threading.ts", include_str!("../../../lib/scenewright/threading.ts")),
+    ("scenewright/drivekit", "scenewright/drivekit.ts", include_str!("../../../lib/scenewright/drivekit.ts")),
+    ("scenewright/tailor", "scenewright/tailor.ts", include_str!("../../../lib/scenewright/tailor.ts")),
+    ("scenewright/ensemble", "scenewright/ensemble.ts", include_str!("../../../lib/scenewright/ensemble.ts")),
+    ("scenewright/finishes", "scenewright/finishes.ts", include_str!("../../../lib/scenewright/finishes.ts")),
+    ("scenewright/grasp", "scenewright/grasp.ts", include_str!("../../../lib/scenewright/grasp.ts")),
+    ("scenewright/wardrobe", "scenewright/wardrobe.ts", include_str!("../../../lib/scenewright/wardrobe.ts")),
+    ("scenewright/lacing", "scenewright/lacing.ts", include_str!("../../../lib/scenewright/lacing.ts")),
+    ("scenewright/layers", "scenewright/layers.ts", include_str!("../../../lib/scenewright/layers.ts")),
+    ("scenewright/pickup", "scenewright/pickup.ts", include_str!("../../../lib/scenewright/pickup.ts")),
+    ("scenewright/hardware", "scenewright/hardware.ts", include_str!("../../../lib/scenewright/hardware.ts")),
+    ("scenewright/transport", "scenewright/transport.ts", include_str!("../../../lib/scenewright/transport.ts")),
+    ("scenewright/dressing", "scenewright/dressing.ts", include_str!("../../../lib/scenewright/dressing.ts")),
+    ("scenewright/kinematics", "scenewright/kinematics.ts", include_str!("../../../lib/scenewright/kinematics.ts")),
+    ("scenewright/assets", "scenewright/assets.ts", include_str!("../../../lib/scenewright/assets.ts")),
+    ("scenewright/retarget", "scenewright/retarget.ts", include_str!("../../../lib/scenewright/retarget.ts")),
+    ("scenewright/pages", "scenewright/pages.ts", include_str!("../../../lib/scenewright/pages.ts")),
+    ("scenewright/rehearse", "scenewright/rehearse.ts", include_str!("../../../lib/scenewright/rehearse.ts")),
     ("scenewright/scene", "scenewright/scene.ts", include_str!("../../../lib/scenewright/scene.ts")),
     ("scenewright/particles", "scenewright/particles.ts", include_str!("../../../lib/scenewright/particles.ts")),
     ("scenewright/world", "scenewright/world.ts", include_str!("../../../lib/scenewright/world.ts")),
@@ -850,13 +894,34 @@ fn cache_store(key: &Path, out: &ScriptOutput) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_operations(path: &Path) -> Result<serde_json::Value> {
-    let (ops, _, _, _, _) = run_module(path, &mut Fonts::new(), true, None)?;
+    let (ops, _, _, _, _) = run_module(path, &mut Fonts::new(), Export::Operations, None)?;
     anyhow::ensure!(ops.is_array(), "a scene program must default-export an array of operations");
     Ok(ops)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_module(path:&Path, fonts:&mut Fonts, operations:bool, preview:Option<PreviewCompiler>) -> Result<(serde_json::Value,State,PathBuf,PathBuf,f64)> {
+enum Export { Film, Operations, Checks, Study(Vec<f64>) }
+
+/// Evaluate a named probe or just run a module for its console messages.
+/// No graph compilation, frame cache, hardware adapter, or default export required.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_study(path: &Path, times: &[f64]) -> Result<serde_json::Value> {
+    anyhow::ensure!(!times.is_empty() && times.iter().all(|t| t.is_finite()),
+        "study times must be finite seconds");
+    let (samples, st, ..) = run_module(path, &mut Fonts::new(), Export::Study(times.to_vec()), None)?;
+    Ok(serde_json::json!({"samples": samples, "logs": st.logs}))
+}
+
+/// Run named film requirements in a fresh VM. Never reuse a cached graph as evidence.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_checks(path: &Path) -> Result<serde_json::Value> {
+    let (mut report, st, ..) = run_module(path, &mut Fonts::new(), Export::Checks, None)?;
+    map_provenance(&mut report, &st.sources);
+    Ok(report)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_module(path:&Path, fonts:&mut Fonts, export:Export, preview:Option<PreviewCompiler>) -> Result<(serde_json::Value,State,PathBuf,PathBuf,f64)> {
     let path = path.canonicalize().with_context(|| format!("script not found: {}", path.display()))?;
     let root = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let main = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow!("bad script path"))?.to_string();
@@ -1118,7 +1183,35 @@ fn run_module(path:&Path, fonts:&mut Fonts, operations:bool, preview:Option<Prev
                     crate::studies::kernel(&id).map_err(|e| rquickjs::Exception::throw_message(&ctx, &e.to_string()))
                 })?,
             )?;
+            crate::scene::readback::install_geometry(&ctx, &host)?;
+            crate::scene::cloth::install(&ctx, &host)?;
+            if matches!(export, Export::Checks) {
+                crate::scene::rehearsal::install(&ctx, &host, root.clone())?;
+                crate::scene::readback::install(&ctx, &host, path.clone())?;
+            }
             ctx.globals().set("__sw", host)?;
+            // QuickJS embeds no browser console. Forward to the existing stderr
+            // log so JSON on stdout remains parseable. Preserve non-finite values.
+            ctx.eval::<(), _>(r#"
+                (() => {
+                    const pretty = x => {
+                        if (typeof x !== 'object' || x === null) return String(x);
+                        try {
+                            return JSON.stringify(x, (k,v) => {
+                                if (typeof v === 'number' && !Number.isFinite(v)) return String(v);
+                                if (typeof v === 'bigint') return String(v)+'n';
+                                if (ArrayBuffer.isView(v)) return Array.from(v);
+                                return v;
+                            });
+                        } catch { return '[unserializable object]'; }
+                    };
+                    const log = (...values) => __sw.log(values.map(pretty).join(' '));
+                    globalThis.console = {
+                        log, info:log, debug:log, warn:log, error:log, table:log, dir:log,
+                        assert(cond,...args) { if (!cond) log('Assertion failed',...args); }
+                    };
+                })()
+            "#)?;
 
             let main_src = std::fs::read_to_string(&path)?;
             let (js, info) = preview::compile(state.borrow().preview.as_ref(), &main, &display_path(&root, &main), &main_src).map_err(Failure::one)?;
@@ -1127,8 +1220,47 @@ fn run_module(path:&Path, fonts:&mut Fonts, operations:bool, preview:Option<Prev
             let run = || -> rquickjs::Result<String> {
                 let (module, promise) = Module::declare(ctx.clone(), main.clone(), js)?.eval()?;
                 promise.finish::<()>()?;
+                if let Export::Study(times) = &export {
+                    let probe: rquickjs::Value = module.get("study")?;
+                    if probe.is_undefined() && state.borrow().logs.is_empty() {
+                        return Err(rquickjs::Exception::throw_message(&ctx,
+                            "Add export const study = (t:number) => ({...}) or console.log(...) to this script"));
+                    }
+                    let sample: Function = ctx.eval(r#"
+                        (probe,times) => {
+                            if (probe === undefined) return "[]";
+                            if (typeof probe !== 'function')
+                                throw Error("Use export const study = (t:number) => ({...})");
+                            const rows = JSON.parse(times).map(time => {
+                                const value = probe(time);
+                                if (value === undefined || typeof value === 'function' ||
+                                    typeof value === 'symbol' || typeof value?.then === 'function')
+                                    throw Error("study("+time+") must return a synchronous JSON value");
+                                // Snapshot now. Many solvers reuse scratch arrays.
+                                return JSON.stringify({time,value}, (k,v) => {
+                                    if (typeof v === 'number' && !Number.isFinite(v))
+                                        throw Error("study("+time+") returned "+v+" at "+k);
+                                    if (typeof v === 'bigint')
+                                        throw Error("study("+time+") returned a BigInt at "+k+", convert to a string");
+                                    return ArrayBuffer.isView(v) ? Array.from(v) : v;
+                                });
+                            });
+                            return '['+rows.join(',')+']';
+                        }
+                    "#)?;
+                    return sample.call((probe, serde_json::to_string(times).unwrap()));
+                }
                 let default: rquickjs::Value = module.get("default")?;
-                if operations {
+                if matches!(export, Export::Checks) {
+                    let checks: rquickjs::Value = module.get("checks")?;
+                    if checks.is_undefined() {
+                        return Ok("null".into());
+                    }
+                    let check = checks.as_function().ok_or_else(|| rquickjs::Exception::throw_message(&ctx, "export const checks = rehearse({...}) from scenewright/rehearse"))?;
+                    let result: rquickjs::Value = check.call((default,))?;
+                    return ctx.json_stringify(result)?.ok_or(rquickjs::Error::Unknown)?.to_string();
+                }
+                if matches!(export, Export::Operations) {
                     if !default.is_array() {
                         return Err(rquickjs::Exception::throw_message(&ctx, "a scene program must default-export an array of operations"));
                     }
@@ -1205,8 +1337,13 @@ fn run_module(path:&Path, fonts:&mut Fonts, operations:bool, preview:Option<Prev
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_uncached_film(path: &Path, fonts: &mut Fonts) -> Result<ScriptOutput> {
+    run_script_now(path, fonts, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run_script_now(path: &Path, fonts: &mut Fonts, preview: Option<PreviewCompiler>) -> Result<ScriptOutput> {
-    let (mut json, st, path, layer_file, run_ms) = run_module(path, fonts, false, preview)?;
+    let (mut json, st, path, layer_file, run_ms) = run_module(path, fonts, Export::Film, preview)?;
     map_provenance(&mut json, &st.sources);
     let graph: Graph = serde_json::from_value(json.clone()).map_err(|e| {
         Failure::one(

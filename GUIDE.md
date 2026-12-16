@@ -1,11 +1,21 @@
 # Working with Scenewright
 
+When public assets are allowed, start with `sw assets search`, then `sw guide "Public assets"`. See [materials, lighting, imported characters and motion](SW_AGENT_GUIDE.md#public-assets-with-sw-assets). Use `sw guide wearAndReach` to connect an actor and moving fabric.
+
+For complex 3D, choose the physical mechanism before making the set. Open the working example with `sw examples show NAME.ts` and import its library. The engine has dedicated solvers for [body and hand rigs](SW_AGENT_GUIDE.md#body-motion), [sculpting](SW_AGENT_GUIDE.md#sculpting-and-rigging), [group motion](SW_AGENT_GUIDE.md#group-motion), [cords, folding and cloth](SW_AGENT_GUIDE.md#flexible-material), [milling](SW_AGENT_GUIDE.md#cutting-stock), [liquid and fracture](SW_AGENT_GUIDE.md#transfer-and-impact), and [optics and shadow design](SW_AGENT_GUIDE.md#light-transport). Compose the working parts in one shot with [GPU surfaces](SW_AGENT_GUIDE.md#gpu-motion-and-surface-modeling).
+
+For connected forms and poses, try `sw examples show relations.ts` and [Relationships between parts](SW_AGENT_GUIDE.md#relationships-between-parts). Use `form` and `sweep` from `scenewright/sculpt` for regional edits and persistent landmarks. Use `assembly`, `seat` and `repair` from `scenewright/relations` for pose constraints, measured plane contact and bounded clearance correction.
+
+For motion with contact, cables, folds or cutting, start with [Film motion checks](SW_AGENT_GUIDE.md#film-motion-checks). Search by action with `sw examples search "press moving surface" --json`. Run `sw verify film.ts --json` on the film’s named checks before rendering.
+
 For new **3D films**, start with `sw examples show author.ts` and [Native scenes inside films](SW_AGENT_GUIDE.md#native-scenes-inside-films). Use `studio()` and `material` from `scenewright/author` for shared geometry, typed animation, lighting, shadows and cameras. Use the native depth, masks, transforms and camera inside WGSL effects. For physical mechanisms, see `sw examples show mechanism.ops.ts` and [Mechanisms](SW_AGENT_GUIDE.md#mechanisms-timed-handoffs-and-collision-checks). For complex tracking or lighting try [sw direct](SW_AGENT_GUIDE.md#direct-a-native-shot). Before delivery run `sw preview FILE --budget 3s --json -o review.png`, open the sheet, then check motion with `sw critique FILE --all --json`. [Preview and recovery](SW_AGENT_GUIDE.md#adaptive-previews-and-motion-diagnostics) covers findings and resumable renders.
+
+For deforming meshes, many moving parts and close-up material work, start with `sw examples show weave.ts` and [GPU motion and surface modeling](SW_AGENT_GUIDE.md#gpu-motion-and-surface-modeling). The `surfaces` API supplies an instanced GPU renderer with moving shadows, reflections and readback in `sw verify`. For a custom GPU pipeline use `sw examples show probe.ts`. Use `sw.physical` for actual render-target pixel dimensions in scaled previews.
 
 Two editable formats work together.
 
 - a **scene** — a 3D place in a text file (`room.scene.json`) that you change with operations and read
-  back as facts and pictures. Start here for anything 3D.
+  back as facts and pictures. Start here for object editing and native simulation.
 - a **film** — a TypeScript file that composites scenes, 2D text and shapes, footage and sound over
   time. Everything after "Writing films" is about that.
 

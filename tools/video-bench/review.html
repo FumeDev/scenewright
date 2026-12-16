@@ -1,0 +1,583 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SceneWright • Preference review</title>
+<style>
+:root{color-scheme:dark;--bg:#111315;--card:#1a1d20;--line:#343a3e;--muted:#a8b0b8;--ink:#f6f6f3;--mint:#aff4cd;--amber:#f7bf86;--blue:#9dc6f6;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.52 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+a{color:inherit;text-decoration:none}button,select{font:inherit;color:inherit;cursor:pointer}
+a:hover,summary:hover{color:var(--mint)}a:focus-visible,button:focus-visible,summary:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--mint);outline-offset:3px}
+button,.btn,select{display:inline-flex;align-items:center;justify-content:center;gap:8px;font-size:14px;font-weight:540;border:1px solid #41474c;border-radius:9px;padding:8px 13px;background:#202326;line-height:1.4}
+button:hover,.btn:hover,select:hover{background:#2c3135;color:white}
+.primary{background:var(--mint);border-color:var(--mint);color:#0d271b;font-weight:650}
+.primary:hover{background:#ceffe4;color:#0d271b}
+:disabled{opacity:.5;pointer-events:none}
+nav,main,footer{width:min(1210px,93vw);margin:auto}
+header{border-bottom:1px solid var(--line)}
+nav,.row,.links,.brand,.metrics,.key,.controls{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+nav,.row,footer{justify-content:space-between}
+nav{padding:17px 0}
+.brand{font-size:19px;font-weight:670;letter-spacing:-.7px;gap:10px}
+.brand svg{width:29px;height:29px}
+.navlinks{gap:24px;color:var(--muted);font-size:14px}
+nav [aria-current]{color:var(--mint)}
+main{min-height:80vh;padding:32px 0 56px}
+footer{display:flex;flex-wrap:wrap;border-top:1px solid var(--line);padding:22px 0 44px;gap:14px;font-size:13px}
+small,.muted,p,footer{color:var(--muted)}p{margin:7px 0 12px;max-width:79ch}small{font-size:13px}
+strong{font-weight:620;color:var(--ink)}
+h1,h2,h3{margin:0;line-height:1.15;font-weight:625;letter-spacing:-.04em;text-wrap:balance}
+h1{font-size:clamp(32px,4.5vw,56px);margin:12px 0}
+h2{font-size:clamp(22px,2.4vw,29px)}
+h3{font-size:19px;letter-spacing:-.025em}
+.section{margin:32px 0 14px}
+.eyebrow,.tag,th,.num,.mono,code,kbd{font-family:var(--mono);font-weight:500}
+.eyebrow,.tag,th{font-size:11px;letter-spacing:.07em;text-transform:uppercase}
+.eyebrow,.mint{color:var(--mint)}
+.warn{color:var(--amber)}
+.tag{display:inline-flex;align-items:center;gap:6px;border-radius:6px;background:#292e32;color:#c6ccd1;line-height:1.3;padding:5px 7px;letter-spacing:.035em;white-space:nowrap}
+.tag.good{background:#20392d;color:var(--mint)}
+.tag.flag{background:#3e2f21;color:var(--amber)}
+.tag.human{background:#243246;color:var(--blue)}
+.hero{margin:10px 0 26px;align-items:end}.hero p{margin-bottom:0;font-size:16px}
+.metrics{margin:20px 0 0;gap:26px}
+.metrics span{display:block;font-size:12px;color:var(--muted)}.metrics b{font-weight:540;font-size:24px;letter-spacing:-.05em}
+.note{border-left:2px solid var(--amber);color:#f5d1af;background:#28221e;padding:12px 15px;margin:18px 0;font-size:14px}
+.box{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--card);min-width:0}
+.pad{padding:20px}
+.box p:last-child{margin-bottom:0}
+table{font-size:14px;white-space:nowrap;border-spacing:0;width:100%;text-align:right}
+th{background:#171a1c;color:var(--muted)}
+th,td{padding:13px 16px;vertical-align:middle}
+td{border-top:1px solid var(--line)}
+th:first-child,td:first-child{text-align:left}
+tbody tr:hover{background:#202529}
+.scroll{overflow:auto}
+.bar{display:inline-block;width:clamp(70px,14vw,175px);border-radius:30px;overflow:hidden;height:7px;background:#353b40;vertical-align:middle;margin:0 15px 2px 0}
+.bar i{height:100%;display:block;background:#89a19a;border-radius:30px}
+.bar.top i{background:var(--mint)}
+.share{display:inline-block;min-width:57px;text-align:right}
+.num{font-size:12px;display:inline-block;min-width:25px;color:var(--muted)}
+caption{text-align:left}
+.lede{display:flex;align-items:center;gap:16px}
+.sub{font-size:13px;color:var(--muted);margin:10px 0}.sub a,.prose a,.link{color:var(--mint);text-decoration:underline;text-underline-offset:3px}
+kbd,code{font-size:12px;border-radius:5px;background:#25292c;padding:3px 6px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:12px}
+.tile{display:flex;gap:16px;padding:13px;align-items:center;transition:background .15s}
+.tile:hover{background:#22272a;border-color:#64766d}
+.tile img{display:block;flex:none;width:66px;height:103px;object-fit:cover;border-radius:7px;background:var(--line)}
+.tile h3{font-size:18px;margin:5px 0 7px;text-wrap:pretty}
+.tile .arrow{margin:0 6px 0 auto;font-size:18px;color:var(--mint)}
+.tile .sub{margin:0}
+.prose{max-width:850px;margin:0 auto}.prose p{margin:13px 0 20px}.prose h2{margin-top:32px}
+details{border-top:1px solid var(--line);padding:14px 0}
+summary{cursor:pointer;font-size:15px;font-weight:565}
+summary::marker{color:var(--muted)}
+.brief{white-space:pre-wrap;color:#ccd1d4}
+.back{font-size:14px;color:var(--muted)}
+.matchups{display:grid;gap:8px}
+.match{display:grid;align-items:center;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr) minmax(115px,max-content) 25px;gap:14px;padding:13px 16px}
+.match:hover{background:#22272a}
+.match .tag{justify-self:end}
+.match .arrow{text-align:right}
+.match .winner{color:var(--mint)}
+.match .vs{font-size:12px;color:var(--muted)}
+.match .num{margin-right:5px;color:#818d97}
+.filter{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:14px}
+.filter input{accent-color:var(--mint)}
+.match[hidden],.controls [hidden]{display:none}
+[hidden]{display:none!important}
+.playerGrid{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(320px,1fr);gap:24px;align-items:start}
+.screen{position:sticky;top:12px}
+.videos{display:flex;justify-content:center;gap:7px;background:#08090a;padding:12px}
+figure{margin:0;min-width:0;flex:1;max-width:calc(58svh * 9 / 16);display:flex;flex-direction:column}
+figcaption{font-size:14px;line-height:1.35;padding:2px 3px 10px;flex:1;display:flex;align-items:center;gap:8px}
+figcaption b{background:#f2f5f4;color:#161718;display:inline-flex;width:23px;height:23px;align-items:center;justify-content:center;border-radius:5px;flex:none;font:600 13px var(--mono)}
+video{width:100%;display:block;aspect-ratio:9/16;object-fit:contain;background:black;border-radius:5px;cursor:pointer}
+.controls{background:#1b1f21;padding:13px;gap:8px}
+.controls input{width:100%;margin:1px 0 6px;accent-color:var(--mint);cursor:pointer}
+.controls button{padding:6px 10px;min-width:34px}
+output{margin-left:auto;color:#d1d7db;font:13px var(--mono)}
+.screen:fullscreen{position:static;background:#08090a;display:flex;flex-direction:column;justify-content:center;border:0}
+.screen:fullscreen figure{max-width:calc((100svh - 165px)*9/16)}
+.focus{display:grid;gap:12px;min-width:0}
+.evidence p,.evidence li{font-size:14px}
+.evidence h3{margin-bottom:10px}
+.evidence ul{margin:12px 0;padding-left:21px;color:#ccd1d4}
+.evidence li{margin-bottom:7px}
+.evidence .entry+.entry{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
+.jump{border:0;background:#2a3532;color:var(--mint);font:12px var(--mono);padding:5px 8px}
+.asset{display:flex;gap:10px;flex-wrap:wrap;font-size:13px;color:var(--mint);margin-top:8px}
+.asset a{text-decoration:underline;text-underline-offset:3px}
+.asset a:hover{color:white}
+@media(max-width:960px){.playerGrid{grid-template-columns:1fr}.screen{position:static}.bar{width:90px}.hero{align-items:start}.navlinks{gap:13px}}
+@media(max-width:650px){
+ nav,main,footer{width:92vw}nav{padding:13px 0;gap:15px}.navlinks{width:100%;justify-content:space-between;font-size:13px}
+ main{padding:17px 0 32px}.hero{margin-top:4px}.hero p{font-size:14px}.pad{padding:15px}
+ td:first-child{min-width:138px;max-width:53vw;white-space:normal;overflow-wrap:normal}th,td{padding:11px 10px;font-size:12px}th{font-size:10px}.bar{display:none}
+ .metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:14px 8px}.metrics b{font-size:20px}
+ .tile{gap:12px;padding:11px}.tile h3{font-size:16px}.tile img{width:55px;height:99px}.tile .sub{font-size:12px}
+ .section{margin-top:24px}.btn,button,select{font-size:13px;padding:7px 10px;max-width:100%}
+ .match{grid-template-columns:1fr auto 14px;gap:4px 8px;font-size:13px;padding:10px 12px}
+ .match .tag,.match .arrow{grid-row:1/3}.match .tag{grid-column:2}.match .arrow{grid-column:3}.match .vs{display:none}
+ .videos{padding:7px;gap:5px}.controls{padding:9px;gap:6px}.controls button{padding:7px 8px;min-width:31px}
+ figcaption{font-size:12px;gap:5px}figcaption b{width:18px;height:18px;font-size:11px}output{font-size:11px}
+ .key{display:none}.num{min-width:18px}.playerGrid{gap:15px}
+}
+</style>
+</head>
+<body>
+<header><nav>
+<a class="brand" href="#home"><svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="1" y="3" width="12" height="26" rx="3" fill="#aff4cd"/><rect x="18" y="3" width="13" height="26" rx="3" stroke="#aff4cd" stroke-width="2"/><path d="m22 11 6 5-6 5z" fill="#aff4cd"/></svg>SceneWright</a>
+<div class="links navlinks"><a href="#home">Overview</a><a href="early.html">Blind comparison</a><a href="#changes">Changed calls</a><a href="#method">Method</a><a href="#votes">Human votes</a></div>
+</nav></header>
+<main id="app"></main>
+<footer><span>SceneWright &nbsp; / &nbsp; Preference review</span><div class="links"><a href="../review-133435/index.html">Retired scores ↗</a><a href="../local-005-verified/index.html">0.0.5 review ↗</a><a href="#method">How to read results</a></div></footer>
+<script type="application/json" id="data">__BENCH_DATA__</script>
+<script>
+"use strict";
+const data = JSON.parse(document.getElementById('data').textContent);
+const app = document.getElementById('app');
+const $ = id => document.getElementById(id);
+const esc = value => String(value??'').replace(/[&<>"']/g,k=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[k]));
+const pct = n => typeof n==='number' && Number.isFinite(n) ? (n*100).toFixed(1)+'%' : '—';
+const num = n => String(n).padStart(2,'0');
+const key = s => encodeURIComponent(s);
+const tag = (s,cls='') => '<span class="tag '+cls+'">'+esc(s)+'</span>';
+const bar = (n,top=false) => '<span class="bar '+(top?'top':'')+'"><i style="width:'+(Number.isFinite(n)?Math.max(0,Math.min(n,1))*100:0)+'%"></i></span><strong class="share '+(top?'mint':'')+'">'+pct(n)+'</strong>';
+const metric = (label,n) => '<div><b>'+esc(n)+'</b><span>'+esc(label)+'</span></div>';
+const section = (title,side='') => '<div class="row section"><h2>'+esc(title)+'</h2>'+side+'</div>';
+const table = (heads,body) => '<div class="box scroll"><table><thead><tr>'+heads.map(h=>'<th scope="col">'+esc(h)+'</th>').join('')+'</tr></thead><tbody>'+body+'</tbody></table></div>';
+const link = (url,label) => /^(?:[.]{0,2}\/|[a-z0-9_-])/i.test(url) && !/[:\\]/.test(url) && !String(url).startsWith('//') ? '<a href="'+esc(url)+'">'+esc(label)+'</a>' : '';
+let cleanup=()=>{};
+const {briefs,clips,pairs,stats} = data;
+const byId = new Map(clips.map(c=>[c.id,c]));
+const human = stats.human || {};
+const votes = human.votes ?? data.humans ?? 0;
+const forTask = (list,id) => list.filter(x=>x.prompt===id);
+const group = b => forTask(clips,b.id);
+const comparisons = b => forTask(pairs,b.id);
+const current = c => c.engine!=='sw' || c.latest;
+const stable = p => ['A','B','tie'].includes(p.outcome);
+const winner = p => byId.get(p.outcome==='A'?p.a:p.outcome==='B'?p.b:null);
+const choice = s => s==='A'||s==='B' ? s : (s==='tie'||s==='equal' ? 'Tie' : s==='unstable'?'Order split':'Unresolved');
+const breakdown = x => [x.wins,x.ties,x.losses].map(n=>n??'–').join(' / ');
+const matchLink = p => '#pair='+key(p.id);
+function leaderboard(rows,humanMode=false){
+  const best=Math.max(...rows.map(x=>x.share??-1));
+  return table(['Entry',humanMode?'Human preference':'AI preference','Briefs','Pairs used','W / T / L',humanMode?'Unresolved':'Splits','Missing'],rows.map(x=>
+    '<tr><td><strong>'+esc(x.name)+'</strong></td><td>'+bar(x.share,x.share===best)+'</td><td>'+x.briefs+'</td><td>'+x.pairs+' / '+(x.total??'–')+'</td><td>'+breakdown(x)+'</td><td class="'+(x.unstable?'warn':'')+'">'+x.unstable+'</td><td>'+(x.missing??'–')+'</td></tr>'
+  ).join(''));
+}
+function sensitivity(rows,others){
+  if(!others?.length)return '';
+  return '<details><summary>What changes if split votes count?</summary><p>For each pair, the second column uses only settled decisions. The third keeps settled outcomes and averages both ballots for remaining splits. The last column shows the change in percentage points.</p>'+
+    table(['Entry','Stable only','All ballots','Change'],rows.map(x=>{
+      const y=others.find(r=>r.name===x.name);
+      const d=x.share!=null&&y?.share!=null?(y.share-x.share)*100:null;
+      return '<tr><td>'+esc(x.name)+'</td><td>'+pct(x.share)+'</td><td>'+pct(y?.share)+'</td><td>'+(d==null?'—':(d>0?'+':'')+d.toFixed(1)+' pp')+'</td></tr>';
+    }).join(''))+'</details>';
+}
+function scoreTable(rows){
+  if(!rows?.length)return '';
+  const both=rows.every(row=>row.briefs_11_16!=null && row.briefs_17_21!=null);
+  return section('Ranking across '+rows[0].briefs+' hard prompts',tag('Weighted scores','good'))+
+    table(['Engine','Mean / 10',...(both?['Briefs 11–16','Briefs 17–21']:[]),'Outright first','Joint first'],rows.map(r=>
+      '<tr><td><span class="num">'+r.rank+'</span><strong>'+esc(r.engine)+'</strong></td><td><strong class="'+(r.rank===1?'mint':'')+'">'+r.score.toFixed(2)+'</strong></td>'+
+      (both?'<td>'+r.briefs_11_16.toFixed(2)+'</td><td>'+r.briefs_17_21.toFixed(2)+'</td>':'')+
+      '<td>'+r.outright_first+'</td><td>'+r.joint_first+'</td></tr>'
+    ).join(''))+
+    '<p class="sub">Each prompt counts equally after physical-fault caps. The comparisons below use head-to-head decisions. <a href="frontier.html#rankings">View scores by prompt and production costs →</a> · <a href="ranking.csv">Download rankings ↓</a></p>';
+}
+function overview(){
+  const split=pairs.filter(x=>x.outcome==='unstable').length;
+  const confirmed=pairs.filter(stable).length;
+  const missing=pairs.length-confirmed-split;
+  const cards=briefs.map(b=>{
+    const entries=group(b), matches=comparisons(b);
+    const preview=entries.find(c=>c.latest && c.engine==='sw') || entries[0];
+    const results=matches.filter(p=>current(byId.get(p.a)) && current(byId.get(p.b)));
+    const leaders=entries.filter(current).map(c=>({name:c.name,points:results.reduce((t,p)=>t+(winner(p)===c ? 1 : p.outcome==='tie'&&[p.a,p.b].includes(c.id) ? 0.5 : 0),0)}));
+    const max=Math.max(...leaders.map(c=>c.points));
+    const first=leaders.filter(c=>c.points===max);
+    const summary=results.length!==3 || !results.every(stable)?'No settled leader':first.length===1?'Leads · '+first[0].name:'Shared lead';
+    return '<a class="box tile" href="#brief='+b.id+'">'+(preview?.poster?'<img alt="" loading="lazy" src="'+esc(preview.poster)+'">':'')+
+      '<div><span class="eyebrow">'+num(b.id)+' &nbsp; / &nbsp; '+entries.length+' films · '+matches.length+' pairs</span><h3>'+esc(b.title)+'</h3><div class="sub">'+esc(summary)+'</div></div><span class="arrow">↗</span></a>';
+  }).join('');
+  app.innerHTML='<div class="row hero"><div><span class="eyebrow">Video benchmark &nbsp; / &nbsp; Pairwise review</span><h1>Which film would you publish?</h1><p>The AI compares silent videos in both orders. Compare the initial votes with separate checks for physical continuity, brief adherence and motion.</p></div><a class="btn primary" href="early.html">▶ &nbsp; Compare blind</a></div>'+
+    '<div class="metrics">'+metric('Creative briefs',briefs.length)+metric('Videos',clips.length)+metric('Pairs reviewed',confirmed+split+' / '+pairs.length)+metric('First-view splits',stats.order.unstable)+metric('Human votes',votes)+'</div>'+
+    (missing?'<div class="note">'+missing+' pairs still need usable ballots. Rankings reflect the available comparisons only.</div>':'')+
+    (stats.audits<pairs.length?'<div class="note">'+stats.audits+' of '+pairs.length+' detailed reviews ready. Diagnostics are independent of voting.</div>':'')+
+    (!data.frontier && Object.keys(data.knot||{}).length===3?'<p><a class="btn primary" href="knot.html">Three-way screening and capped knot scores →</a></p>':'')+
+    scoreTable(stats.ranking)+
+    (data.frontier?'<p><a class="btn" href="frontier.html">Watch all three films side by side →</a></p>':'')+
+    section('Head-to-head results',tag('AI preference','good'))+
+    leaderboard(stats.leaderboard)+
+    (stats.strict?'<details><summary>First impressions · '+stats.order.unstable+' original splits · '+pairs.filter(p=>p.first!==p.outcome).length+' outcomes changed</summary><p>'+esc(data.policy)+'</p><p>'+Object.entries(stats.basis).map(([k,n])=>esc(k)+' '+n).join(' · ')+'</p>'+leaderboard(stats.first_view.leaderboard)+'</details>':'<p>Provisional first impressions. Complete inspections pending.</p>')+
+    '<p class="sub">The latest SceneWright delivery for each brief faces Blender MCP and HyperFrames. Shares average across briefs. Ties count half. We exclude unresolved splits and missing votes. <a href="#method">See method</a></p>'+
+    sensitivity(stats.leaderboard,stats.sensitivity?.leaderboard)+
+    (!votes?'<p class="sub">No human votes yet. <a href="#votes">Start a human review</a> to test how well the forecast matches viewer choices.</p>':'<a class="btn" href="#votes">View human results →</a>')+
+    '<p><a class="btn" href="#changes">Compare the new and previous panels →</a></p>'+
+    section('By brief','<small>Leaders use head-to-head outcomes</small>')+'<div class="tiles">'+cards+'</div>'+
+    (stats.versions?.length>1?section('SceneWright versions',tag('Matched briefs'))+leaderboard(stats.versions)+'<p class="sub">Same briefs and external opponents for each version. The initial development batch had a TypeScript setup issue. The verified batch used fresh sessions.</p>'+sensitivity(stats.versions,stats.sensitivity?.versions):'')+
+    section('Evidence and archives')+'<div class="links"><a class="btn" href="results.csv">Film results ↓</a><a class="btn" href="ballots.csv">AI ballots ↓</a><a class="btn" href="pairs.csv">Pair outcomes ↓</a><a class="btn" href="comparisons.json">Pair evidence ↓</a><a class="btn" href="checks.json">Physical checks ↓</a><a class="btn" href="phases.json">Motion ↓</a><a class="btn" href="stats.json">Statistics ↓</a><a class="btn" href="../local-005/index.html">Initial batch ↗</a></div>';
+}
+function changes(){
+  const common=pairs.filter(p=>p.prior && stable(p));
+  const changed=common.filter(p=>p.prior.choice!==p.outcome);
+  const reversals=changed.filter(p=>p.outcome!=='tie'&&p.prior.choice!=='tie');
+  const unsettled=pairs.filter(p=>p.outcome==='unstable');
+  const pick=(p,k)=>k==='A'||k==='B'?esc(byId.get(k==='A'?p.a:p.b).name):choice(k);
+  const rows=list=>list.length?table(['Brief','Contenders','Earlier choice','Native preference','Evidence'],list.map(p=>{
+    const title=briefs.find(b=>b.id===p.prompt).title;
+    const both=['a','b'].map(k=>esc(byId.get(p[k]).name)).join('<br>');
+    const prior=p.prior?pick(p,p.prior.choice)+'<br><small>'+esc(p.prior.panel)+' · '+p.prior.a.toFixed(2)+' / '+p.prior.b.toFixed(2)+'</small>':'No common panel';
+    return '<tr><td>'+num(p.prompt)+' · '+esc(title)+'</td><td>'+both+'</td><td>'+prior+'</td><td>'+pick(p,p.outcome)+'</td><td><a class="btn" href="'+matchLink(p)+'">Watch ↗</a></td></tr>';
+  }).join('')):'<p>No comparisons in this group.</p>';
+  app.innerHTML='<span class="eyebrow">Panel comparison</span><h1>Where did the call change?</h1>'+
+    '<p>Earlier panels averaged two marks out of ten. The new judge chooses which film to publish. A changed choice shows a difference between methods. Human votes are needed to tell which one better predicts viewer preference.</p>'+
+    '<div class="metrics">'+metric('Comparable decisions',common.length)+metric('Different winner',reversals.length)+metric('Tie changes',changed.length-reversals.length)+metric('Order splits',unsettled.length)+'</div>'+
+    '<p class="sub">Earlier scores follow the two films in row order. Each comparison uses a single prior panel, preferring the verified panel, then original, 0.0.4 and initial panels. Different versions with no common panel have no prior vote.</p>'+
+    section('Changed preferences')+rows(changed)+section('Split decisions')+rows(unsettled)+
+    '<details><summary>Unchanged preferences ('+(common.length-changed.length)+')</summary>'+rows(common.filter(p=>p.prior.choice===p.outcome))+'</details>';
+}
+function methodology(){
+  app.innerHTML='<article class="prose"><span class="eyebrow">Review protocol</span><h1>How to read the results</h1>'+
+    (stats.ranking?.length?'<h2>Weighted score</h2><p>Each film receives three blind inspections. The category medians contribute 30% for mechanism, 25% for continuity, 20% for interaction, 15% for realism and 10% for camerawork. Two matching observations trigger a cap for the specified physical fault. Each prompt contributes equally to the overall mean. Head-to-head results have no effect on the score.</p>':'')+
+    '<h2>Head-to-head decision rule</h2><p>'+esc(data.policy)+'</p><p>Briefs 11–21 use three independent inspections per film. Other tasks use two, with a third when major or critical findings differ. A separate motion reviewer assesses each third. These are multiple reads by one model.</p>'+
+    '<h2>First impression</h2><p>'+esc(data.method)+'</p>'+
+    '<p>The first-view question is “If you commissioned this video, which version would you publish as-is?” Each judge gets an anonymous pair and a visual brief. Reversed order tests the stability of a choice. It does not add another independent viewer.</p>'+
+    (stats.order?'<div class="metrics">'+metric('First-position share',pct(stats.order.first_position_share))+metric('Unstable comparisons',pct(stats.order.instability_rate))+metric('Preference cycles',stats.cycles?.length??0)+'</div><p class="sub">An order share near 50% means neither position dominated overall. A cycle occurs when A beats B, B beats C and C beats A.</p>':'')+
+    '<h2>What the percentages mean</h2><p>Each stable win earns one point, each tie half and each loss zero. The share is the mean over eligible comparisons within a brief, then the mean across briefs. A 60% share describes these comparisons. It does not mean 60% of people would choose that video.</p>'+
+    '<p>W / T / L shows wins, ties and losses. An order split means the two presentations disagreed, including a change from tie to winner. Unresolved splits and missing pairs earn no result and are excluded from the share. Check the number of pairs used before comparing entries.</p>'+
+    '<h2>Three comparison sets</h2><p>The overview uses one latest delivery from each engine per brief. The brief page includes every available version against every other entry for that brief. The versions table compares SceneWright releases against external opponents on shared briefs. These sets have different denominators and can have different leaders.</p>'+
+    '<h2>What the review can establish</h2><p>The diagnostic report compares the intended effect, visual finish, motion, believability and fidelity. It separates shared issues from differences that affect a viewer. These observations explain the vote without adding points. Frame sampling can miss brief motion. Exact physics, counts and source calculations require separate checks.</p>'+
+    '<p>Scores describe these specific renders. A new generation could change the result. Human validation is reported <a href="#votes">separately</a>. Timing, token estimates and the original marks remain available after reveal.</p>'+
+    '<h2>Native review records</h2><p>'+stats.audits+' independent audits. The saved requests used '+(stats.usage.requests||0)+' model responses, including any repeats after failed checks. Receipts for individual calls are linked under each decision.</p>'+
+    '<p>'+link('comparisons.json','Vote and evidence export')+' · '+link('stats.json','Coverage and usage')+' · '+link('manifest.json','Study manifest')+'</p>'+
+    '<h2>Original reviews</h2><div class="links"><a href="../review-133435/index.html">Retired benchmark</a><a href="../local-005/index.html">Initial 0.0.5 batch</a><a href="../local-005-verified/index.html">Verified 0.0.5 batch</a></div></article>';
+}
+function humanPage(){
+  const metrics = Object.entries(stats.calibration||{}).filter(([,x])=>x?.metrics && x.votes).map(([name,x])=>
+    section(name==='development'?'Development briefs':'Pilot briefs')+
+    '<p>'+x.votes+' votes across '+x.pairs+' paired comparisons and '+x.briefs+' briefs.</p>'+
+    table(['Predictor','Agreement','Mean absolute error'],Object.entries(x.metrics).filter(([k])=>k!=='change').map(([k,v])=>'<tr><td>'+esc(({proposed:'Pairwise',old:'Original',neutral:'50% baseline'})[k]||k)+'</td><td>'+pct(v?.agreement)+'</td><td>'+pct(v?.mae)+'</td></tr>').join(''))+
+    '<p class="sub">Exact choice agreement should be high. Preference share error should be low. The comparison only includes pairs with votes and a common prior scoring panel.</p>'
+  ).join('');
+  app.innerHTML='<span class="eyebrow">Calibration</span><h1>Human preference</h1>'+
+    '<p>Blind human ballots are separate from model predictions. If you plan to vote, start before reading the AI results.</p>'+
+    (votes?'<div class="metrics">'+metric('Valid votes',votes)+metric('Pairs covered',human.pairs??'—')+metric('Reviewers',human.voters??'—')+metric('Skipped',human.skips??0)+'</div>'+ (human.leaderboard?.length?section('Latest entries',tag('Human votes','human'))+leaderboard(human.leaderboard,true)+'<p class="sub">Human shares average individual votes within each pair, then pairs within briefs. The W / T / L counts require a majority. Unresolved pairs still contribute to the share.</p>':'')+metrics+'<p class="sub">'+esc(stats.calibration?.policy)+'</p>':'<div class="note">No human ballots have been counted. Agreement with human judgment is untested.</div>')+
+    section('Collect votes')+'<div class="box pad"><p>From the repository root, start the local voting server.</p><code>python3 tools/video-bench/evaluate.py human</code><p><a class="btn primary" href="http://127.0.0.1:8743/" target="_blank" rel="noopener noreferrer">Open voting room ↗</a></p><p>After collecting votes, rebuild this static report and reload the page.</p><code>python3 tools/video-bench/evaluate.py report</code></div>';
+}
+function briefSelect(b){
+  return '<select aria-label="Choose brief" id="chooser">'+briefs.map(x=>'<option value="'+x.id+'" '+(b.id===x.id?'selected':'')+'>'+num(x.id)+' · '+esc(x.title)+'</option>').join('')+'</select>';
+}
+function wireBrief(blind){
+  $('chooser').onchange=e=>location.hash=(blind?'blind=':'brief=')+e.target.value;
+}
+function assets(c){
+  return '<div class="asset">'+Object.entries({video:'Video',source:'Source',events:'Events',session:'Session'}).map(([k,v])=>c[k]?link(c[k],v):'').join('')+'</div>';
+}
+function task(b){
+  const matches=comparisons(b);
+  const entries=group(b).map(c=>({c,x:stats.clips[c.id]})).sort((a,b)=>(b.x.share??-1)-(a.x.share??-1));
+  const rows=entries.map(({c,x})=>'<tr><td><strong>'+esc(c.name)+'</strong>'+(c.engine==='sw'&&c.latest?' '+tag('Latest'):'')+assets(c)+'</td><td>'+bar(x.share,x.share!=null&&x.share===entries[0].x.share)+'</td><td>'+x.pairs+' / '+(x.total??entries.length-1)+'</td><td>'+breakdown(x)+'</td><td>'+x.unstable+'</td><td>'+(typeof c.old==='number'?c.old.toFixed(2)+'<br><small>'+esc(c.panel)+'</small>':'—')+'</td><td>'+(typeof c.time==='number'?Math.round(c.time)+'s':'—')+'</td><td>'+(typeof c.cost==='number'?'$'+c.cost.toFixed(2):'—')+'</td></tr>').join('');
+  const match=p=>'<a class="box match" data-settled="'+stable(p)+'" href="'+matchLink(p)+'">'+['a','b'].map(k=>'<span class="'+(p.outcome===k.toUpperCase()?'winner':'')+'"><span class="num">'+k.toUpperCase()+'</span>'+esc(byId.get(p[k]).name)+'</span>').join('<span class="vs">vs</span>')+
+    tag(winner(p)?p.outcome+' preferred':choice(p.outcome),winner(p)?'good':!stable(p)?'flag':'')+'<span class="arrow">↗</span></a>';
+  const latest=matches.filter(p=>current(byId.get(p.a))&&current(byId.get(p.b)));
+  const other=matches.filter(p=>!latest.includes(p));
+  const cycles=(stats.cycles||[]).filter(x=>x.prompt===b.id);
+  const flagged=matches.filter(p=>!stable(p)).length;
+  app.innerHTML='<div class="row"><a class="back" href="#home">← Overview</a>'+briefSelect(b)+'</div><div class="row hero"><div><span class="eyebrow">Brief '+num(b.id)+' &nbsp; / &nbsp; '+entries.length+' films</span><h1>'+esc(b.title)+'</h1></div><a class="btn primary" href="#blind='+b.id+'">▶ &nbsp; Compare blind</a></div>'+
+    '<details><summary>Visual brief</summary><p class="brief">'+esc(b.brief)+'</p></details>'+
+    (b.id===11 && !data.frontier && Object.keys(data.knot||{}).length===3?'<p><a class="btn primary" href="knot.html">Three-way screening and capped knot scores →</a></p>':'')+
+    (data.frontier && b.id>=11?'<p><a class="btn primary" href="film-'+b.id+'.html">Watch all three and review the weighted scores →</a></p>':'')+
+    section('All entries',tag('AI preference','good'))+table(['Film','Preference','Pairs used','W / T / L','Splits','Old / 10','Time','Est. cost'],rows)+
+    '<p class="sub">Every entry faces all others here, including earlier versions. The old marks come from previous panels. Generation times and token estimates span different hardware and runs.</p>'+
+    (cycles.length?'<details><summary>Preference cycles · '+cycles.length+'</summary>'+cycles.map(x=>'<p>'+x.cycle.concat(x.cycle[0]).map(id=>esc(byId.get(id).name)).join(' → ')+'</p>').join('')+'</details>':'')+
+    (flagged?'<label class="filter"><input type="checkbox" id="flagged"> Only show unsettled pairs ('+flagged+')</label>':'')+
+    section('Latest comparisons')+'<div class="matchups">'+latest.map(match).join('')+'</div>'+
+    (other.length?section('Other comparisons')+'<div class="matchups">'+other.map(match).join('')+'</div>':'');
+  wireBrief(false);
+  if(flagged)$('flagged').onchange=e=>{
+    app.querySelectorAll('[data-settled=true]').forEach(x=>x.hidden=e.target.checked);
+    app.querySelectorAll('.matchups').forEach(x=>x.previousElementSibling.hidden=!x.querySelector('a:not([hidden])'));
+  };
+}
+function timeLink(label,interval){
+  if(!Array.isArray(interval) || interval.length!==2 || !interval.every(Number.isFinite)) return '';
+  const s=n=>Number(n.toFixed(2));
+  return '<button class="jump" data-seek="'+interval[0]+'">'+esc(label)+' '+s(interval[0])+'–'+s(interval[1])+'s</button>';
+}
+function verdict(p){
+  if(!stats.strict)return '';
+  const basis={critical:'Fewer critical failures',major:'Fewer major failures',minor:'Fewer minor issues',motion:'Motion across thirds',preference:'Two-order preference',missing:'Incomplete review'};
+  return '<p><strong>'+esc(basis[p.basis])+'</strong> · First impression was '+choice(p.first)+'</p>';
+}
+function inspectionPanel(p){
+  if(!stats.strict)return '';
+  return '<div class="box pad evidence"><h3>Physical continuity and brief</h3><p>'+esc(data.policy)+'</p>'+
+    ['A','B'].map(label=>{
+      const id=p[label.toLowerCase()], count=p.counts?.[label], study=data.lifts[id]?.continuity,opening=data.openings[id];
+      const rows=Object.entries(data.checks[id]);
+      const checks=rows.map(([key,x])=>{
+        const fault=['critical','major','minor'].includes(x.grade);
+        return '<details '+(fault?'open':'')+'><summary>'+esc(key.replaceAll('_',' '))+' · '+esc(x.grade)+'</summary>'+
+          x.reports.map(r=>'<p>'+timeLink(label,r.interval)+' '+esc(r.grade)+' · '+esc(r.evidence)+' '+esc(r.counter||'')+' '+link(r.receipt,'Read '+r.lens)+'</p>').join('')+'</details>';
+      }).join('');
+      return '<div class="entry"><strong>'+label+'</strong> &nbsp; '+(count?count.critical+' critical · '+count.major+' major · '+count.minor+' minor':'')+checks+
+        (opening?'<details><summary>Opening alone · visual taste only</summary><p>'+link('openings/media/'+id+'.mp4','Watch '+label+' opening')+' · Separate follow-up with the rest of the film withheld. No points added.</p>'+
+        ['opening','development','payoff'].map((k,i)=>'<p>'+timeLink(label,[i*5/3,(i+1)*5/3])+' '+opening[k].score+'/5 · '+esc(opening[k].observation)+'</p>').join('')+link('openings/'+opening.receipt,'Native read')+'</details>':'')+
+        (study?'<details><summary>Lift close-ups · separate diagnostic</summary><p>'+link('lifts/media/'+id+'.mp4','Watch '+label+' lift')+' · Five two-second crops starting at 1, 5, 9, 13 and 17 seconds. This follow-up does not change the grades.</p>'+
+        study.reports.map(r=>'<p>'+esc(r.grade)+' · '+esc(r.evidence)+' '+esc(r.counter||'')+' '+link('lifts/'+r.receipt,'Read '+r.lens)+'</p>').join('')+'</details>':'')+'</div>';
+    }).join('')+'</div><div class="box pad evidence"><h3>Motion across thirds</h3><p>One independent read per film. Each third earns 1–5 points. The weakest counts twice.</p>'+
+    ['opening','development','payoff'].map((key,i)=>'<div class="entry"><strong>'+['Opening','Development','Payoff'][i]+'</strong>'+
+      ['A','B'].map(label=>{
+        const id=p[label.toLowerCase()],phase=data.phases[id],third=byId.get(id).duration/3;
+        return '<p>'+timeLink(label,[third*i,third*(i+1)])+' <strong>'+phase[key].score+'/5</strong> · '+esc(phase[key].observation)+'</p>';
+      }).join('')+'</div>').join('')+
+    ['A','B'].map(label=>{const phase=data.phases[p[label.toLowerCase()]];return link(phase.receipt,label+' · '+phase.total+'/20')}).join(' &nbsp; ')+'</div>';
+}
+function diagnostics(a){
+  if(!a)return '<p>Diagnostic review unavailable.</p>';
+  const list=(name,rows)=>rows?.length?'<h3>'+name+'</h3><ul>'+rows.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul>':'';
+  const dims=(a.dimensions||[]).map(x=>
+    '<div class="entry"><div class="row"><strong>'+esc(x.name.replaceAll('_',' '))+'</strong>'+tag(x.choice==='unknown'?'Unknown':choice(x.choice))+'</div>'+
+    '<p>'+esc(x.observation)+'</p><p>'+esc(x.viewer_effect)+'</p><div class="links">'+timeLink('A',x.a_interval_s)+timeLink('B',x.b_interval_s)+'</div></div>'
+  ).join('');
+  const issues=(a.issues||[]).map(x=>'<div class="entry"><div class="row">'+tag(x.clip+' · '+x.severity.replaceAll('_',' '),x.severity==='inspection_only'?'':'flag')+timeLink(x.clip,x.interval_s)+'</div><p>'+esc(x.observation)+'</p><p>'+esc(x.inference)+'</p></div>').join('');
+  return '<div class="box pad evidence"><h3>Diagnostic review</h3><p>Choose a time range to cue both films. These notes do not add points.</p>'+dims+'</div>'+
+    (issues?'<div class="box pad evidence"><h3>Visible issues</h3>'+issues+'</div>':'')+
+    (a.shared_issues?.length || a.unknowns?.length ? '<div class="box pad evidence">'+list('Shared limitations',a.shared_issues)+list('Unverified',a.unknowns)+'</div>':'');
+}
+function evidence(p){
+  const top=winner(p);
+  const votes=(p.votes||[]).map(v=>
+    '<div class="entry"><div class="row"><small>'+esc(v.model)+' · '+(v.reverse?'B then A':'A then B')+'</small>'+tag(choice(v.choice))+'</div><p>'+esc(v.reason)+'</p>'+(v.counterpoint?'<p><strong>Counterpoint</strong> &nbsp;'+esc(v.counterpoint)+'</p>':'')+'</div>'
+  ).join('');
+  const filmLinks=['a','b'].map(k=>{
+    const c=byId.get(p[k]);
+    return '<div class="entry"><strong>'+k.toUpperCase()+' · '+esc(c.name)+'</strong>'+assets(c)+'</div>';
+  }).join('');
+  const poll=human.results?.[p.id]||human.pair_results?.[p.id];
+  return '<div class="box pad evidence"><div class="eyebrow">AI preference</div><h2 style="margin:9px 0 16px">'+esc(top?.name||choice(p.outcome))+'</h2>'+
+    (!stable(p)?'<div class="note">Excluded from the primary share. Human review recommended.</div>':'')+
+    verdict(p)+votes+
+    (p.prior?'<p class="sub">Earlier panel · '+esc(p.prior.panel)+' &nbsp; A '+p.prior.a.toFixed(2)+' / B '+p.prior.b.toFixed(2)+' out of 10</p>':'')+
+    '<details><summary>Native video evidence</summary><p class="sub">Distinct timestamps from successful video_read results. The original responses use the order shown in each receipt.</p>'+
+    p.votes.map(v=>'<p>'+link(v.receipt,v.reverse?'B then A ↗':'A then B ↗')+' · A '+v.samples_a+' / B '+v.samples_b+'</p>').join('')+
+    (p.audit?'<p>'+link(p.audit.receipt,'Diagnostic review ↗')+' · '+p.audit.coverage.map((v,i)=>'AB'[i]+' '+v.samples).join(' / ')+'</p>':'')+
+    '</details></div>'+
+    (poll?.valid?'<div class="box pad evidence">'+tag('Human preference','human')+'<p>A '+poll.counts.A+' · Tie '+poll.counts.tie+' · B '+poll.counts.B+' · Skips '+poll.counts.skip+'</p></div>':'')+
+    inspectionPanel(p)+diagnostics(p.audit)+'<div class="box pad evidence"><h3>Films and agent logs</h3>'+filmLinks+'</div>';
+}
+function playback(loop){
+  const videos=Array.from(app.querySelectorAll('video'));
+  const [left,right]=videos;
+  const scrub=$('seek'),play=$('play'),status=$('time'),screen=$('screen');
+  let running=false, raf, length=0, generation=0;
+  function paint(){
+    const t=Math.min(length,left.currentTime);
+    scrub.value=t;
+    status.textContent=t.toFixed(2)+' / '+length.toFixed(2)+' s';
+  }
+  function seek(t){
+    const next=Math.min(Math.max(t,0),length);
+    for(const v of videos)if(v.readyState>0)v.currentTime=next;
+    paint();
+  }
+  function stop(){
+    ++generation;running=false;cancelAnimationFrame(raf);
+    videos.forEach(v=>v.pause());play.textContent='▶ Play';paint();
+  }
+  function tick(){
+    if(!running)return;
+    if(left.ended||right.ended||left.currentTime>=length){
+      stop();
+      if($('repeat').checked){seek(0);start()}
+      return;
+    }
+    if(Math.abs(left.currentTime-right.currentTime)>.065 && !right.seeking && !left.seeking)
+      right.currentTime=Math.min(length,left.currentTime);
+    paint();raf=requestAnimationFrame(tick);
+  }
+  async function start(){
+    if(!length)return;
+    if(length-left.currentTime<.02)seek(0);
+    const token=++generation;
+    running=true;play.textContent='Ⅱ Pause';
+    try{
+      await Promise.all(videos.map(v=>v.play()));
+      if(token===generation)tick();
+    }catch{
+      if(token===generation){stop();status.textContent='Playback unavailable'}
+    }
+  }
+  function toggle(){running?stop():start()}
+  function step(d){stop();seek(left.currentTime+d/30)}
+  const ready=()=>{
+    if(videos.every(v=>v.readyState>0 && isFinite(v.duration))){
+      length=Math.min(...videos.map(v=>v.duration));
+      scrub.max=length;paint();
+      for(const el of screen.querySelectorAll('button,input'))el.disabled=false;
+    }
+  };
+  for(const v of videos){
+    v.onloadedmetadata=ready;
+    v.onseeked=paint;
+    v.onerror=()=>{stop();status.textContent='Video unavailable'};
+    v.onclick=toggle;
+  }
+  $('repeat').checked=loop;
+  play.onclick=toggle;
+  $('prev').onclick=()=>step(-1);
+  $('next').onclick=()=>step(1);
+  $('full').hidden=!screen.requestFullscreen;
+  $('full').onclick=()=>document.fullscreenElement?document.exitFullscreen():screen.requestFullscreen();
+  scrub.oninput=()=>seek(Number(scrub.value));
+  const keyboard=e=>{
+    if(e.metaKey||e.altKey||e.ctrlKey||e.target.matches('select,textarea,input'))return;
+    if(e.code==='Space' && !e.target.matches('button:not(#play)')){e.preventDefault();toggle()}
+    if(['ArrowLeft','ArrowRight'].includes(e.key)){
+      e.preventDefault();
+      const sign=e.key==='ArrowRight'?1:-1;
+      if(e.shiftKey)seek(left.currentTime+sign);else step(sign);
+    }
+  };
+  document.addEventListener('keydown',keyboard);
+  app.onclick=e=>{
+    const t=e.target.closest('[data-seek]');
+    if(!t)return;
+    stop();seek(+t.dataset.seek);
+    if(screen.getBoundingClientRect().top<0)screen.scrollIntoView({block:'start'});
+  };
+  ready();
+  cleanup=()=>{
+    document.removeEventListener('keydown',keyboard);app.onclick=null;stop();
+    for(const v of videos){v.onloadedmetadata=v.onerror=v.onseeked=null;v.removeAttribute('src');v.load()}
+  };
+}
+function shuffle(a){
+  for(let n=a.length-1;n>0;n--){const k=Math.floor(Math.random()*(n+1));[a[n],a[k]]=[a[k],a[n]]}
+  return a;
+}
+let queue=[],cursor=0;
+function blind(b){
+  queue=shuffle(comparisons(b));
+  cursor=0;
+  player(queue[0],true);
+}
+function player(p,hidden=false,trial=false){
+  cleanup();cleanup=()=>{};
+  const b=briefs.find(x=>x.id===p.prompt);
+  const entries=[byId.get(p.a),byId.get(p.b)];
+  const swapped=hidden && !trial && Math.random()<.5;
+  const order=swapped?[1,0]:[0,1];
+  const reels=order.map(i=>'<figure><figcaption><b>'+('AB'[i])+'</b><span></span></figcaption><video muted playsinline tabindex="0" aria-label="Film '+('AB'[i])+'" preload="auto" src="'+esc(entries[i].muted||entries[i].video)+'"></video></figure>').join('');
+  const all=comparisons(b);
+  const index=all.findIndex(x=>x.id===p.id);
+  const picker='<select id="pairChooser" aria-label="Select a comparison" style="width:100%;margin-top:12px">'+
+    all.map((x,i)=>'<option value="'+i+'" '+(x.id===p.id?'selected':'')+'>'+esc(byId.get(x.a).name+' / '+byId.get(x.b).name)+'</option>').join('')+'</select>';
+  app.innerHTML='<div class="row"><a class="back" href="#brief='+b.id+'">← All results for this brief</a>'+briefSelect(b)+'</div>'+
+    '<div class="row section"><h2>'+esc(b.title)+'</h2><div class="links">'+
+    (hidden?'<span class="muted">'+(cursor+1)+' / '+queue.length+'</span><button id="nextPair">Next pair →</button>':'<a class="btn" href="#blind='+b.id+'">Blind mode</a><a class="btn" href="'+matchLink(all[(index+1)%all.length])+'">Next pair →</a>')+
+    '</div></div><div class="playerGrid"><div class="box screen" id="screen"><div class="videos">'+reels+'</div>'+
+    '<div class="controls"><input id="seek" type="range" min="0" step="any" max="1" value="0" aria-label="Seek both videos" disabled>'+
+    '<button id="play" class="primary" disabled>▶ Play</button><button id="prev" title="Previous frame" aria-label="Previous frame" disabled>‹</button><button id="next" title="Next frame" aria-label="Next frame" disabled>›</button>'+
+    '<button id="full" title="Fullscreen" aria-label="Fullscreen">⛶</button><label><input id="repeat" type="checkbox" style="width:auto;margin:0" disabled> <small>Loop</small></label><output id="time">Loading…</output></div></div>'+
+    '<div class="focus"><div id="actions"></div><details '+(hidden?'open':'')+'><summary>Visual brief</summary><p class="brief">'+esc(b.brief)+'</p></details><div class="key"><small><kbd>Space</kbd> Play &nbsp; <kbd>←</kbd> <kbd>→</kbd> Frame &nbsp; Shift + arrows for 1s</small></div><div id="evidence" class="focus"></div></div></div>';
+  function reveal(){
+    const labels=app.querySelectorAll('figcaption');
+    order.forEach((i,j)=>{
+      labels[j].querySelector('b').textContent='AB'[i];
+      labels[j].querySelector('span').textContent=entries[i].name;
+      labels[j].nextElementSibling.setAttribute('aria-label','Film '+'AB'[i]);
+    });
+    $('actions').innerHTML=(swapped?'<p class="sub">In this order B is on the left and A is on the right.</p>':'')+
+      '<div class="links">'+tag('Revealed')+'<a class="back" href="'+matchLink(p)+'">Link to this comparison ↗</a></div>'+picker;
+    $('pairChooser').onchange=e=>location.hash=matchLink(all[e.target.value]);
+    app.querySelector('.focus details').open=false;
+    $('evidence').innerHTML=evidence(p);
+  }
+  if(hidden){
+    $('actions').innerHTML='<div class="box pad"><span class="eyebrow">Blind comparison</span><h3 style="margin-top:10px">Which version would you publish as-is?</h3><p>Compare at normal speed with sound off. No vote is recorded here.</p><button class="primary" id="reveal">Reveal results</button></div>';
+    $('reveal').onclick=reveal;
+    $('nextPair').onclick=()=>{
+      cursor=(cursor+1)%queue.length;
+      player(queue[cursor],true);
+    };
+  }else reveal();
+  if(trial){
+    app.querySelector('.back').parentElement.remove();
+    $('nextPair').onclick=()=>location.hash=String((cursor+1)%queue.length+1);
+    const storageKey='preference-trial-v1:'+p.id;
+    let prior;
+    try{prior=localStorage.getItem(storageKey)}catch{}
+    function picked(k){
+      if(k!=='skip'){try{localStorage.setItem(storageKey,k)}catch{}}
+      updateBlindProgress();
+      app.querySelector('.focus details').open=false;
+      $('actions').innerHTML='<div class="box pad"><div class="eyebrow mint">Your pick · '+(k==='skip'?'Skipped':esc(choice(k)))+'</div><h3 style="margin:12px 0">Astra · '+(stats.strict?'Strict decision · ':'')+choice(p.outcome)+'</h3>'+verdict(p)+
+      (p.outcome==='unstable'?'<p>The two orders disagreed. No winner was assigned.</p>':'')+
+      p.votes.map(v=>'<div class="entry"><strong>'+(v.reverse?'B then A':'A then B')+' → '+choice(v.choice)+'</strong><p>'+esc(v.reason)+'</p><small>'+esc(v.counterpoint)+'</small></div>').join('')+
+      '<div class="links"><button class="primary" id="move">Next pair →</button><button id="names">Reveal names</button></div></div>';
+      $('move').onclick=$('nextPair').onclick;
+      $('names').onclick=()=>{app.querySelectorAll('figcaption span').forEach((el,i)=>el.textContent=entries[i].name);$('names').hidden=true};
+      $('evidence').innerHTML=inspectionPanel(p)+diagnostics(p.audit);
+    }
+    $('actions').innerHTML='<div class="box pad"><span class="eyebrow mint">First impression</span><h3 style="margin-top:10px">Which would you publish?</h3><p>Watch both, then choose to see the decision and both original votes. This personal check stays in this browser. It is separate from the formal human study.</p><div class="links"><button id="chooseA">A</button><button id="choosetie">Tie</button><button id="chooseB">B</button><button id="skip">Show Astra only</button></div></div>';
+    for(const k of ['A','B','tie'])$('choose'+k).onclick=()=>picked(k);
+    $('skip').onclick=()=>picked('skip');
+    if(['A','B','tie'].includes(prior))picked(prior);
+  } else wireBrief(hidden);
+  playback(b.loop);
+  window.scrollTo(0,0);
+}
+function trialPick(p){
+  try{return localStorage.getItem('preference-trial-v1:'+p.id)}catch{return null}
+}
+function updateBlindProgress(){
+  const answered=queue.filter(p=>['A','B','tie'].includes(trialPick(p)));
+  const scored=answered.filter(stable);
+  const matches=scored.filter(p=>trialPick(p)===p.outcome).length;
+  const splits=answered.filter(p=>p.outcome==='unstable').length;
+  $('privateProgress').textContent=answered.length+' picks  ·  '+(scored.length?matches+' of '+scored.length+' match settled calls':'No settled calls compared')+'  ·  '+splits+' splits';
+}
+function route(){
+  cleanup();cleanup=()=>{};
+  if(location.pathname.endsWith('/early.html')){
+    const starter=(data.early||[]).map(id=>pairs.find(x=>x.id===id)).filter(Boolean);
+    queue=starter.concat(pairs.filter(p=>!starter.includes(p)&&p.votes.length===2));
+    if(!queue.length){app.textContent='Waiting for the first pair.';return}
+    cursor=Math.min(queue.length-1,Math.max(0,(Number(location.hash.slice(1))||1)-1))|0;
+    document.title='Blind screening · Pick a film';
+    document.querySelector('nav').innerHTML='<div><strong>Blind screening</strong><br><small id="privateProgress"></small></div><div class="links"><button id="previousRound">←</button><select id="trialSelect" aria-label="Blind round" style="max-width:min(68vw,360px)">'+queue.map((p,i)=>'<option value="'+(i+1)+'" '+(i===cursor?'selected':'')+'>'+(i+1)+' · '+esc(briefs.find(b=>b.id===p.prompt).title)+'</option>').join('')+'</select><button id="nextTrial">→</button></div>';
+    $('trialSelect').onchange=e=>location.hash=e.target.value;
+    $('previousRound').onclick=()=>location.hash=String((cursor-1+queue.length)%queue.length+1);
+    $('nextTrial').onclick=()=>location.hash=String((cursor+1)%queue.length+1);
+    updateBlindProgress();
+    document.querySelector('footer').innerHTML='Muted · Native video understanding · Picks saved locally when browser storage is available';
+    player(queue[cursor],true,true);return;
+  }
+  const [view,id]=location.hash.slice(1).split('=');
+  const b=briefs.find(x=>x.id===Number(id))||briefs[0];
+  const p=pairs.find(x=>key(x.id)===id);
+  for(const a of document.querySelectorAll('nav .navlinks a')){
+    a.removeAttribute('aria-current');
+    if(a.hash==='#'+(view||'home'))a.setAttribute('aria-current','page');
+  }
+  if(view==='votes')humanPage();
+  else if(view==='changes')changes();
+  else if(view==='method')methodology();
+  else if(view==='brief')task(b);
+  else if(view==='blind')blind(b);
+  else if(view==='pair' && p)player(p);
+  else overview();
+  window.scrollTo(0,0);
+}
+window.addEventListener('hashchange',route);route();
+</script>
+</body>
+</html>

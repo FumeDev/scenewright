@@ -21,7 +21,9 @@ def run(*args, cwd=source):
 with tempfile.TemporaryDirectory(dir=out) as tmp:
     src = Path(tmp)
     inputs = [
+        'tools/sw_import.py', 'tools/sw_autorig.py', 'tools/sw_assets.py',
         'LICENSE', 'Cargo.toml', 'Cargo.lock', 'crates', 'lib', 'SW_AGENT_GUIDE.md', 'GUIDE.md',
+        'examples/weave.ts', 'examples/probe.ts', 'examples/relations.ts', 'examples/gesture.ts', 'examples/cord.ts', 'examples/cinch.ts', 'examples/pleat.ts', 'examples/turning.ts', 'examples/relief.ts', 'examples/sitter.ts', 'examples/parade.ts', 'examples/decant.ts', 'examples/mosaic.ts', 'examples/caustic.ts', 'examples/studio-step.ts', 'examples/atrium.ts', 'examples/banner.ts', 'examples/flex.ts', 'examples/stride.ts', 'examples/thread.ts', 'examples/relay.ts', 'examples/flock.ts', 'examples/atelier.ts', 'examples/cape.ts', 'examples/handle.ts', 'examples/reeve.ts', 'examples/parcel.ts', 'examples/arcade.ts', 'examples/crank.ts', 'examples/swatch.ts', 'examples/hem.ts', 'examples/buoy.ts', 'examples/hold.ts', 'examples/strand.ts', 'examples/carve.ts', 'examples/fold.ts',
         'examples/first.ts', 'examples/agent-kit.ts', 'examples/author.ts', 'examples/scenes/direct.json',
         'examples/scenes/rig.ops.json', 'examples/scenes/mechanism.ops.ts', 'examples/scenes/chain.ops.ts',
         'examples/scenes/surfaces.ops.ts', 'examples/scenes/dominoes.ops.json', 'examples/scenes/motion.ops.ts',

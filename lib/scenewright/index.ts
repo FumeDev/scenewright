@@ -20,6 +20,21 @@
  * video pixels with the origin at the top-left and y pointing down.
  */
 
+/** Native scripts print diagnostics on stderr. Browser hosts use their own console. */
+declare global {
+  interface Console {
+    log(...args: unknown[]): void;
+    info(...args: unknown[]): void;
+    debug(...args: unknown[]): void;
+    warn(...args: unknown[]): void;
+    error(...args: unknown[]): void;
+    table(value: unknown): void;
+    dir(value: unknown): void;
+    assert(condition?: boolean,...args: unknown[]): void;
+  }
+  var console: Console;
+}
+
 declare const __sw: {
   measure(text: string, style: string): number[];
   words(text: string, style: string): string;

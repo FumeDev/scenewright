@@ -6,12 +6,34 @@ from run import TOOLS, brief, prompts, usage
 class Benchmark(unittest.TestCase):
     def test_matrix(self):
         bodies = prompts()
-        self.assertEqual(set(bodies), set(range(1, 11)))
+        self.assertEqual(set(bodies), set(range(11, 22)))
         briefs = [brief(b, t) for b in bodies.values() for t in TOOLS]
-        self.assertEqual(len(set(briefs)), 30)
+        self.assertEqual(len(set(briefs)), 33)
         for p in briefs:
             self.assertNotIn("30 minutes", p)
             self.assertIn("1080×1920", p)
+
+    def test_default_preview_excludes_retired_prompts(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        cli = [sys.executable, str(Path(__file__).with_name("run.py"))]
+        preview = subprocess.check_output(cli, text=True)
+        self.assertEqual(
+            set(preview.split("Use --run to launch. ")[1].split()),
+            {f"{i}-{tool}" for i in range(11, 22) for tool in TOOLS},
+        )
+        selected = subprocess.check_output(
+            [*cli, "--prompts", "17", "18", "19", "20", "21"], text=True
+        )
+        self.assertEqual(
+            set(selected.split("Use --run to launch. ")[1].split()),
+            {f"{i}-{tool}" for i in range(17, 22) for tool in TOOLS},
+        )
+        for i in (1, 10):
+            parsed = subprocess.run([*cli, "--prompts", str(i)], capture_output=True)
+            self.assertEqual(parsed.returncode, 2)
 
     def test_accounting(self):
         # A Codex MCP smoke test. Cached reads and writes are included in input.

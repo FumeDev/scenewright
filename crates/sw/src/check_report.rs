@@ -13,6 +13,7 @@ pub(crate) struct Report {
     pub warnings: usize,
     pub samples: Vec<Value>,
     pub estimate: Option<f64>,
+    pub motion: Option<Value>,
 }
 
 impl Report {
@@ -88,13 +89,14 @@ impl Report {
                 self.add(&Diagnostic::error(format!("{e:#}")));
             }
         }
-        println!(
-            "{}",
-            json!({
-                "version":1, "ok":result.is_ok(), "strict":strict, "types":self.types,
-                "errors":self.errors, "warnings":self.warnings, "diagnostics":self.findings,
-                "frames":self.samples, "estimatedRenderSeconds":self.estimate,
-            })
-        );
+        let mut report = json!({
+            "version":1, "ok":result.is_ok(), "strict":strict, "types":self.types,
+            "errors":self.errors, "warnings":self.warnings, "diagnostics":self.findings,
+            "frames":self.samples, "estimatedRenderSeconds":self.estimate,
+        });
+        if let Some(motion) = self.motion {
+            report["motion"] = motion;
+        }
+        println!("{report}");
     }
 }

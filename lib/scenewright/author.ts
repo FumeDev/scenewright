@@ -14,7 +14,11 @@ export { material, dominoChain } from "scenewright/scene";
 export type { Operation, V3, Track, SurfaceOptions } from "scenewright/scene";
 export type { View } from "scenewright/world";
 
-declare const __sw: { inspectScene(ops: string, from: string): string };
+declare const __sw: {
+  inspectScene(ops: string, from: string): string;
+  motionScene?(ops: string, from: string): number;
+  motionPoint(snapshot: number, path: string, t: number, local: V3, screen: boolean): V3;
+};
 
 type V2 = [number, number];
 type Animated<T> = Track<T> | Keyframes | Sampled;
@@ -98,12 +102,30 @@ export function studio(options: StudioOptions = {}): Studio {
 /** Typed native geometry, cameras and lighting. Object helpers return paths. */
 export class Studio {
   private readonly ops: Operation[] = [];
+  private snapshot?: number;
+
+  private samplePoint(path: string, time: number, local: V3, screen: boolean): V3 {
+    if (!__sw.motionScene) throw Error("Use pointAt or screenAt inside a rehearse sample with sw verify film.ts");
+    this.snapshot ??= __sw.motionScene(JSON.stringify(this.operations()), scriptStack()[0]?.file ?? "");
+    return __sw.motionPoint(this.snapshot, path, time, local, screen);
+  }
+  /** In a rehearse sample, follow a local point through native object animation, constraints
+   * and parents. Seconds and metres. Measures its coordinate frame, excluding mesh deformation. */
+  pointAt(path: string, time: number, local: V3 = [0,0,0]): V3 {
+    return this.samplePoint(path, time, local, false);
+  }
+  /** In a rehearse sample, project a local point to [xPx,yPx,depthMetres] in the default
+   * studio shot. Top-left origin. Excludes occlusion, lens effects and view overrides. */
+  screenAt(path: string, time: number, local: V3 = [0,0,0]): V3 {
+    return this.samplePoint(path, time, local, true);
+  }
 
   /** Incorporate ordinary scene operations, including generated mechanisms. */
   use(...edits: Edit[]): this {
     for (const edit of edits) {
       for (const op of Array.isArray(edit) ? edit : [edit]) {
         if (!op || typeof op.op !== "string") throw new TypeError("studio.use() needs scene operations with an op field");
+        this.snapshot = undefined;
         this.ops.push(op);
       }
     }

@@ -1,6 +1,6 @@
 {
   "name": "scenewright",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "description": "GPU-powered 3D scene and video CLI for coding agents. Includes the official SceneWright skill.",
   "license": "Apache-2.0",
   "repository": {"type": "git", "url": "git+https://github.com/FumeDev/scenewright.git", "directory": "npm"},

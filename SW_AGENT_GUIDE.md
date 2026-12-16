@@ -1,11 +1,14 @@
 # Scenewright for agents
 
+Use `sw guide` for an offline index. Look up a method or material directly with `sw guide liftCloth` or `sw guide printed layers`. `sw guide grip --list` finds all matching sections. Use `sw doc MODULE` for types and `sw examples show NAME.ts` for a runnable film.
+
 Use this file on a computer with the current `sw` command installed. It includes a complete first project, recipes for the scene and film APIs, and a command reference. No engine checkout, global skill, example directory, npm project or Blender installation is needed. Work in a writable project folder. Commands use a POSIX shell. Adapt quoting for other shells.
 
-For new 3D films, start with [Native scenes inside films](#native-scenes-inside-films). For a document or a first CLI session read [First project](#first-project) and [Scene editing](#scene-editing). Then jump to the chapter for the current task. For an existing project, begin with `sw describe` or `sw graph`. Keep the user's scene, source operations, media, history and overrides intact. For a compact outline in a terminal, run `grep -n '^##' SW_AGENT_GUIDE.md`.
+For physical action start with [Film motion checks](#film-motion-checks). For general 3D films, start with [Native scenes inside films](#native-scenes-inside-films). For a document or a first CLI session read [First project](#first-project) and [Scene editing](#scene-editing). Then jump to the chapter for the current task. For an existing project, begin with `sw describe` or `sw graph`. Keep the user's scene, source operations, media, history and overrides intact. For a compact outline in a terminal, run `grep -n '^##' SW_AGENT_GUIDE.md`.
 
 | Task | Where to start |
 |---|---|
+| Model deforming surfaces, light and test GPU geometry | [GPU motion and surface modeling](#gpu-motion-and-surface-modeling) |
 | Combine typed native 3D with labels, WGSL and shared depth | [Native scenes inside films](#native-scenes-inside-films) |
 | Frame a moving subject and compare lights | [Direct a native shot](#direct-a-native-shot) |
 | Solve timed mechanisms, handoffs and loops | [Mechanisms](#mechanisms-timed-handoffs-and-collision-checks) |
@@ -23,6 +26,1113 @@ For new 3D films, start with [Native scenes inside films](#native-scenes-inside-
 | Combine scenes with text, footage, audio, effects and GPU programs | [Films and compositing](#films-and-compositing) |
 | Inspect, render, debug, export or run a live session | [Rendering and delivery](#rendering-and-delivery) · [Live editing and exports](#live-editing-and-exports) |
 | Look up commands, flags and recovery steps | [Command index](#command-index) · [Troubleshooting](#troubleshooting) |
+
+## Public assets with sw assets
+
+If external assets are permitted, start by looking at actual candidates. Reuse the geometry, materials, rig and motion that suit the brief. Keep the physical interaction editable. The catalog runs outside the film. Rendering and editing use only files in the project.
+
+```sh
+sw assets search
+sw assets search --kind model --json
+sw assets preview --top 12 -o models.jpg
+sw assets import 1 -o assets/lead
+sw assets search satin
+sw assets import 1 -o assets/weave
+sw assets search --kind environment
+sw assets import 1 -o assets/light
+sw assets verify assets --licenses
+```
+
+Numbers refer to the last search. Use `provider:id` for stable selection. `sw assets search` lists local packages under `SW_ASSET_LIBRARY`. You can set that variable to an unpacked library folder. Each immediate subfolder contains an asset.json, receipt.json and maps. Set `SW_ASSET_OFFLINE=1` to forbid fetching. `SW_ASSET_CACHE` changes the separate HTTP and search cache. To build a library use `sw assets import ... -o /your/library/name`. From a film project, run import again from the catalog into a fresh project-relative folder. Choose a location within the editable deliverable, and include the package with the source. Preserve attribution and any redistribution restrictions. Use Python 3.9+ for the CLI and ImageMagick 7 for the optional contact sheet.
+
+```ts
+import {video} from "scenewright";
+import {assets} from "scenewright/assets";
+import {surfaces} from "scenewright/surfaces";
+
+const lead=assets.character("assets/lead","lead",{loop:true});
+const weave=assets.material("assets/weave",{woven:true,dye:"#633971",repeat:[2,4]});
+const set=surfaces({parts:[lead],patches:{
+  panel:{cells:[80,32],position:"vec3f(2.5*u-1.25,2.5*v,-.7+.032*cos(42.*u))",...weave}
+}});
+export const study=(t:number)=>({groups:lead.groups,bounds:lead.bounds,
+  joints:lead.rig.bones,clips:lead.clips,warnings:lead.warnings});
+export default video({size:[720,980],duration:3,fps:24},()=>set.render({
+  camera:t=>({eye:[.35,1.1,3.6],aim:[0,.86,0],fov:33}),
+  environment:assets.environment("assets/light",{strength:.55,rotation:25})
+}));
+```
+
+Run `sw study film.ts --at 0 --json` first. Use `model` for props and `character` for a figure. Both return the same editable object. Choose a unique shader-safe name. `height` rescales to metres and grounds the model. `at` translates it. Omit height and keep `origin:"source"` for a rig driven in native metres. `socket("leftHand",t)` returns a posed attachment after scale and translation, before any extra shader `place`. `groups` maps source material names to the mesh patch names used by `s.intersections`. `materials:{"Brass":{roughness:.24},"Stand":false}` edits a surface or hides a group. Replace a finish with another `assets.material`. For articulated action, see `sw guide actorPose`, `sw guide wearAndReach` and `sw guide "Imported hands"`.
+
+### Asset providers and licenses
+
+```sh
+sw assets search "brass" --provider polyhaven --kind model
+sw assets import polyhaven:antique_ceramic_vase_01 --height .33 -o assets/prop
+sw assets search "marble" --provider ambientcg
+sw assets import 1 --size 2k -o assets/floor
+sw assets search "studio" --provider polyhaven --kind environment
+sw assets import 1 -o assets/room
+sw assets import character.glb --source "source URL" --author "creator" --license "SPDX ID" -o assets/lead
+sw assets rig figure.glb --auto -o assets/rig
+sw assets retarget dance.fbx --to assets/lead -o transfer.ts
+sw study transfer.ts --at 0,.5 --json
+```
+
+- Poly Haven provides CC0 models, materials and HDRIs. ambientCG provides CC0 materials. Start at 1k and increase resolution for close views. Map availability depends on the provider and size.
+- Import MakeHuman or MPFB characters as skinned GLB. Use a licensed local Mixamo FBX for animation. The CLI uses Blender in background mode for FBX, OBJ, BVH and DAE conversion when installed with the relevant importer. Check the original terms before sharing editable assets. `retarget` writes a TypeScript motion binding. Choose the correct clip in the generated source.
+- `--provider sketchfab` searches downloadable models. For downloads supply your own OAuth grant via `SKETCHFAB_ACCESS_TOKEN` outside the film. `sw assets search jug --provider objaverse --license cc0 --shard 000-000` searches one metadata shard at a time. Change the shard to expand coverage. To search your own subset, set `SW_OBJAVERSE_INDEX` to a local JSON object keyed by UID with records containing name, author, license, source url and path such as `glbs/000-000/UID.glb` in the AllenAI dataset. Review the terms before using `--accept-license` for either provider. Include creator, source URL and license with the work.
+- `verify --licenses` validates package hashes and checks that provenance is recorded. It cannot establish rights to use a file. Keep unknown licenses out of distributed projects. Search responses are cached for one day. Imported project packages are independent of the cache. Only import trusted content.
+
+### Texture maps and HDR lighting on moving surfaces
+
+Use `assets.material` with `clothPart`, wardrobe `.part` or any patch. `repeat:[across,down]` uses the original UVs. `tint` multiplies base color. `dye` preserves luminance variation under a new hue. `normal` controls normal map strength. `woven:true` enables yarn sheen with `angle` in degrees. Roughness and metal can be overridden. For procedural accents append to `paintSetup` and mix `swAssetColor` with your detail. Preserve the existing setup when using these variables. Use `maps:"color"` on distant objects or `maps:"none"` to isolate the base shape. Keep fabric attached to its UV through deformation. Surface checks must cover any added displacement.
+
+The material atlas uses filtered mip levels. Set `textureSize` (default 1536) and `textureBudgetMiB` (default 384) in the render options. Alpha masks are clipped in the main view. Blended materials use an approximate cutout. Shadow and ray hits use the underlying triangles. Height maps stay available on disk for explicit displacement. Environment rotation is in degrees and strength multiplies linear light. The HDR image supplies filtered reflections and ambient lighting. Choose the background and the shadow-casting sun separately. For transmitted light or scene reflections, spread `glass({ior:1.5,distance:.1})` or `reflector()` from `scenewright/transport` onto a patch. Closed shells require entry and exit. For a thin open pane use `wall:.003`. Budget secondary rays with `rayDepth`. Nested glass and caustics remain approximate.
+
+### Importing glTF and GLB
+
+Run `sw assets import source.glb -o assets/fox` with a fresh destination. Accepts glTF 2.0 JSON with local sidecars or embedded data and binary GLB. Requires only the Python standard library. Keep dependencies beneath the source folder. The unpacker rejects URLs, absolute paths, parent traversal and escaping symlinks. It creates `asset.json` and adjacent `image_N.png`, `.jpg` or `.webp` files. Keep these together. Existing files are protected. Inspect `warnings` before rendering.
+
+Coordinates, units and UV origins follow glTF. Node translation, XYZW quaternion and scale are local. Parent -1 denotes no parent. Traverse children from the selected scene roots. A skin's per-vertex joint numbers index `skin.joints`, which holds node indices. Bind matrices are column-major. For world-space skinning blend `jointWorld × inverseBindMatrix` per vertex without multiplying by mesh world again. An animation channel replaces one local TRS component. Use short-arc quaternion interpolation for LINEAR rotations. CUBICSPLINE stores incoming tangent, value, outgoing tangent per time in seconds. Normalize interpolated rotations. A file with nodes and animations alone can drive another rig.
+
+Triangle primitives contain nested positions, normals, optional uv, joints, weights, colors, tangents and flat triangle indices. PBR maps use relative file names. Base color and emissive textures are sRGB. Other maps are data. Metallic is blue, roughness green, occlusion red. Shared UV transforms are baked into uv. Different per-map UV transforms use the first map and emit a warning. Normals missing from the source are area-weighted. Point and line meshes are skipped, morph targets use their base pose, and required unsupported extensions such as Draco or meshopt need uncompressed re-export. An imported manifest does not by itself establish renderer support for every channel.
+
+### Automatic body rigging
+
+`autorig(data)` from `tools/sw_autorig.py` edits an unpacked manifest in place and returns it. Start with a single unskinned static figure in the active scene. Use world +Y up, straight outstretched arms in a T or A, feet separated, shoes pointing forward. Remove floors, props and other characters. Existing skinning or animations are rejected. The tool infers facing direction, arm slopes, leg centres and torso height from mesh cross-sections. It appends a 22-joint skeleton with normalized weights (up to four influences), preserving mesh vertices and node transforms. Each mesh has its own bind matrices.
+
+Inspect `data.autorig` and `warnings` for estimated height, forward, arm drop degrees and limitations. Shape-based estimation can misplace shoulders, wrists, toes and the spine, especially with oversized clothes or unusual proportions. Hands and head move as rigid groups. Test shoulder elevation, elbow flexion and a squat before committing to a long shot. Keep an artist-authored rig when one exists.
+
+### Pose a GLB rig or transfer a clip
+
+Use imported asset manifests. Reuse the rig and mapping for every frame.
+
+```ts
+import {rig,retarget,actorPose,actorDimensions} from "scenewright/retarget";
+import {actor} from "scenewright/actor";
+const src=rig(motionAsset), dst=rig(characterAsset);
+const move=retarget(src,dst,{matchDirections:true});
+const clipPose=(t:number)=>move(src.pose(t,{clip:0,loop:true}),{leftIndex2:[18,0,0]});
+const person=actor(actorDimensions(dst));
+const performancePose=(t:number)=>actorPose(dst,person.solve({
+  leftHand:[.26,1.15,.25+.065*Math.sin(t)],turn:[0,14*Math.sin(t),0]
+}),{anchor:"legs",reach:true});
+```
+
+- Inspect `dst.bones` and `move.matches` (target index → source index). Mixamo, common Blender/Unreal and humanoid names are recognized. Override with `rig(asset,{bones:{hips:"Body",leftUpperArm:13}})` or `retarget(src,dst,{map:{targetName:"sourceName"}})`. Exact node names also match unless `names:false`. Use numeric indices for duplicate names.
+- `dst.rest` uses imported node TRS. `dst.pose(seconds)` samples clip zero, clamped by default. Choose a clip by name or index, or `clip:null` for rest. `dst.change(p,{leftHand:[0,12,0]})` adds local rotations (XYZ degrees in Y·X·Z order or XYZW). Check imported bone axes. `dst.blend(a,b,weight)` blends locals on one rig.
+- By default transfer uses rest-relative world rotations and hip displacement scaled by leg length. Use `root:false` to skip displacement, `matchDirections:true` to align arm and leg segments even for different bind stances. Non-root translations and scales retain target rest values.
+- Actor assumes world metres, +Y up, +Z forward, anatomical left +X. `actorDimensions` estimates proportions from limb sockets. `anchor:"legs"` places the midpoint of the thigh sockets at actor hips instead of the pelvis pivot. `reach:true` re-solves both two-link chains toward solved wrists and ankles, clamping out-of-range goals. Optional `offset` and `scale` convert actor positions to rig units. Prefer uniformly scaled armatures. Check `p.position("leftHand")` vs the wrist, then check the actual skin separately.
+- `p.world[nodeIndex]` and `p.palette(skinIndex)` are column-major world matrices. The latter already includes inverse binds. For mesh-local skinning, pass the mesh node index as a second argument.
+
+## Probe a solver
+
+Before writing a camera or shader, try a few samples in the same VM as the film. Save this as `motion.ts`.
+
+```ts
+import {reach} from "scenewright/contact";
+export function arm(t:number) {
+  return reach({root:[0,0,0],lengths:[.36,.31],target:[.45+.30*t,.08,0],pole:[0,0,-1]});
+}
+export const study=(t:number)=>({tip:arm(t).end,miss:arm(t).error});
+```
+
+```sh
+sw study motion.ts --at 0,.5,1
+sw study motion.ts --at 0,.5,1 --json -o motion.json
+```
+
+The third reach misses. Bring the target closer or reposition the shoulder. Reuse `arm(t)` in the film. This is a numerical probe. A rendered fingertip can still miss, so check the visible geometry too.
+
+`study` runs once per time in the order provided. Return synchronous finite JSON values. Typed arrays become arrays. No default export or GPU is needed. For a one-off probe you can use `console.log(name,value)` alone. Diagnostic messages go to stderr. With `--json` or `-o` the report has `samples` (each contains `time` and `value`) and `logs`. Reload with `JSON.parse(readText("./motion.json")).samples` from a film in the same folder. Rerun the probe after changing inputs. Use `sw verify` for pass/fail checks.
+
+## GPU motion and surface modeling
+
+| Task | Authoring tools |
+|---|---|
+| Plant, move and render a whole character, bind geometry to animated markers | [Body motion](#body-motion) |
+| Choreograph and assign a group | [Group motion](#group-motion) |
+| Pour, splash or fracture a structure | [Transfer and impact](#transfer-and-impact) |
+| Trace beams and mirrors or design a solid with several projected profiles | [Light transport](#light-transport) |
+| Shape skin, rig joints, groom hair, direct a gaze or check a grip | [Sculpting and rigging](#sculpting-and-rigging) |
+| Thread a cord, tighten, release or fold a single sheet | [Flexible material](#flexible-material) |
+| Preserve the history of a rotating sculpture as it is milled | [Cutting stock](#cutting-stock) |
+
+For detailed procedural motion, use `sw examples show weave.ts`. Its named patches are sampled directly on the GPU. One lattice per patch drives rendering, depth, reflections, cast shadows and position measurements. A single film can use many different shapes. For an existing hand-written compute or draw kernel use `sw examples show probe.ts`. Both films are small enough to test out of the box.
+
+```ts
+import { video } from "scenewright";
+import { surfaces } from "scenewright/surfaces";
+import { cameraPath } from "scenewright/cinema";
+import { rehearse } from "scenewright/rehearse";
+
+const model=surfaces({patches:{
+  strip:{cells:[80,24],position:"vec3f(u-.5,.25+.03*sin(8.*v+t+6.*u),v*.45-.225)",
+    color:"#157981",roughness:.37,sheen:.6},
+  tip:{cells:[24,16],wrapU:true,position:"swBall(u,v,vec3f(0.,.36,0.),vec3f(.045))",
+    color:"#d29964",metal:.9}
+}});
+const move=cameraPath([
+  {time:0,eye:[.25,.53,.72],aim:[0,.28,0],fov:36},
+  {time:2,eye:[-.4,.71,1.42],aim:[0,.25,0],fov:42}]);
+export default video({size:[540,960],duration:2,fps:30},
+  ()=>model.render({camera:move.at,radius:.8}));
+export const checks=rehearse({
+  "clear at approach":{at:[.25,.8,1.25],tolerance:0,unit:"count",
+    sample:t=>model.intersections(t,"strip","tip")}
+});
+```
+
+**Write geometry once.** In `surfaces({code,patches})` put shared WGSL functions in `code`. Give each patch `cells:[across,along]` and optional `copies`. Position is a WGSL vec3f expression with `u,v` from 0 to 1, copy index `i:u32` and seconds `t:f32`. Define `fn handle(u:f32,v:f32,i:u32,t:f32)->vec3f{...}` then use `position:"handle(u,v,i,t)"`. Color is sRGB hex or a linear vec3f expression with the same variables plus world position `w` and camera-facing normal `n`. Metal, roughness, emission and sheen accept numbers or WGSL expressions. Use `wrapU:true` if the u endpoints are identical. Paint features in material UV so seams and markings move with the same points. `sw doc scenewright/surfaces` lists built-ins. Use `render(shot,{myBuffer})` and declare `var<storage,read> myBuffer:array<...>` in code to supply your own simulation, skeleton or parameter table.
+
+**Compose for the viewer.** Set `sun` toward the key and `center` and `radius` to cover the moving shadow casters and receivers. For a moving center pass `t=>[x,y,z]`. Enable a flat reflection with `mirror:.35` on a horizontal patch at `mirrorY`. Material highlights use analytic studio lighting. Planar reflections render real geometry. Emission does not cast light. For ray transmission and recursive mirrors use [Light transport](#light-transport). For arbitrary triangles use `meshPatch`. `finish:false` returns linear HDR for further passes. `finishFilm(tex)` from `scenewright/cinema` adds highlight rolloff and grain to linear images. Use `cameraPath(keys).at` or provide `camera:t=>({eye,aim,fov})`. Choose an up vector away from the view axis. `keepInShot(view,subjects,{size,margin})` can back up to keep every sphere inside the safe frame. Review actual occlusion and the full speed move. `sw.resolution` is logical. Use `sw.physical` for render-target pixel coordinates in a preview.
+
+**Build a contact patch.** Give both actors the same grip center and normal. Approach and close the pads, establish the grip, then begin load-bearing motion. Return the material to its free state before opening. `swGrip` spreads attachment over neighboring material and flattens the inner patch between pads. `swOutside` projects points out of a capsule. Neither simulates friction, self-contact or material response. Keep your own physics where needed. Check `model.point(t,name,u,v,copy)` against the pad at the nearest vertex and `model.intersections(t,a,b)` across the entire contact region. With one patch name intersections tests self-piercing. Use `gpuAt(t).intersections(model.surface(a,0),model.surface(a,1))` to test two copies.
+
+**Verify the actual film.** Run `sw verify film.ts --json`. A failed check provides a world position, time, error and inspection command. For raw kernels call `gpuAt(t).point("points","pos",index)` or `gpuAt(t).rows(buffer,"field",[0,12,35])` inside a sample. Use stable ids. Readback reopens the real film with its GPU and takes post-compute data from the nearest output frame. It does not see transformations made only inside the vertex shader. Move those to a shared `derive(()=>compute(...))` buffer for measurement. For a costly simulation start with `at:[...]` on increasing seconds, then expand to `during:[a,b]`. Locked contracts include declared times and buffer names. A triangle witness counts strict edge-through-face crossings. Inspect skipped degenerate triangles. Coplanar overlap, grazing, containment and between-frame events can go undetected. A clear patch alone cannot prove a grasp. Report the witness for attachment and the evidence for clearance separately.
+
+### Finishes on arbitrary surfaces
+
+Spread a finish into any `Patch` or pass one to `modelPart`. Use metres for geometry and pattern dimensions.
+
+```ts
+import {finish} from "scenewright/finishes";
+import {surfaces} from "scenewright/surfaces";
+const scene=surfaces({patches:{
+  table:{cells:[1,1],position:"swPlane(u,v,vec3f(0.),vec3f(1.,0.,0.),vec3f(0.,0.,1.))",
+    ...finish.walnut({plane:"xz",angle:12})},
+  strip:{cells:[80,2],position:"vec3f(.2*u,.04+.012*sin(14.*u+t),.04*v)",
+    ...finish.silk({uv:[.2,.04],color:"#375a82",scale:1.3})},
+}});
+```
+
+- `finish.brushed()`, `turned`, `hammered`, `copper`, `walnut`, `oak`, `marble`, `granite`, `concrete`, `leather`, `cotton`, `silk`, `braid`, `ceramic`, `enamel`, `ivory`, `skin`. All use filtered procedural grain, roughness and bump. No texture files.
+- Prefer rest XYZ on curved moving meshes. `modelPart("bust",mesh,{...finish.marble(),place:"p+vec3f(t,0.,0.)"})` carries veins with the mesh. A patch without `rest` defaults to world space. Give it physical `uv:[width,height]` to carry detail with motion. Use continuous charts and hide UV seams. `edgeWidth:.001` rubs the outer millimetre of a rectangular chart.
+- `plane` selects grain axes in rest space. `finish.turned({plane:"xy",origin:[.1,.2,0]})` centers circular grooves on a vertical plate. Default is XZ for turned and XY otherwise. `angle` rotates in degrees. `scale:2` doubles all feature sizes. `seed:"f32(i)"` varies copies.
+- `finish.copper({age:.63,wear:"smoothstep(.08,.09,length(p.xz))",under:"#ffbc79"})` adds verdigris and exposes metal near the rim. Age and wear accept numbers in [0,1] or WGSL f32 expressions. Use `color`, `accent` (e.g. vein or oxide), `under` as hex, linear RGB or WGSL vec3f. Tune `contrast`, `relief`, `roughness`, `metal`, `sheen`, `scatter`, `coat` and `anisotropy`.
+- These are shading details. Model hero ridges, bevels and loose fibres as geometry. Use `supersample:2` for moving highlights. See `examples/atelier.ts` for a moving orrery.
+
+## Relationships between parts
+
+Use `sw examples show relations.ts` for three working examples in one film. A skinned hand rests on a plane, a two-link mechanism tracks a moving goal and a tapered stem winds around a support. This example has no asset dependencies. Run `sw study relations.ts --at 0,.5,1 --json`, then `sw verify relations.ts --json`. Inspect views along and across the contact. Coordinates are in metres.
+
+### Named sites and constraints
+
+Import `assembly` and the needed fields from `scenewright/relations`. A site is a world position with an optional radius. A parent fixes the distance between sites to the rest length. A fixed site can follow a trajectory supplied through `pose` but the solver cannot move it. Other sites move in proportion to their inverse mass (`weight`, default 1).
+
+```ts
+import {assembly, plane} from "scenewright/relations"
+function linkage(t:number){
+  return assembly({
+    root:{at:[0,.16,0], fixed:true},
+    bend:{at:[.12,.16,0], parent:"root"},
+    tip:{at:[.12,.04,0], parent:"bend", radius:.01}
+  }).reach("tip",[.09+.03*Math.sin(t),.01,0],[.23,.24,0])
+    .contact("tip",plane([0,0,0]))
+}
+function pose(t:number){
+  const result=linkage(t).solve({tolerance:.00005})
+  if(!result.passed) throw Error(result.detail)
+  return result.joints
+}
+```
+
+Pass `pose` to `puppet("rig",pose)`, or `t=>({joints:pose(t)})` to a compatible `volumeRig` for continuous skin. Use the same named rest positions in both. A pole is a world point that seeds the last two links of a reach. Use `armature` for rotational limits or explicit bone rotations. The positional solver has no implicit hinges, mass dynamics, friction or twist limits.
+
+- `contact(id,field,gap)` requests equality. `support(id,field,gap)` only prevents penetration. Distance is measured from the site's outer radius. A floor does not pull an airborne object down. Choose `plane(origin,normal)`, `sphere(center,radius)`, `cylinder(rail(origin,direction),radius)` or `boundary(surface(mesh))` for a closed solid. Import `surface` from `scenewright/solid`. Cache the field outside the frame loop.
+- `spacing(a,b,[0,1,0],[min,max])` bounds the signed height of b above a. Place sites on the collar and chin, connecting rod and housing, or two layers of a garment. Measure actual surface landmarks and choose limits for the intended pose.
+- `link(a,b,length)` closes a loop. `separate(ids,gap)` separates all selected spheres, including adjacent ones. Exclude joints that should overlap. `lookAt(root,tip,target)` aims a segment at a point or site. Use a parent link to hold its length.
+- `slide(id,rail,[lo,hi])` limits travel in metres. `coaxial(a,b,rail)` places two linked sites on the same line and preserves their spacing. `wrap(ids,rail,radius,{turns,rise,start})` prescribes a helix, with start angle in degrees and total rise in metres. Increase sampling to avoid chords cutting through the support.
+- `drape(ids,field,[0,-.2,0])` relaxes linked points toward a support by a requested displacement. Pin anchors first. Use `cloth` or `tether` for dynamics.
+- `inspect(pose)` reports residuals without moving anything. `solve({pose,iterations,tolerance})` projects iteratively and measures **all** rules again. Unreachable goals can fail. Inspect `residuals`, `error` and `detail`. Use `frame.verify(measure,[0,1])` inside `rehearse` to check actual positions for every site. Measurement callbacks must return all sites. Separately check visible triangles with `scene.intersections` and `scene.clearance`.
+
+### Sculpt by region
+
+```ts
+import {form, region, near, along, sweep} from "scenewright/sculpt"
+const body=form(sweep([[0,0,0],[0,.08,0],[.02,.18,0]],v=>.023-.008*v))
+  .mark("socket",[0,.08,.019])
+  .broaden(region("lower"),1.12)
+  .taper("y",.85)
+  .inflate(near([0,.08,.019],.034),.001)
+  .crease(along([[0,.05,.02],[0,.1,.02]],.01),.0004)
+  .smooth({preserveEdges:true,angle:45})
+  .relief((p,u,v)=>.00008*Math.sin(16*Math.PI*u+v))
+const socket=body.at("socket")
+```
+
+Use `form(mesh)` on a loft, imported mesh or implicit solid converted with `sculpt`. Pass `body.mesh` to `modelPart` or `bindSkin`. `body.at("socket",live.at(t))` follows a material point through skinning. The selection is fixed in the original rest coordinates. A custom region receives position, normalized XYZ and vertex index, and returns a weight from 0 to 1. Left/right mean −X/+X. Front is +Z. Taper changes the two transverse dimensions toward the high end. Use `pull(selection,offset)` for translation. `mirror("x")` returns a separate mirrored mesh with reversed winding. Rebind marks on it. `inspect()` measures edge strain. It cannot exclude intersections. Sweep uses capped transported rings. Avoid duplicate points, reversals or tighter bends than the radius.
+
+### Seat and repair visible geometry
+
+For a hand, start with `handRig().skin` from `scenewright/anatomy`. For any rigid piece or skinned pose, `seat(mesh,origin,normal,{clearance,maxMove,pads})` computes one translation from the lowest **actual vertex** along a plane normal. Apply the returned `offset` to the whole free part or feed the new wrist goal back into a connected arm. The returned `mesh` already includes that offset. Use `pads:{index:live.pad("index"),thumb:live.pad("thumb")}` to measure each required region. If a pad floats, adjust the pose. The solver cannot close that gap by burying another finger. Use `maxMove:0` to audit without correcting.
+
+`repair(mesh,[field],{clearance,maxMove,movable})` projects penetrated vertices with a per-vertex displacement budget. Use `movable:(p,i)=>...` to lock seams and attachments. Inspect `before`, `error`, `worst`, `peak`, `stretch`, `collapsed` and `flipped` before accepting. A zero vertex error does not rule out a triangle cutting through a thin obstacle. Check `meshContact` for CPU meshes or `scene.intersections` for the final GPU mesh. For moving geometry verify attachment, hold and release frames as well as the approach.
+
+
+## Sculpting and rigging
+
+### Sculpt a continuous articulated volume
+
+Start with `sw examples show flex.ts`. The module `scenewright/volumes` fuses cross sections into a rest mesh, weights the surface and derives rigid transforms from the motion of the same endpoints. Name joints in metres. At each profile band give a fraction along the bone, half width, optional front and back radii, forward offset and sideways offset. The default front points toward +Z if possible.
+
+```ts
+import {volumeRig} from "scenewright/volumes";
+const move=(t:number)=>({joints:{
+  root:[0,0,0] as [number,number,number], elbow:[0,.3,0] as [number,number,number],
+  end:[.25*Math.sin(t),.3+.25*Math.cos(t),0] as [number,number,number]
+}});
+const limb=volumeRig({cell:.006,blend:.02,rest:move(0).joints,bones:{
+ upper:{from:"root",to:"elbow",profile:[[0,.045],[.42,.067,.052],[1,.04]]},
+ lower:{from:"elbow",to:"end",profile:[[0,.04],[.38,.05],[1,.029]]}
+},correct:[{strokes:[{at:[.063,.13,0],radius:.08,push:.012}],amount:(_pose,t)=>Math.sin(t)}]});
+const sleeve=limb.part("sleeve",move,{color:"#1c5c4a",sheen:.23});
+export const study=(t:number)=>({topology:limb.topology,motion:limb.measure(move(t)).detail});
+```
+
+Keep `cell` smaller than a quarter of the thinnest part. Check `topology.components`, `boundary` and `nonmanifold`. This describes the bind shape. Use `meshContact(limb.at(move,t))` to look for posed self-piercings. Use `limb.anchor([x,y,z]).at(mesh)` to keep a detail attached to a rest triangle. Give `move` a `turn` map keyed by bone name for preferred twist and explicit motion near a half-turn. Bones with shared joints automatically blend weights. Use `joins:["name"]` for adjacent sections with distinct landmarks. Supply `paint(p,weights)` for an override, `strokes` for rest details or `correct` for pose-dependent sculpting. Inspect extreme joint poses after each change.
+
+A complete performer uses this same system. `figure(act,{fit:{waist:.94,chest:1.05,cell:.008}})` cuts a fitted garment to the performer. The available dimensions are `waist`, `seat`, `chest`, `arms` and `legs` as multipliers and `ease` in metres. Use `bodysuit(act,fit)` from `scenewright/tailor` for direct control, including landmarks and sculpted creases in the A-pose. Set `fit:false` or hide a body section for segmented geometry. The fitted patch is `name+"Suit"`. For an anatomical study use `mode:"skeleton"`. Rotate the shoulder blades with `scapula:{right:[0,8,-6]}` and lift individual toes using `leftFoot:{at:[.12,0,0],toes:[18,12,8,5,4]}`. The foot plant target still refers to the shoe, so check the toes separately.
+
+### Grip and check the actual skin
+
+Use `sw examples show handle.ts`. Target a prop once in metres. `handleGrip` takes the center and radius of a bar. `pinch` targets the mid-plane between index and thumb for a narrow sheet. The palm faces local +Z, the bar runs along X and the pinch closes along Y.
+
+```ts
+import {handleGrip,gripTurn} from "scenewright/grasp";
+import {actor} from "scenewright/actor";
+const body=actor();
+const grip=handleGrip("right",{radius:.018,tips:"skeleton",scale:body.dims.k});
+const wrist=gripTurn([1,0,0],[0,0,1]);
+const performance=body.perform("carry",t=>({
+  rightHand:grip.goal([-.28,1.31,.42],wrist,Math.min(1,t*2))
+}));
+```
+
+For a suited figure use `tips:"suit"`. For close-up mesh skin use `tips:"skin"` and `grip.rig.skin(t=>grip.pose(center,turn,closure),{duration,rate:fps})` or `figure(act,{hands:{duration,rate:fps}})`. A closure of one targets the grasp. The finger solver uses anatomical proxies and does not know the final mesh. Increase `margin` to back away from an overlap. Inspect multiple times including the approach and release.
+
+Use `meshContact(mesh,other?)` and `meshClearance(mesh,{a,b,radius})` from `scenewright/rehearse` in `sw study`. Use `s.intersections(t,"hand")` and `s.clearance(t,"hand",{a,b,radius})` on rendered geometry inside `rehearse`. For a sphere omit `b`. `gap` measures the closest surface to the axis minus the radius, in metres. Negative means intrusion. Check `error` for nonpenetration **and** `Math.abs(gap)` for contact during holds. These tests cover only the supplied geometry at sampled times. A nearest point alone does not prove that every finger touches. A prop enclosed entirely inside a closed surface can escape these surface tests.
+
+### Choose a shape that survives a close-up
+
+Use metres. Start from an ordered silhouette. Draw character sections horizontally, +Y up with +Z forward. `sculpt` and `sculptPatch` combine smooth lofting, symmetric brush strokes, path creases and surface details. The same point can carry colour, a deformation and an attachment through the entire performance.
+
+```ts
+import {sculptPatch} from "scenewright/sculpt";
+import {surfaces} from "scenewright/surfaces";
+const form=sculptPatch({
+  sections:[[0,0,0],[.023,.045,.055],[.11,.052,.06],[.16,.021,.04],[.18,0,0]],
+  sides:96,steps:24,
+  strokes:[{at:[[.017,.05,.053],[.023,.11,.048]],radius:.015,push:-.003,
+    pinch:.12,mirror:true,facing:[0,0,1]}],
+  detail:(p,u,v,n)=>.0007*Math.cos(u*12*Math.PI)*Math.sin(v*Math.PI)
+});
+const s=surfaces({patches:{
+  casting:{...form,color:"mix(vec3f(.041,.018,.014),vec3f(.49,.24,.071),smoothstep(0.,.12,p.y))",metal:.81}
+}});
+```
+
+Section tuples take `[height,halfWidth,front,back?,x?,z?,roundness?,twistDegrees?]`. Set both ends to zero radii for a wrapped surface patch. In `position`, `p` is the brushed rest position. In `color`, `p` stays fixed to the painted material while `w` moves. For shoulders, claws, or a branched form use `sculpt({base: solid, cell, strokes})` with a blend from `scenewright/solid`. `sculpt({base:mesh,strokes})` preserves topology. Use `landmark(mesh, nearXYZ, lift).at(posedMesh)` to keep ornaments and markers on a specific triangle. `strain(mesh,posedMesh)` reports extreme edge-length changes. Check the rendered silhouette and skin for folding. Fine strokes need several vertices across the width. For many small tapered paths use `groom({count,steps,sides,path:(i,v)=>xyz,radius:(i,v)=>r})` with a stable length fraction `v` and copy index `i`. The result supplies the patch rest grids.
+
+### Pose a body or attach a detail
+
+For custom skeletons, use `armature` and `bindSkin` from `scenewright/rigging`. Enter absolute rest landmarks, parent names, influence radii and optional hinge limits. Local motion is in metres and degrees. Use a pole for a consistent two-link bend.
+
+```ts
+const rig=armature({
+  root:{at:[0,0,0],radius:.05},
+  bend:{at:[0,.09,0],parent:"root",radius:.045},
+  tip:{at:[0,.18,0],parent:"bend",influence:false}
+});
+const pose=(t:number)=>rig.solve({
+  reach:[{from:"root",end:"tip",to:[.02*Math.cos(t),.17,.01],pole:[0,0,.2]}]
+});
+const live=bindSkin(mesh,rig.rig,t=>pose(t).pose,{duration:3,rate:30,blend:4});
+const stud=live.attach([0,.15,.036],.0004);
+```
+
+Use `live.draw({color:"#9e6633"})` as a stage object inside `video`. `live.at(t)` poses the mesh on the CPU for inspection. `stud(t).point` follows the deformed surface. A joint origin is separate from the fleshy pad or the mounted tool. Compare `pose(t).error` and the actual contact distance. `paint:(p,i)=>"root"` pins ownership. Return a weight map for mixed influences or `undefined` to let the mesh share weight through its edges. Verify the final mesh after a large bend. Unreachable goals have residuals in metres.
+
+Use `sw examples show gesture.ts` for an articulated hand with thumb opposition. `handRig({side:"left"})` from `scenewright/anatomy` provides `marks`, `solve({wrist,turn,curl,spread,oppose,tips})` and `skin(poseFn,{duration,rate})`. Inspect `solve(...).world.index2` for a rigid attachment, or drive the skin and attach to a triangle. Posing a grip does not guarantee clear fingers.
+
+Use `sw examples show sitter.ts` for a lit procedural adult face. With `portrait({name:"lead",place:"headPose(p,i,t)",gaze:"vec2f(.2,0.)",blink:"blink(t)",smile:.3,detail:"medium"})` define `headPose` and `blink` in your own WGSL. Local eye line is Y=0, chin about Y=−.105 m. Supply `parts:[head]` to `surfaces` alongside your own neck, body and set. Adapt `features`, colours, hair and asymmetric strokes. Use `detail:"close"` for lashes and individual strands. Use simpler meshes for background extras.
+
+### Combine models, lighting and contact checks
+
+`surfaces({parts:[partA,partB],code,patches})` combines `SurfacePart` objects in a shared light and measurement pass. Keep patch names and shader functions unique. Give a new part a `bindings:()=>({table:buffer(...)})` callback to construct its bindings inside the film. The same buffer may power several patches. Use a patch's `bump` vec2f slopes for pores, `scatter:.55` for soft diffuse falloff, `coat:.6` for polished highlights and `sheen` for fibres. `swNoise(vec2f)` returns smooth material noise. For hero shots try `softness:.2`, `rim:{from:[.45,.53,-.8],color:"#ffdbbd",power:1.1}`, `aperture:.006` and `supersample:2`. Softness approximates area lighting. Aperture uses a depth-image blur around the aim distance. Focus can be a distance or a function of time. Check fine strands and focus at delivery scale.
+
+```ts
+export const checks=rehearse({
+  hold:s.grip({during:[.9,2.1],cloth:["ribbon",.5,.5],
+    pads:[["pads",0],["pads",1]],guard:["hand"],tolerance:.0005})
+});
+```
+
+This tests each required pad's actual nearest triangle against the held material point, plus strict mesh crossings of the held patch with pads and guards over the same time window. Check approach and release separately. In your own `sample`, reading two or more distinct patches via `s.point` automatically tests strict crossings. Use `guardSurfaces:false` only when intentionally joined surfaces overlap, and give the required pairs explicit checks. `gpuAt(t).nearest(xyz,s.surface("pads",0))` returns the unsigned gap, closest point and triangle indices. A gap alone cannot detect penetration. Boundary touches, coplanar faces, containment and subframe crossings need separate tests.
+
+### Procedural adult portraits
+
+Use `portrait(options)` from `scenewright/portrait` as a surface part. Its local origin is between the eye centres on the head axis, +Y up, +Z forward. For a body, pass the same options in `figure(act,{face:{...}})` and let the figure supply placement and scale.
+
+```ts
+const head=portrait({
+  name:"sitter",detail:"medium",skin:"#914f3f",hair:"#261611",cut:"coils",
+  features:{jaw:1.08,noseLength:.92,eyeHeight:.91,lipFullness:1.12},
+  maturity:.55,stubble:.43,browDensity:.76,lookAt:[.07,.04,.55],
+  blink:"smoothstep(.69,.78,t)-smoothstep(.81,.95,t)",
+  smile:".58*smoothstep(.91,1.7,t)",squint:".16*smoothstep(1.,1.8,t)"
+});
+```
+
+- Shape each identity with small proportional changes, usually 0.9–1.1. Features include eyes (spacing), eyeWidth, eyeHeight, browHeight, forehead, cheekWidth, cheeks, bridge, nose (breadth), noseLength, chin, jaw, mouth and lipFullness. All accept 0.8–1.2. Lips derive from skin unless overridden.
+- Use `cut:"swept"|"crop"|"coils"|"tied"`. A bun defaults to tied. Try `parting:-.42` to sweep the other way. Grooming is attached to the head. Individual hairs may shimmer at low sampling.
+- Set `lookAt` to a world XYZ or WGSL vec3f expression in head copy i and seconds t. Use a rigid pose. Turn toward the subject first, since eyes can only track about ±29° horizontally and ±18° vertically. Each eye converges separately. Local `gaze` adds an offset. Match `catchlight` to the key light direction. See `examples/sitter.ts` for targeting a moving camera via puppet.
+- Start with medium (figure default) for 120–300 px heads. Use close (portrait default) for larger shots, with geometric brows, lashes, flyaways and stubble. Use far for 40–80 px. Choose once per shot. Skin diffusion defaults to 2.75 mm close, 2.2 mm medium, zero far before scale. Set `diffusion:0` to omit its contribution. Use 2× supersampling for fine detail.
+- Check a profile, a full blink and the strongest expression under final lighting. The cornea, teeth, skin diffusion and facial hair are approximations. Lip parting is suited to restrained expressions. `sw verify tools/test-portrait.ts` checks sampled geometry including closure and gaze.
+
+## Flexible material
+
+### Coupled cords with scenewright/lacing
+
+Run this file with `sw study sag.ts --at 0,0.5,1`. The solver moves the middle bend as the tips separate.
+
+```ts
+import {lacing} from "scenewright/lacing";
+const span=(t:number)=>.46+.08*Math.sin(Math.PI*t);
+const clip=lacing({fps:24,duration:1,cords:{
+  braid:{radius:.012,length:1.17,take:[.01,.65],
+    route:(t,q)=>({via:[[-span(t),0,0],[0,-q,0],[span(t),0,0]]})}
+},marks:{cuff:{cord:"braid",metres:.63,u:.25}},
+  holds:[{hand:"left",mark:"cuff",during:[.2,.8]}]});
+export const study=(t:number)=>({grip:clip.grip("cuff",t),...clip.measure("braid",t)});
+```
+
+Use `surfaces({parts:[clip.part(buffer,{braid:{color:"#046889"}})]})` in a film. The 1.17 m cord takes up slack from 37.1 cm to 22.8 cm of bend depth. A take bracket needs a continuous route with the target length between the lengths at its extremes. To constrain an interior span, use `take:{range:[.01,.65],between:[1,3],metres:.8}` and anchor one end with `feed:[1,.3]`. Interior guide marks are analytic targets. Use the drawn material for hand attachments.
+
+**Route.** See examples/reeve.ts for two moving cuffs and a fold that tightens and releases. Supply stable names and radii in `guards(t)`. Use `{around:"west",turn:"cw"}` between two points in a capsule's middle plane. A threading bight in cord azure exposes `{through:"azure:loop",run:.245}` for another cord. Reference eyes use wire 0. Keep both shoulders of the U present. A cyclic dependency needs an independent reference plane.
+
+**Feed.** Without feed, `share` allocates spare material to the start, default 0.5. To advance the last tip a distance d past guide i use `feed:[i,length-d]`, with d negative to withdraw. Check `clip.events` for signed tip crossings and `clip.passages("flame","azure:loop",t)` for current material inside the disk. An open fold's disk is a reference and does not prove a knot.
+
+**Hands.** `clip.hand("left",t,freeXYZ)` gives a world target for the selected pad, easing from the free pose. Overlap holds on two hands for transfer. Use the same metres with u values half a turn apart for opposite pads. Omit u for the centre. `clip.grip("cuff",t)` gives both surface anchors and the tangent. Optional hold fields `root:t=>shoulder` and `reach` check sampled radial reach. Verify the actor's visible fingers separately.
+
+**Audit.** Strict mode throws on clearance, strain and reach failures. For diagnosis set `strict:false` and inspect `clip.report`. Swept capsules bound nonlocal clearance on the linearly interpolated ring centres. Separating planes check neighbouring spans. Strain includes shortening between samples. Increase substeps for fast motion, segments for route drift. Check local triangles, attachments and GPU rounding with `scene.intersections` and `clip.readback(scene,gpuAt(t),"braid")` in rehearse. A higher film fps with the same solver rate tests intermediate times. The 96 fps reeve test measured at most 0.829 mm centreline error across 384 frames. Save `clip.bake` for `lacingPlayback` on long shots.
+
+### Route a tip, fold or crossing (`scenewright/threading`)
+
+Start with `examples/thread.ts`. One cord folds through a moving brass eye, slips its own end through that moving fold, tightens and withdraws. Use metres for distances and material coordinates. The route is directed from material 0 to length. It is a kinematic construction with straight free tails, so use tether for free dynamics.
+
+To move a whole cord through one ring, keep the opening fixed in the route and decrease the amount of material before its centre.
+
+```ts
+import {threading} from "scenewright/threading";
+const plan=threading({length:1,radius:.013,anchor:0,
+  eyes:{eye:{center:[0,0,0],axis:[0,0,1],across:[1,0,0],inner:.06,wire:.01}},
+  keys:[1.5,-.5].map((material,time)=>({
+    time,material,via:[{through:"eye",run:.2}]
+  }))
+});
+```
+
+- Start at time 0 and use identical guide order and names at every key. A guide can be an XYZ virtual corner, a passage, a bight or one side of a crossing. The anchor is a zero-based index into via. Material at a rounded corner means the middle of its arc. Values outside [0,length] intentionally put the anchor beyond a tip. Decrease material to feed forward. Moving eyes go in each key's eyes record.
+- Use `{bight:"loop",eye:"ring",depth:.2,half:.08,back:.4}` for a U. Depth is the signed distance of the crown along the ring axis. Half is the bend radius and half the leg spacing. Keep back greater than half minus the lowest depth, plus room for adjacent bends. Use negative depth to start behind the eye. Shrink half to cinch. The reference eye needs inner > half + radius + gap. A virtual plane with wire:0 can orient a fold without a physical ring.
+- Add `{through:"loop",run:.36}` later on the route to pass the free tail through the U. Connect with explicit rear approach points. The through direction is across × axis. Use reverse:true for the other side. `plan.window("loop",t)` checks that both shoulders of the U are present, within one radius of their ideal locations. The aperture is a reference disk inside an open bend, not a closed topological loop.
+- For an overpass, put `{cross:"X",center:[0,0,0],normal:[0,0,1],over:true,direction:[1,0,0],run:.25}` on one span. Repeat with over:false and direction:[0,1,0] on the other. Connect them with ordinary corners. Lift offsets each side along the normal. To change crossing order, move a tip around the obstacle with an intermediate pose.
+- `plan.guide(index,t)` reports material and position, or null after cropping. Attach decorations to `plan.pose(t).at(m)` at fixed material m. `plan.polyline(t)` returns all arclength breakpoints including the exact clipped ends. Those knots slide through the material. Render with ropeTube using plan.pose and draw physical rings with threadEye(plan,"ring",fps,buffer).
+- `plan.events` brackets observed plane passages of tips, anchors and bight crowns. Increase rate or add keys around fast reversals. Two passages in one interval, tangencies or incomplete folds may go unreported. `plan.passages(name,t)` lists the material crossing the disk and its direction along the cord at a particular time.
+- `plan.audit` checks finite-thickness control segments throughout all generated linear intervals with conservative movement bounds. It includes a little extra tail, excludes incident pairs and the local neighbourhood within π radii, and treats unresolved margins as failures. In strict:false mode inspect audit.witness for the time, material, obstacle and clearance. Increase crossing lift, widen the eye or alter the approach. Check the triangulated tube, rims and ferrules separately with s.intersections. Choose enough tube segments that chordBound fits the clearance budget. Use threadSweep on matching point arrays to check another linear sweep.
+
+### Cords, threading and take-up (`scenewright/rope`)
+
+Start with `examples/cord.ts`. Run `sw verify` to measure its actual GPU band position and guide intersections. Use metres throughout. The route is a smooth sequence of lines and circular arcs. Pick the contact order, winding directions and any over/under offsets in 3D. The solver finds tangencies and arc lengths each frame. It assumes authored contacts, with no free dynamics, automatic knot tying or friction.
+
+- Use plain XYZ for virtual corners. They round inward by `bend` (default 3 radii). Insert a collinear point to mark an exact grip. For a wheel use `{at:[x,y,z],radius:.08,turn:"cw"}` viewed from +Z. Its two neighbours must be coplanar with the wheel. Set `axis` to tilt that plane. Add straight approach points before leaving the plane.
+- Keep material length L fixed across time. `path.fit(L,lead)` reserves lead metres before the first guide and places spare cord beyond the last, along the end tangents. It throws on insufficient length. `path.clip(L,lead)` lets the tips enter and leave the route. Decrease lead to slide forward. `path.grip(L,m,i)` puts material m at guide i (middle of the arc for a bend), allowing partial coverage. `pose.at(m)`, `pose.tangent(m)` and `pose.contacts[i]` use material metres.
+- For two fixed grips, define a function route(h) that changes a sag control or guide offset. Compute `const h=takeUp(L,[0,.7],route)`, then `route(h).fit(L)`. The interval must bracket the target on a continuous branch. Add `maxStep` to ropeTube to catch sudden jumps such as a wrap switching by a whole turn.
+
+Here the tip enters a moving eye at t=.5 s. The approach and departure bend in perpendicular planes. The three eye points reserve a straight section around the hole. The first point of the entire path is guide 0, so guide 2 is the eye centre.
+
+```ts
+import {ropePath,throughEye,eyeDistance,ropeDistance} from "scenewright/rope";
+function thread(t:number){
+  const x=.14*t,y=.02*t,c=[x,y,0],axis=[0,0,1];
+  const route=ropePath({radius:.008,bend:.06,through:[
+    [x-.4,y,-.2],...throughEye(c,axis,.2,.019,.025),[x,y+.3,.2]
+  ]});
+  const pose=route.clip(.65,.65-route.marks[2][0]-.3*(t-.5));
+  const clearance=ropeDistance(pose,eyeDistance(c,axis,.019,.014),.00002);
+  return {pose,clearance};
+}
+```
+
+For rendering use `ropeTube({fps,duration,segments:96,pose:t=>thread(t).pose})`. Follow cord.ts to connect code, patch and buffer. Paint stripes using v (material fraction), u around the ring. The tube is open at both ends. Add caps or ferrules with `cordCenter(0.,t)` and `cordCenter(1.,t)`.
+
+For clearance, use `ropeDistance` with a 1-Lipschitz signed distance. Its lower bound covers the entire analytic curve at that time. Choose wheel gap above `tube.chordBound` to budget for straight mesh chords. For the polygonal centreline use `ropeClearance(pose,segments,guards)` against itself and sphere/capsule obstacles. It skips local neighbours, so sample densely enough to resolve bends. Check the actual meshes with `surfaces().intersections` in a rehearsal. Use `strandCrossing` for linear sweeps between sampled polylines. Per-pose results do not certify continuous motion.
+
+### Loose cords under moving grips (`scenewright/tether`)
+
+For slack, release, or tightening around other parts of the same cord, start at `examples/cinch.ts`. Author only the loose starting shape with all crossings separated in depth. Hand it to `tether` once outside video(). Gravity acts along −Y. Distances, positions and errors are in metres.
+
+```ts
+import {ropePath,ropeTube} from "scenewright/rope";
+import {tether} from "scenewright/tether";
+const radius=.012,segments=40,fps=24,duration=3;
+const path=ropePath({radius,bend:.22,through:[[-.4,.65,0],[0,.3,0],[.4,.65,0]]});
+const motion=tether({
+  initial:path.fit(path.length),segments,fps,duration,
+  pins:[0,1].map(u=>({u,at:(t:number)=>[(2*u-1)*(.4+.097*(.5-.5*Math.cos(3*t))),.65,0]}))
+});
+const tube=ropeTube({fps,duration,segments,pose:motion.pose});
+```
+
+- A pin u is an exact material vertex fraction (e.g. 7/40). Return null to release with inherited velocity. To pick up again, match the current position first. Keep a little slack between grips. For a perfectly straight span use sag:[0,0,1] to choose how it buckles when compressed without lateral acceleration.
+- For a table set floor:0. For moving obstacles use guards:t=>[{a:[0,t,0],b:[0,t,.4],radius:.05}] with stable order. Omit b for a ball. The solver uses edge contacts along entire links, including nonadjacent link pairs. There is no friction, torsion or collision with arbitrary render meshes. Settle for a few tenths of a second with settle:.3 if the first pose should already be hanging.
+- Choose 40–80 links for typical close-ups, one link slightly longer than a diameter plus skin. Use the same segments and fps in ropeTube. Default integration is at least 120 Hz with automatic bisection for fast movement. Try iterations:48 for knots. Use 30–60 fps when a fast pull crosses itself at lower output rates. Playback uses the nearest saved frame.
+- Inspect motion.worst for the largest local constraint violation, and motion.maxima for the largest absolute single-link error, total-length error and contact/bend residual over all substeps. The contact residual includes the extra skin. strict:true throws when tolerance is exceeded. In rehearse use sample:motion.residual for each saved interval and check strandClearance, lengthError, strandCrossing and the actual rendered tube with s.intersections(t,"silk"). Internal time subdivision does not certify the sweep between saved poses.
+- For long shots, precompute with Node 22 using `node --experimental-strip-types bake.ts`. In bake.ts import the source files by relative path ending in .ts and save `writeFileSync("motion.json",JSON.stringify(motion.bake))` with node:fs. In the film use `import {readText} from "scenewright"` and `import {tetherPlayback} from "scenewright/tether"`, then `const motion=tetherPlayback(JSON.parse(readText("./motion.json")))`. Reuse motion.pose. Check solver residuals at bake time as only geometry and clock are serialized.
+
+### Fold real stock with layers
+
+Use `layeredPaper` from `scenewright/layers` with `surfaces`. See `sw examples show parcel.ts` for a printed, re-openable envelope. The same plan works with `paper` from `scenewright/paper` for the neutral, zero-thickness sheet. Dimensions, gauge and gap are metres. The initial center is the midplane, UV increases along +X,+Z, front is +Y. Print is specified in original UV on both coatings.
+
+```ts
+const card=layeredPaper({
+  size:[.37,.18],center:[0,.02,0],thickness:.001,
+  front:"#da6039",back:{color:"#efe5d2",roughness:.73},edge:"#bd9775",
+  folds:[
+    {crease:[[.46,0],[.46,1]],pick:[.93,.5],degrees:180,during:[0,1]},
+    {hinge:1,pick:[.93,.5],degrees:-125,during:[1.3,2.1]}
+  ]
+});
+const pin={uv:[.84,.55] as [number,number],side:-1 as const};
+const fit=card.fitPad({...pin,maximum:.017,during:[0,2.1],fps:120});
+if(fit.radius<.001)throw Error("Move the pad or shorten the hold");
+const r=fit.radius*.95;
+const jaw=card.mount("jaw",pin,r);
+const set=surfaces({parts:[card.part(),jaw],patches:{
+  roller:{cells:[48,24],wrapU:true,
+    position:"swBall(u,v,jaw(t).pad,vec3f("+r+"))",color:"#ebc677",metal:.9}
+}});
+```
+
+- Folds use the completed previous pose. `crease` takes two material UVs, `axis` two XYZs in the uncarried neutral frame, `onto` a coplanar UV target for a bisector. `pick` selects the moving side. `flap:true` follows just that connected leaf, `also:[[u,v],...]` adds seed leaves. To peel back a **stationary** earlier hinge, use its 1-based fold number in `hinge`, original material pick and opposite degrees. Carrier `turns:[{axis:[[0,0,0],[1,0,0]],degrees:180,translate:[0,.21,0],during:[1,2]}]` rotate then translate the entire result, in world space.
+- Instead of independent hinges at a shared apex, start with an analytic `base`. Try `{kind:"squash",during:[0,1]}` for a standing book opening into a flattened edge pocket, `{kind:"petal",spread:60,during:[0,1]}` for a four-panel edge petal, or on square stock `{kind:"sink",inset:.2,during:[0,1]}` to invert a central square in both leaves after a book fold. These are specific rigid patterns. `side:-1` mirrors the action and `prepare` allocates the book phase (default .4 of closure). Existing `reverse`, `waterbomb`, `miura` also work. `close:u=>4*u*(1-u)` closes then reopens. Add hinges after the base ends.
+- `card.at(t).pick(origin,direction)` returns coating hits nearest first. Save a hit and pass it to `card.at(later).anchor(hit)` to follow the same UV and side. `card.seams` lists panel IDs, UV endpoints and fold numbers. `card.at(t).seam(i,.5)` returns both incident frames where present, tangent and opening rotation. `jaw(t).point`, `.normal`, `.tangent` and `.pad` are available to WGSL. In TS use `jaw.at(t)`. Avoid hinges and edges for contacts.
+- Run `card.scan({during:[0,2.1],fps:120,floor:0})` for the first overlapping plate pair or floor issue. `card.at(t).clearance(jaw.at(t).pad,r).gap` tests a sphere against the rendered shell. GPU verification can compare `set.point(t,"stockBack",.84,.55)` with `jaw.at(t).point`. Patch names use the chosen name plus Front, Back or Edge.
+- Flat landings lift over earlier packets. Thickness is exact on the rigid leaves. Crease arcs add material and vertex caps stretch, especially at complex intersections. The analytic base uses a separation projection between rigid leaves. Scan tests convex panel prisms, not strip self-contact, continuous collision, friction or bend strain. Floor checks include the crease strips. Picking ignores strips. Gap defaults to 4% of gauge. Use thin stock and inspect close-ups. Geometry is cached once per output frame within a 128 MiB limit.
+
+### Fold a single sheet
+
+Start with `sw examples show pleat.ts` and `import { paper } from "scenewright/paper"`. A rectangle starts parallel to XZ. Material [u,v] runs from [0,0] at minimum X,Z to [1,1] at maximum X,Z. Dimensions and center are in metres. The following folds right onto left, then a diagonal through both layers. The first hinge remains closed.
+
+```ts
+const sheet=paper({size:[1,1],folds:[
+  {crease:[[.5,0],[.5,1]],pick:[1,.5],degrees:180,during:[0,1]},
+  {axis:[[0,0,0],[-.5,0,-.5]],pick:[.48,0],degrees:-180,during:[1,2]},
+]});
+const mesh=sheet.bake({fps:30,duration:2});
+s.mesh("paper",{...mesh,color:"#ef834b"});
+```
+
+Each step uses the completed pose of preceding folds. Use two original UV points in `crease` or two world XYZ points in `axis`. Both give a directed infinite line. Positive degrees follow the right hand. `pick` is a UV point inside the moving flap. A plane through the hinge facing that point selects all layers toward it. Pick near the crease on the adjoining panel. For just one connected layer use `flap:true`. To reopen the first fold replace the second step with `{crease:[[.5,0],[.5,1]],pick:[1,.5],degrees:-180,during:[1,2],flap:true}`. Overlap timings for a nested pleat, or stagger if a shared edge would tear. A crease through multiple layers must be straight in space. For an automatic perpendicular bisector use `{pick:[1,0],onto:[.5,.5],degrees:180,during:[0,1]}` on a fresh sheet. Pick reaches the coplanar material target via the front. Use -180 via the back.
+
+For a coordinated collapse, start with `paper({size:[.36,.36],base:{kind:"waterbomb",during:[0,1]},folds:[{axis:[[.09,0,-.18],[.09,0,0]],pick:[1,0],degrees:140,during:[1,2],flap:true}]})`. The square collapses to a multilayer triangle, then its upper right corner turns up. Additional hinges must start after the base finishes. Other tested base options include `{kind:"reverse",pivot:[.42,.5],spread:52,during:[0,3],close:.86}` for a four-ray pocket toward +X (side:-1 for -X), and `{kind:"miura",cells:[6,5],during:[0,3],close:.78}` for a zigzag tessellation. Closure ranges from 0 to 1. Use `close:u=>Math.sin(Math.PI*u)` to reopen. These analytic patterns preserve each panel, with no general cloth solver.
+
+Run `sheet.scan({during:[0,2],fps:120,floor:0})` while planning. On a piercing or floor violation it reports the first bad sample, active folds (1-based), previous clear angles and affected material coordinates. Shorten the travel or change the order and scan again.
+
+At frame time t take `p=mesh.deform.frames[Math.round(t*fps)]`. `sheet.grip(t,uv,p)` returns point, normal, tangent along U and `pads(radius)` for two tangent sphere centers. Keep UV off hinges. `sheet.fitPad({uv,side:1,maximum:.018,during:[0,2],fps:2*fps})` limits a sphere on the positive normal side against all triangles. Use -1 for the other side. Leave margin below its radius. If too small, move toward a free edge or release earlier. Check `sheet.clearance(t,center,radius,p).gap` for penetration (negative). For rehearsal check `sheet.audit(t,p)` for strain (relative), minY, piercings and coplanar stacks (panel index pairs). Sampled poses only. Check intervals separately. Cache interpolation is linear. A 180° stack has zero thickness and ambiguous visible layer order. Stop short of flat where a visible gap matters. Proper crossings exclude boundary contact.
+
+### Pick up a moving garment
+
+Give `wearAndReach` an existing performance. Use the returned actor for the visible figure. In a scene with the usual `buffer`, `surfaces`, `figure`, `finish` and `rehearse` imports:
+
+```ts
+import {wearAndReach} from "scenewright/dressing";
+const shot=wearAndReach(base,{
+  kind:"cape",duration:2.5,fps:24,cells:[9,10],length:.78,train:.1,flare:.19,iterations:9
+},{hand:"right",uv:[0,.6],start:.1,during:[1,1.75],end:2.45,
+   move:[-.085,.082,.02],arc:[-.09,.035,0]});
+const silk=shot.garment.part("silk",buffer,finish.silk({uv:[.65,.8]}));
+const scene=surfaces({parts:[figure(shot.actor,{fit:false}),silk]});
+export const checks=rehearse(shot.verify(scene,"silk",{fit:false}));
+```
+
+Use a free vertex on an accessible edge. `during` endpoints must be output frames. The arm approaches the unassisted material, closes and lifts, then releases and rejoins its original pose. The other limbs, shoulder and mounts stay put. `move` takes metres or a function of progress and seconds starting at zero. It travels with the chest on capes and hips on skirts, or set `frame:"world"`. `shot.grip(t)` reports achieved position and miss. An impossible initial grasp throws. A partial lift carries the fabric to the achieved grip and fails reach verification.
+
+The active arm is omitted from both cloth proxy passes to keep the unassisted drape independent. Always run `shot.verify` on actual triangles. It checks both pads during the hold and hand and sleeve crossings on every frame. With a fitted suit, omit `fit:false`. Check folds and remaining geometry separately. Try `flip` to swap sides, `arc`, `exitArc`, `lead` or an elbow `pole(t,pose)` for a clearer route. Sharp folds and fast releases can still intersect. For skinned fingers see `examples/hem.ts` with `tips:"skin"`, `skinHands()` and `pad`.
+
+### Imported hands
+
+For a skinned humanoid in metres, first use `actor(actorDimensions(motion(dir)))` to match the limb lengths. Import `motion` from `scenewright/assets` and `actorDimensions` from `scenewright/retarget`. Keep the source origin, leave pose scaling off, and plan with `tips:"skin"`.
+
+```ts
+const person=shot.imported(dir,"performer");
+const silk=shot.garment.part("silk",buffer,finish.silk({uv:[.65,.8]}));
+const scene=surfaces({parts:[person,silk]});
+export const checks=rehearse(person.verify(scene,"silk"));
+```
+
+This uses `actorPose` with the leg anchor and wrist and ankle reach, then fits the imported thumb and index to the intended contact using the weighted skin vertices. Three directly linked joints per digit and a single mesh primitive containing both pads are required. Pass `{material:"Body"}` if the rig includes multiple hand surfaces. The default pad region requires at least 51% distal influence. `clearance` defaults to .00085 m per side. For a separate asset model, `importedPads(model.rig,"left")` from `scenewright/dressing` provides `.patch(model)` and `.pad("index")`, `.pad("thumb")` for explicit `scene.grip` checks.
+
+For a custom animation, use the same model instance that you added to the scene. Set `begin` and `end` to the first and last held times in seconds. Use the material coordinates `u,v` of the point being picked up.
+
+```ts
+import {importedPads} from "scenewright/dressing"
+const tips = importedPads(model.rig, "left", {material:"Body"})
+const skin = tips.patch(model)
+export const checks = rehearse({
+  grasp: scene.grip({
+    during:[begin,end], cloth:["cloth",u,v],
+    pads:[[skin,0,tips.pad("index")],[skin,0,tips.pad("thumb")]],
+    tolerance:.001
+  })
+})
+```
+
+Use the actual skin material name or omit the material filter. The distance test uses each pad separately. Intersection checks include the rest of the selected mesh, which can include the torso. Inspect reported crossings even if the distance passes. A solver pin can coincide exactly with a bone midpoint while the rendered skin cuts through a fold.
+
+Also trace `scene.point(t,"cloth",u,v)` for three frames before and after each boundary. Compare adjacent displacements. A sudden jump when a pin activates means the hand may be pulling the fabric across empty space. First sample the free fabric, solve the hand to meet that point, then bind. At release preserve the current position and velocity and relax the guide gradually.
+
+The garment follows the solved actor. Fitting the imported skin is a second pass and cannot make an unreachable grasp valid. Run `person.verify` to check both rendered pads and all imported patches against the garment. Check the garment against itself separately. Include a mount or clasp spanning the shoulder clearance.
+
+### Pick up a moving object
+
+`pickup` from `scenewright/pickup` directs an open grip to where a moving object will be. It closes there, carries the object and opens again. Use `liftCloth` to discover the position and normal of a real fold. See `sw examples show swatch.ts`. The solver first simulates the unassisted motion up to contact. Before that instant, the hand has no influence on the fabric. Neither the rest pattern nor a pose guide should include the future hand target.
+
+```ts
+import {liftCloth} from "scenewright/pickup";
+import {pinch} from "scenewright/grasp";
+const rest=(u:number,v:number)=>[u*.2,.2-v*.2,0];
+const take=liftCloth({
+  rest,pin:(u,v)=>v===0?rest(u,v):null,
+  fps:24,duration:2,cells:[16,16],skin:.001,
+  contact:{sweep:false}
+},{
+  uv:[0,1],from:[-.08,-.04,.1],start:0,during:[.75,1.5],end:2,
+  radius:.014,move:[-.016,.009,.011]
+});
+const tips=pinch("right",{gap:.001});
+const pose=(t:number)=>{
+  const {at,closed}=take.grip(t);
+  return tips.pose(at,take.turn(t),closed);
+};
+export const study=(t:number)=>({
+  target:take.grip(t),material:take.position(t),pose:pose(t),
+  heldVertices:take.heldVertices,peak:take.motion.worst
+});
+```
+
+- Use a vertex `[column/columns,row/rows]`. The radius follows connected edges, so it will not grab a second layer on the other side of a fold. It represents the footprint of the contact patch. Check `heldVertices`. With a narrow pinch you may need a denser cloth grid. Use `inward:[du,dv]` to choose the direction into the fabric. The initial frame follows the free sheet. A finite patch holds that orientation unless you supply `rotate:u=>[pitch,yaw,roll]`, a relative rotation from zero. Avoid driving a wrist from the instantaneous normal of a loose corner.
+- `move` describes the **displacement** under load. A vector uses a smooth ease. A callback receives progress and time. The starting displacement must be zero. Set `from`, `to`, `arc` and `exitArc` for the open approach and retreat. Contact and release fall on exact film frames.
+- For an articulated body, use `tips.goal(at,take.turn(t),closed)` with `actor`. Supply `actual:(t,plan)=>...` that evaluates the achieved midpoint of the two pads from your final pose. It receives `plan.grip(t)` and `plan.turn(t)` before the loaded bake. If the center misses the free material at pickup, reposition the shoulder or choose a reachable material point. Omitting this callback assumes perfect reach. Avoid circular evaluation by keeping the body controls a pure function of time and the plan.
+- Render `take.motion` using `clothPart`. Include `...take.checks` in `rehearse` to test the free and loaded paths. To verify the **drawn** grasp, add `s.grip` with `pads:[["hand",0,skin.pad("index")],["hand",0,skin.pad("thumb")]]`. Each pad check uses its own distal skin triangles. The penetration guard uses the whole mesh. Inspect the approach, hold, release and subsequent motion for crossings too. A point lock is a kinematic constraint and does not establish a frictional holding force.
+- For another type of object, use `plan=pickup(t=>object.freePoint(t),controls)`. `plan.lock(t=>actualPadMidpoint(t))` returns a time sampler with no constraint while open. Verify the actual contact surfaces and restore free dynamics on release with the object's carry velocity.
+
+### Dress and light a moving surface
+
+`finish.silk({color:"#633c78",accent:"#974069",uv:[width,height]})` uses a two-directional yarn response. Pass the approximate unrolled dimensions in metres. A large change in roughness alone cannot create a textile. Let a broad moving highlight reveal the folds. Illuminate the inside of a thin backlit material with `scatter`. Use `fiber:1` for custom woven surfaces, `fiber:0` for nonwoven films. The cloth material API defaults to a woven response, masks out metal threads and reduces the response when wet. Keep real wetness attached to its UV. When raising detail with `refine:2` in `clothPart`, verify the subdivided triangles as well as the original simulation. A large stretch error in a source triangle calls for changing the motion, cut or constraints.
+
+For skin and translucent solids, try `diffusion:.003` in a patch. The value is a scattering radius in metres. It enables an extra screen-space pass with depth rejection. Set zero for sharp details such as fingernails. This approximation cannot transport light from hidden surfaces.
+
+### A garment on actor.perform
+
+For a moving grip on a garment use `wardrobe(act,{...pattern,pickup:action})` with the `liftCloth` controls from [Pick up a moving object](#pick-up-a-moving-object). `garment.pickup!` provides the hand plan, material UV and checks. Existing `grips` remain available for attachments and supports. Keep the base performance and the garment guides independent of the target point. Render the arm with the resulting hand plan and pass `actual` to calculate the achieved grip. If incorporating it moves the torso, stabilize the base pose first. Check the real posed arm against the garment. The base body's capsules do not include any later changes to the arm.
+
+```ts
+import {buffer,video} from "scenewright";
+import {actor} from "scenewright/actor";
+import {figure} from "scenewright/bodies";
+import {wardrobe} from "scenewright/wardrobe";
+import {finish} from "scenewright/finishes";
+import {surfaces} from "scenewright/surfaces";
+const fps=24,duration=1;
+const act=actor().perform("sol",t=>({turn:[0,23*Math.sin(3*t),0],leftHand:[.38,.95,.15],rightHand:[-.38,.95,.15]}));
+const skirt=wardrobe(act,{kind:"skirt",fps,duration,length:u=>.86-.08*Math.cos(6.283*u),train:.2,pleats:[4,.022]});
+const silk=skirt.part("hem",buffer,finish.silk({uv:[1.6,.86]}));
+const scene=surfaces({parts:[figure(act,{suit:"#81264b",fit:{cell:.018}}),silk]});
+export default video({fps,duration,size:[400,560]},()=>scene.render({
+  camera:()=>({eye:[1.5,1,2.8],aim:[0,.87,0],fov:36}),center:[0,.9,0],radius:1.5,mapSize:1024
+}));
+```
+
+Keep the actor and fabric at the same fps. The two wardrobe lines also work for a cape with `kind:"cape"`. The skirt wraps from front (u=0) to back (.5) and around to front (1). Length sets vertical drop in metres, train adds rearward sweep and flare adds width. `pleats:[4,.022]` means four 22 mm folds. For a custom seam return XYZ from `mount:(u,t,pose)=>...`. A `guide:(u,v,t,target,pose)=>...` can reshape spring targets or return null to free a vertex. `follow` sets spring frequency in Hz.
+
+**Grip a material vertex.** For the default 16×10 skirt, add `grips:[{uv:[4/16,3/10],at:"leftIndexTip",during:[0,.375]}]`. Move the hand within reach first. The pin uses the solved marker even when the requested pose is impossible. Use `at:(t,pose)=>XYZ` for a custom pad or return null to release. Inspect `act.check(t)` and compare `skirt.point(t,.25,.3)` with the marker. Check visible contact separately.
+
+**Measure the shot.** Read `skirt.limits({strain:.08,body:.001,self:.001,pin:.0001})`. Strain is the maximum fractional change of a grid edge. `skirt.worst.strainAt` carries time, UV endpoints and both lengths. Other limits are metres. Body and self record shortfalls from contact offsets through solver substeps. These are discrete capsule and triangle tests. Tune proxies via `bodies:(t,guards,pose)=>...` for custom suits or props. Check `scene.intersections(t,"hem","solSuit")` in rehearse, since hair, fingers and exact mesh outlines are outside the proxies. This example passed that check on all 24 frames.
+
+**Wet fabric.** Supply `water:{level:.18,dry:6}` to wardrobe and spread `{...finish.silk({uv:[1.6,.86]}),darken:.68,wet:{coat:.58}}` as the style. UV dimensions in metres keep fibres attached. See examples/cape.ts.
+
+**Bake once.** Local QuickJS study wall times including JSON output for a one-second shot at 24 fps were 0.86 s for an 8×10 cape and 1.71 s for a 16×10 skirt. Put the actor and solver in bake.ts, export `const study=()=>skirt.bake` and run `sw study bake.ts --json -o dress.json`. Replace the solver and part in the film with the following. Keep the same actor, timing and cut, and rebake when they change.
+
+```ts
+import {readText} from "scenewright";
+import {clothPlayback,clothPart} from "scenewright/cloth";
+const skirt=clothPlayback(JSON.parse(readText("dress.json")).samples[0].value);
+const silk=clothPart("hem",skirt,buffer,finish.silk({uv:[1.6,.86]}));
+```
+
+### Preventing cloth crossings
+
+Set `contact:true` on `cloth`, `skirt` or `wardrobe`. Try this asymmetric flag with `sw study flag.ts --json`.
+
+```ts
+import {cloth} from "scenewright/cloth";
+const flag=cloth({cells:[9,16],fps:24,duration:1.5,substeps:2,iterations:5,
+  contact:true,skin:.004,
+  rest:(u,v)=>[(.79+.2*v)*(u-.5),1.86-v*(1.16+.49*u-.12*Math.sin(5*u)),
+    -.43*Math.sin(.4)+.018*v*Math.sin(10*u)],
+  pin:(u,v,t)=>v===0?[.79*(u-.5),1.86+.24*Math.sin(5*t),
+    .43*Math.sin(6*t-.4)+.23*Math.sin(13*t)]:null,
+  wind:(_,t)=>[.3,1,3.9+6*Math.sin(12*t)],
+  bodies:t=>{
+    const y=1.13+.1*Math.sin(7*t),z=.16+.12*Math.sin(8*t);
+    return [{name:"spar",a:[-.66,y,z],b:[.66,y,z],radius:.079}];
+  }});
+export const study=()=>({limits:flag.worst,steps:flag.diagnostics});
+```
+
+- The solver first retries contact and edge projection without soft bend and shear targets. It halves risky time steps, restoring wetness and motion. Keep callbacks deterministic because a rejected step can visit earlier times.
+- Defaults are `contact:{strain:.08,tolerance:.25*skin,polish:2,splits:3,sweep:true,strict:true}`. Strain is fractional warp and weft edge change. Tolerance limits the remaining contact shortfall in metres. The solver preserves hard pins. If pinned lengths disagree, move a grip or recut the panel. A buried pin needs a different mount or body proxy.
+- Inspect `flag.worst.strainAt` for the two material coordinates and lengths. `flag.diagnostics` counts retries and reports compression between substeps. Use `strict:false` to inspect an unresolved bake and check `.diagnostics.ok`. For a faster pose-only preview use `contact:{sweep:false}`. Omit contact to keep the original integrator.
+- Sweeps test linear motion between accepted integration states for disjoint triangle crossings and capsule penetration. They do not cover incident faces, arbitrary paths between samples or objects omitted from the colliders. `self:false` disables cloth-on-cloth tests. Test other linear triangle motions with `clothSweep(previous,next,faces,{bodies:[guards0,guards1],gap:.001})`. Unresolved cases fail.
+- The renderer holds the nearest saved cloth frame. Match the bake and film rates. Use `scene.intersections(t,"flag")` and `scene.intersections(t,"flag","spar")` in rehearse on the actual meshes, including custom shapes. Increase the output sample rate for more visible poses.
+
+On the example above, the original GPU mesh failed self-contact in 12 of 36 frames and spar contact in four. Adaptive mode passed both checks in all frames and reduced peak strain from 142.6% to 7.98%. The 1.5 s shot took about 0.75 s to bake in local QuickJS with the native projector. Save `flag.bake` via `sw study` and reuse with `clothPlayback` for longer shots.
+
+### Smooth a baked garment
+
+Add `refine:3` to a wardrobe part or a `clothPart` style. This turns each solved triangle into nine smaller triangles. Keep the same UVs, simulation, pins, wet finish and actor mounts.
+
+```ts
+import {buffer} from "scenewright";
+import {finish} from "scenewright/finishes";
+import {gpuAt,rehearse} from "scenewright/rehearse";
+import {surfaces} from "scenewright/surfaces";
+
+// Given an existing wardrobe garment named cape and its actor part suit
+const silk=cape.part("veil",buffer,{
+  ...finish.silk({uv:[.68,1.27]}), fiber:1, wet:{coat:.58},
+  refine:{divisions:3,stretch:.12,locks:[[.48,.62]]}
+});
+const s=surfaces({parts:[suit,silk]}); // render s in your video
+export const checks=rehearse({
+  expansion:{unit:"ratio",tolerance:.12002,sample:t=>silk.readback(s,gpuAt(t)).stretch},
+  folds:{unit:"count",tolerance:0,sample:t=>s.intersections(t,"veil")}
+});
+```
+
+The original vertices, closed seam and entire top edge stay attached. Add `locks` for accessories at arbitrary UVs that must keep their original position. Otherwise follow the rendered skin via `silk.motion.point(t,u,v)` or WGSL `veilPoint(u,v,t)`.
+
+- Cubic interpolation rounds the silhouette. Fixed, tapered material creases respond to local warp, weft and diagonal compression. Try `smooth:.65,wrinkles:.45` for restrained silk, or `wrinkles:0` for smoothing alone. Tight folds under grazing light can still show glints.
+- `stretch` limits fractional length gain in every direction of each fine triangle relative to the rest cut at saved poses. Default .12. Detail is reduced locally until it fits. If the source itself exceeds the budget, the error gives a triangle and time. Ease fast grips or increase solver substeps and iterations. Edge strain alone can miss shear.
+- `silk.motion.refinement` reports source and final peak expansion, peak offset in metres and correction count. The original physics reports still describe the coarse solve. Default `maxOffset` is 70% of skin. Leave that much clearance, then check drawn body intersections and guards too. Readback measures GPU positions including both seam copies, with drift relative to the untransformed cache. Allow float rounding. Frame checks cannot certify unsampled motion or new self-contact.
+- Storage scales with divisions squared. For longer shots precompute `refineCloth(motion,3).bake` from `scenewright/cloth` in Node or `sw study`, then load with `clothPlayback` and omit the style refinement. Older caches without a rest cut need rebaking.
+
+### Hanging fabric and clothing (`scenewright/cloth`)
+
+Use `examples/banner.ts` for an attached textile, contact and wet shading. Run `sw verify` to check the actual grip, float, fold crossings, deformation and retained moisture. Coordinates are metres with +Y up. Bake once outside video(). A material point keeps its UV. Use U across the cut, V from waistband to hem.
+
+For a full-length garment, supply a closed waist ring and moving capsule guards from the same pose function as your character.
+
+```ts
+import {buffer} from "scenewright";
+import {skirt,clothPart} from "scenewright/cloth";
+import {surfaces} from "scenewright/surfaces";
+const gown=skirt({
+  cells:[24,18],fps:24,duration:1.5,
+  waist:(u,t)=>[.25*t+.18*Math.sin(u*2*Math.PI),1.25,.18*Math.cos(u*2*Math.PI)],
+  length:1.18,flare:.15,pleats:[7,.03],follow:1.3,
+  bodies:t=>[-1,1].map(s=>({
+    a:[.25*t+s*.07,1.1,0],b:[.25*t+s*.1,.12,.23*s*Math.sin(5*t)],radius:.075
+  })),
+  water:{level:.17}
+});
+const fabric=clothPart("gown",gown,buffer,{color:"#165d54",sheen:.42});
+const s=surfaces({parts:[fabric]});
+```
+
+- Anchor each column at u=i/24 on the moving belt. Use `seamPoint(positions,face,weights)` for barycentric anchors on real triangles. When using meshPatch, compare `s.vertex(t,"belt",i)` to `s.point(t,"gown",i/24,0)` in a rehearsal. The rendered skirt uses a single shared seam. follow:0 releases the guide below the waist. A grip callback can pin lower vertices to a hand and return null on release.
+- For arbitrary panels, use `cloth({cells,fps,duration,rest,pin,guide,bodies})`. rest(u,v) supplies the unstretched pattern. initial(u,v) may supply a different pre-draped pose. pin(u,v,t) hard-locks a vertex or returns null. Test UVs at exact grid fractions. guide:{at,hz} supplies an optional damped spring target. Try 1–2 Hz, wind:[0,0,1.5], settle:.3 and bend:.12. Use wrap:true for a tube.
+- The contact solver uses full cloth triangles against sphere/capsule proxies and nonincident fabric faces. Guard radii should cover the visible body and exclude pinned seam regions. Keep guard order stable. A changing water level may be a function of x,z,t. Water drives drag, current, buoyancy, uptake, drying and added mass. Draw the water separately. clothPart drives darkening, roughness, sheen and clear coat from retained moisture. For a patch named gown, WGSL helpers gownPoint(u,v,t) and gownWet(u,v,t) query the same material triangles. For dry indexed mesh rendering, modelPart also accepts gown.sheet.
+- Check gown.worst.strain (maximum absolute warp/weft strain as a ratio), body and self (maximum shortfall from skin and double skin in metres) over integration steps. For a 5 mm skin, .0001 m body residual still leaves 4.9 mm clearance. Pins win even when impossible. Read gown.report(t), gown.point(t,u,v), gown.saturation(t,u,v). In rehearsal, check rendered positions and geometry with s.grip and s.intersections. Discrete steps cannot rule out all tunnelling. Increase substeps for fast motion, iterations for strain, and clearance for unmodelled folds or detailed body meshes.
+- For longer shots, precompute with Node 22 and `node --experimental-strip-types bake.ts`. Import skirt or cloth by relative source path ending in .ts, then write `JSON.stringify(gown.bake)` via node:fs. In the film use `clothPlayback(JSON.parse(readText("./gown.json")))` from scenewright/cloth and readText from scenewright. Match bake and output fps, since clothPart and the CPU queries use nearest-frame playback.
+
+## Cutting stock
+
+### Rotary cutting from a billet
+
+For a turning blank with changing silhouette, start with `sw examples show turning.ts`. Import `billet, turningProfile, rotary` from `scenewright/forge`.
+
+```ts
+const silhouette=turningProfile([[0,.069],[.08,.074],[.2,.048],[.51,.089],[.78,.04],[.95,.055],[1,.05]]);
+const job=rotary({height:.26,stock:billet(.196,.196),cells:[64,52],
+  target:(u,a)=>silhouette(u)+.007*Math.sin(Math.PI*u)*Math.cos(8*a-11*u),
+  passes:[{during:[.375,4.875],turns:-18,bit:.022}]});
+const body=job.bake({fps:24,duration:6});
+```
+
+Use `s.mesh` with `...body` in a group rotating by `[0,job.pose(t).yaw,0]` degrees. Put the ball centre at `job.pose(t).center` in machine space and extend its shank toward +X. Sample both at film fps and align pass boundaries with frames. The target is radius in metres by normalized height and radians (+X toward +Z). Stock can also be a radius or a field. For detail, leave `allowance` in a rough pass, then add a smaller bit and more turns or restrict `band:[.2,.6]`. Each pass adds three turns for entry, end laps and exit. Check `job.finish().max` and `.mean` for excess material. Emit from `job.chips(96)` at each returned time and machine-space origin. Use `job.audit({from,to,before,after})` on unrotated XYZ cache frames and check the native tool and spindle via `s.pointAt` as in the example.
+
+Continuous swept ball along stock-space chords, sampled radial mesh. Each ray retains material up to first contact. No undercuts, bores, holder or fixture collisions. The cache interpolates between frame samples. Chip trajectories after emission are artistic.
+
+For long or detailed cuts see `sw examples show relief.ts`. With `buffer` from `scenewright` and `surfaces` from `scenewright/surfaces`, use `const part=job.surface(buffer,{name:"bronze",fps,duration,stock:{color:"#be8542",metal:.75}})`, then `surfaces({parts:[part]})`. Supply film fps and duration. The sparse history stores changed radii at output frames plus a pose table. Inspect `part.bytes` and `part.changes`. The 200×140, 900-frame example uses 1,228,080 packed bytes. Use `scene.point(t,"bronze",i/200,j/140)` in a GPU rehearsal.
+
+Each pass chooses one motion. Use `turns` for helical milling, `sector:[-32,32],band:[.36,.72],strokes:40` for local raster finishing in degrees, or `trace:[[0,-30,.08,.059],[1,330,.08,.059]]` for a lasting groove. Trace keys are [fraction, unwrapped degrees, normalized height, tip radius in metres]. Omit all tip radii for target compensation. Explicit radii bypass it, so inspect `job.finish().gouge`. Trace and sector reserve 10% at either end for entry and withdrawal. Leave a gap between passes for tool exchange at `park` radius. The bit changes halfway through the gap.
+
+For a tilted spindle give `mount:{axis:[0,1,.16],origin:[0,.06,0]}`. Transform workpiece points with `job.worldStock(t,p)`, bit-relative points with `job.worldTool(t,p)`, and fixed machine points or chip origins with `job.world(p)`. In the GPU example the matching helpers are `bronzeStock(p,t)`, `bronzeTool(p,t)` and `bronzeWorld(p)`. Set `tool:false` on the surface to supply your own cutter. The standard ball and shank have machine +X alignment.
+
+## Body motion
+
+### Check an actor before lighting
+
+```ts
+import {kinematics} from "scenewright/kinematics";
+import {rehearse} from "scenewright/rehearse";
+// act = actor().perform(...) or footwork(...).perform(...)
+const watch=kinematics(act,{during:[0,3],hz:60,props:{
+  rail:{a:[1,0,0],b:[1,0,3],radius:.045},
+  post:{center:[-.5,0,1],size:[.12,2,.2]}
+}});
+export const checks=rehearse(watch.rules());
+```
+
+Use `sw verify`. To inspect in code use `watch.scan()` once and read `issues`, `advisory`, `maxima`, `shortFlights` and `detail`. Each issue gives peak time, part, point, magnitude and often a world-space correction vector. Move the pole, goal or root, solve again, then rescan. The local correction may leave other points in collision.
+
+The floor defaults to Y=0. Use `floor:false` and named boxes over gaps. Box size is full XYZ and turn accepts Euler degrees or XYZW. Props may be functions of time. Shoe contacts track material points in floor or box coordinates, including rolling toe and heel. Add `plants:[{marker:"leftWrist",during:[1,2],target:t=>handle(t)}]` for hanging. Omit target to pin the first position. A declared plant assumes support unless `support:false`. A target alone cannot establish a solid grip. Add event times via `at`, raise hz on fast moves.
+
+Default rules check locked reach, explicit plants, floor, prop and nonadjacent self overlaps, shoe drift and unsupported actor mass against a gravity arc. Quiet-stance mass outside the support hull and abrupt velocity changes are advisory. Enable via `watch.rules(["balance","snap"])`. Their estimates omit external forces and rotational dynamics. Snap depends on sample rate. Tune individual `limits` in metres except snap in m/s or disable with false. Use `ignore` for narrow intentional contact exceptions.
+
+Guard capsules approximate fitted suit bands (pass matching fit widths), shoes, hands, neck and head. They omit hair, custom clothing, soft tissue, some joined regions and between-sample events. `bodyGuards(act,t)` works with meshClearance. For selected rendered frames add a rule `watch.crossings(set,{at:[.5,1],against:["rail"]})` for the fitted suit. Supply `parts:["riderLeftFoot"]` for other named patches. Omit against for self-piercing. Strict triangle crossings omit tangency, coplanar contact and full containment.
+
+### Walk, jump and reach with planted feet
+
+Start from `sw examples show stride.ts`. Import `actor` from `scenewright/actor`, `footwork` from `scenewright/footwork`, `figure` from `scenewright/bodies` and `surfaces` from `scenewright/surfaces`.
+
+```ts
+const motion=footwork(actor(),{route:[
+  {time:.14,at:[-2.2,0,0]},
+  {time:2.44,at:[-.56,0,0]},
+  {time:2.97,at:[.56,0,0],jump:true},
+  {time:5.24,at:[2.2,0,0]}
+],actions:[{during:[5.4,6.12],pose:{head:[17,0,0]}}],
+  holds:[{side:"right",during:[5.6,6.1],fade:[.52,.5],
+    goal:{anchor:"indexTip",at:[2.72,1.32,.22],turn:[90,90,0]}}]});
+const runner=motion.perform("solo");
+const set=surfaces({parts:[figure(runner)]});
+```
+
+Use seconds and ground points under the pelvis in metres. Optional yaw turns from +Z toward +X in degrees. The route eases in and out with continuous walking across intermediate keys. Use `stop:true` at a key to close the stance or repeat position and yaw for a pause. Vary `step` (distance between alternate landings), `width`, `lift`, `first:"right"`, `arms:"quiet"|"relaxed"|"drive"` and `swing`. Give steps enough time. Check `motion.steps` for actual lift and strike times.
+
+`jump:true` on the landing key means the previous key is toe release. Allow .4 s before takeoff and .38 s after landing for load and recovery. Flight applies gravity to the actor's estimated mass center. It does not simulate forces, friction or balance. Keep the toe pivots on the ledges. Actions and holds have a full-weight interval and external fades (.32 s each by default). Keep those ramps outside flight. Override sparse actor controls in `actions`; use `goal:t=>({...})` to follow a moving hand target.
+
+Use `motion.pose(t).joints`, `motion.sample(t).support` and `motion.audit` as a rehearsal sample. Before rendering run `motion.scan({fps:120,during:[0,6.8],ground:x=>Math.abs(x)<.35?null:0})`. Check maxError, maxSlip, maxSwingMiss, maxBallistic, penetration, unsupported, peakWristSpeed and worst. Shorten steps or move targets if reach fails. The scan measures markers at samples. Check visible shoe and finger meshes with `set.point` as in stride.ts. A suit shoe heel is at UV [.75,1/6] and toe at [.25,1/6]. Fingertip markers are capsule centers. The default adult index cap extends .0076 m along the last phalanx.
+
+### Bench tests on the actual model
+
+Use `modelPart` from `scenewright/models` to render a static `Mesh`, a `bindSkin` result or an indexed vertex cache from `sheet.bake({fps,duration})` under shared lights. For a folded sheet use `modelPart("paper",cache,{color:"#b77944",flat:true})` in `surfaces({parts:[...]})`. For your own indexed geometry pass `{...meshPatch({positions,triangles,uvs}),position:"sway(p,k,t)",color:"#639e92"}` as a patch. `k` is the current vertex index. Use `s.vertex(t,"paper",j)` in a rehearsal to measure the final vertex or `s.point(t,"paper",u,v)` on unambiguous UVs.
+
+For any named joint motion, `const rig=puppet("crane",t=>({wrist:[0,1,t],hinge:[0,0,0]}))` from `scenewright/puppet` supplies a GPU marker table and `rig.at(t)` for checks. Include `parts:[rig]` in `surfaces`. Now write `position:"swRod(u,v,crane(t).hinge,crane(t).wrist,.015)"`. Every name must be a WGSL identifier. Keep the same fields over time. Markers are sampled once per output frame.
+
+### Pose a performer from planted goals
+
+Start with `sw examples show studio-step.ts`. World +Y is up and +Z is forward. Use `actor` from `scenewright/actor`, `figure` from `scenewright/bodies` and `surfaces` from `scenewright/surfaces`.
+
+```ts
+const person=actor({height:1.74});
+const act=person.perform("sol",t=>({
+  hips:[0,.87+.035*Math.sin(t),0],turn:[0,8*Math.cos(t),0],
+  chest:[2,7,0],head:[-3,5,0],jaw:4,
+  leftFoot:[.12,0,.046],rightFoot:[-.12,0,-.046],
+  rightHand:{at:[-.3,1.08,.3],anchor:"palm",turn:[110,-40,0],curl:.18}
+}));
+const set=surfaces({parts:[figure(act,{suit:"#074145",face:{bun:true}})]});
+```
+
+Starting from a neutral rest position, give soles and wrists XYZ goals. A planted anchor can be `"heel"`, `"toe"`, `"palm"`, `"indexTip"` or a hand-local XYZ offset. Specify `turn` in world space for the planted limb. Specify `pole` as a world-space point on the bend side of the joint. Hip rotation is absolute, chest relative to hips, head relative to chest. Set `adjust:0` to preserve the authored trunk position. The default allows limited correction of the pelvis for simultaneous reach. Targets beyond reach have nonzero residuals. Set `lock:false` on a relaxed incidental movement. Use `act.check` only where at least one locked target exists.
+
+Use `act.pose(t).joints.leftKnee` from TypeScript or `sol(t).leftKnee` in your own WGSL. Mount a head detail with `solHead(p,t)`. For a study of the bones choose `mode:"skeleton"`. For hand close-ups supply `hands:{duration,rate:fps}` on a suited figure. For custom clothing use `hide:["torso","legs"]` and replace those surfaces, leaving a visible wrist and foot where needed. Always check the rendered surface in addition to the target residuals. A foot anchor constrains one point. A curled fist still needs clearance tests. Centre of mass is approximate. This is a pose solver with joint-length constraints and bend ranges. Simulate inertial trajectories separately.
+
+### Manufactured parts and moving joints
+
+`hardware` builds a rigid hierarchy and the connections between moving sockets. Use the film's FPS and duration. Parts have global names. See `examples/crank.ts` for a complete assembly, a slider equation and actual rail-to-bushing clearance checks.
+
+```ts
+import {video,buffer} from "scenewright";
+import {hardware,boltCircle} from "scenewright/hardware";
+import {finish} from "scenewright/finishes";
+import {surfaces} from "scenewright/surfaces";
+import {rehearse,gpuAt} from "scenewright/rehearse";
+
+const fps=30,duration=3;
+const rig=hardware({fps,duration,units:"mm",parts:{
+  wheel:{shaft:[44,12],bore:8,knurl:64,angle:t=>3*t,paint:finish.turned({plane:"xy"}),
+    sockets:{crank:[26,0,14]},children:{
+      bolts:{bolt:[3,3],repeat:boltCircle(8,36,7.5),paint:finish.brushed()},
+      pin:{shaft:[3,10],at:[26,0,11]},
+    }},
+  post:{box:[22,44,18],at:[112,0,14],corner:5,paint:finish.enamel(),sockets:{lug:[-11,0,0]}},
+},links:{
+  cable:{kind:"cable",from:"wheel.crank",to:"post.lug",radius:1.6,length:131,paint:finish.braid()},
+}});
+const scene=surfaces({parts:[rig.surface(buffer)]});
+export default video({fps,duration,size:[800,600]},()=>scene.render({
+  camera:t=>({eye:[.12,.05,.32],aim:[.04,-.01,0],fov:31}),radius:.23,mapSize:512,
+}));
+export const checks=rehearse({
+  lengths:{tolerance:1e-6,sample:t=>rig.audit(t)},
+  sockets:{at:[0,.5,1,2],tolerance:1e-5,sample:t=>rig.gpuAudit(t,scene,gpuAt(t))},
+});
+```
+
+- Model in metres or declare `units:"mm"`. Local XY is the drawing plane. +Z is the spindle. `at` positions the local `pivot` in its parent's frame. `axis` and `right` aim +Z and +X. `angle` rotates around `hinge` (default spindle) in radians. These accept seconds callbacks. Use `at:t=>drive.lever("key",t).point` with metre units. `repeat` offsets are local, `radial:true` points +X outward.
+- Pick one shape per node. Use `box:[w,h,d]`, convex CCW `plate:{outline,depth}`, `shaft:[radius,length]` with optional `bore`, `groove:{z,width,depth}`, `teeth` or `knurl`, `turned:[[radius,z],…]`, `bolt:[radius,height]`, `ball:radius`, `mesh:stageMesh`, or empty parents. Children inherit paint. Use `palette:{gold:finish.turned({plane:"xy"})}` and `paint:"gold"`.
+- Anchors are `"part"`, `"part.socket"`, `"part.pivot"`, `["part",x,y,z]`, world XYZ or `t=>[x,y,z]`. Links use `from,to,radius`. Choose rod, bar with `bore` and `normal`, piston with `barrel`, cable with `sag` or fixed `length`, spring with `turns,coil`. Give moving vertical axes a stable transverse reference. Use `socket:false` to supply your own fittings.
+- `rig.pose(t).point(anchor)` uses author units. `rig.audit(t)` measures specified lengths, ranges, piston fit, coil bind and optional `mates:{seat:{a,b,distance}}` in metres. Drive the actual kinematics yourself. The bar follows both endpoints and reports stretch. `rig.gpuAudit` samples actual vertices at film times. For selected GPU triangle tests call `gpuAt(t).clearance(rig.surfaceOf(scene,"bushes"),rig.pose(t).guard(a,b,radius))`. Pass a unique `id` per rig. Motion storage in bytes is `rig.bytes`.
+
+### Many controls, fixed-length arms and shared damping
+
+Export `kit.timeline()` in seconds or `kit.timeline(30)` for the first film sample at or after each event at 30 fps. A press, finger release, fingertip clearance and mechanical rest can occupy four different frames. `rest` is null for a return interrupted by another press or for a latched control that never resets. Check the rendered mechanism when documenting the timing.
+
+See `sw examples show relay.ts`. Import `driveKit` from `scenewright/drivekit`, `buffer` from `scenewright` and `surfaces` from `scenewright/surfaces`.
+
+```ts
+const machine=driveKit({
+  levers:[{name:"one",point:[0,.16,.1],size:[.11,.04,.1],
+    pivot:[0,.14,-.05],angle:18,response:"decay",frequency:2,heldDecay:1,decay:.25}],
+  fingers:[{name:"one",root:[0,.34,-.126],pole:[0,.58,.15],
+    lengths:[.17,.16,.082],pad:.024,radius:.012,hover:.04}],
+  carriage:{position:t=>[.01*t,0,0],axis:[0,1,0],angle:t=>5*t},
+  defaults:{approach:.15,down:.25,hold:.25,lift:.15},
+  presses:[{at:1,lever:"one",offset:[.02,.035]}],
+});
+const review=machine.scan({fps:30,duration:2,substeps:4});
+const scene=surfaces({parts:[machine.surface(buffer,{fps:30,duration:2})]});
+```
+
+* `point` is the rest face center. Local width follows `axis`, depth follows axis × normal. Supply `travel:.035` instead of pivot and angle for linear motion. Press `at` is first touch. Give each stroke its own `finger`, `depth`, timing or face offset. The same finger transfers between keys. Leave time between strokes on one arm.
+* A carriage transforms root, pole, optional idle home and approach direction. Lever targets stay in world space. Use `machine.world(local,t)` or WGSL `driveBasePoint(local,t)` for attached housings. Inspect `machine.finger("one",t).joints` and `.error` for reach. Links never stretch.
+* Travel springs back automatically. Output can follow, latch, toggle or decay. A mechanical `detent:true` holds travel until `resets:[{lever:"one",at:1.8}]`. In a bank, `masters:[{lever:"k2",targets:["k1","k3"],decay:2.6}]` slows damping while k2 is fully down. Retriggers add velocity, and changes of damping preserve resonator displacement and velocity. Use `driveControl(i,t)` for depth, output, held and signed motion in xyzw. Input order gives index i.
+* Check `machine.audit(t,.001)` for 1 mm clearance and `machine.gpuAudit(t,scene,gpuAt(t))` at output frames. Include fixture capsules via `obstacles` and boxes via `keepouts`. GPU checks read pad poles, cap corners and both ends of each link. These are sampled kinematics. Unreachable or conflicting drives need new mounting or timing.
+
+## Group motion
+
+### Upper-body clearance with scenewright/ensemble
+
+```ts
+import {buffer,video} from "scenewright";
+import {formation,fromMask} from "scenewright/formation";
+import {ensemble,ensemblePart} from "scenewright/ensemble";
+import {surfaces} from "scenewright/surfaces";
+const fps=24,duration=2,points=fromMask(["####","####"],1.18);
+const plan=formation({radius:.43,keys:[
+  {points},{points:points.map(([x,z])=>[x,z+1]),time:duration,ordered:true}
+]});
+const clip=ensemble({plan,fps,gesture:({id,t,side})=>({
+  raise:82+56*Math.sin(t*4-id*.5+side*.2)
+})});
+const scene=surfaces({parts:[ensemblePart(plan,clip,buffer)]});
+export default video({fps,duration,size:[640,384]},()=>scene.render({
+  camera:()=>({eye:[0,3.2,7],aim:[0,1,.5],fov:38}),
+  radius:5,center:[0,1,.5],mapSize:512
+}));
+```
+
+Use `ensemblePart` in place of `marchers`. Roots keep their routes. Each arm anticipates close neighbours by lowering the elbow and then reopens over `ease` seconds (default 0.32). Side −1 is left. In degrees, `raise` goes from hanging (0) to sideways (90) to overhead (180), `forward` turns that plane toward the front and `bend` flexes the elbow. Return `fixed:id===plan.id("lead")` for a protected named soloist.
+
+**External paths** can replace `plan` in the solver. Use stable IDs, XYZ metres, seconds and yaw radians (+Z toward +X). For a moving disk of 1,024 people, use a filled 19-cell-radius circle on a 41×41 mask.
+
+```ts
+const points=fromMask(disk,1.16,1024);
+const clip=ensemble({count:points.length,duration:2,fps:24,
+  root:(i,t)=>({position:[points[i][0],0,points[i][1]+1.3*t],yaw:0,height:1.74}),
+  gesture:({id,side,t})=>({raise:85+60*Math.sin(4*t+.59*(id%32)+side*.19),
+    forward:17+15*Math.sin(id),bend:16})});
+```
+
+Measured locally in Node, the 44.08 m wide disk advanced 2.6 m in two seconds. The bake took 1.05 s, adjusted 994 people and cleared all 45,043 flagged part-pair intervals at the default 0.025 m gap. Peak hand speed was 5.67 m/s. For raster paths, multiply centred pixels by metres per pixel. The tested 512 px grid with 16 px steps at 0.0725 m/px spans 35.96 m between outer centres. Save `clip.bake` and reload with `ensemblePlayback` for large shots.
+
+**Custom rigs** can read `clip.arm(id,-1,t)` or add `ensembleData(clip,buffer)` to surfaces parts and use WGSL `chorusArm(i,-1.,t).hand`, `.elbow`, `.shoulder` or `.tuck`. Audit with `correct:false` and inspect `clip.report.witness` or `clip.interval(t)`. Widen spacing or relax fixed arms if correction throws.
+
+Sweeps cover linearly interpolated torso, head, arm and glove capsules between different people. Increase fps for fast curves. Legs, self-contact and exact mesh outlines need separate checks. For props, append stable members to each `clip.members(t)` and run `ensembleSweep(start,end,{from,to,gap})` per interval. Each member has `{id,parts:[{name,a,b,radius}]}` with XYZ endpoints. Omit b for a ball. Unresolved sweeps fail conservatively.
+
+### Choreograph a group (`scenewright/formation`)
+
+Start with `examples/parade.ts`. Give the planner layouts in metres on XZ, with identical headcounts. Match a named lead to specific destinations while the rest take nearby slots. The solver assigns identities, tries simultaneous eased motion, recognizes rotations and resolves conflicts with spatial detours. It rejects impossible spacing, speed deadlines and unresolved routes with witnesses.
+
+```ts
+import {buffer} from "scenewright";
+import {formation,fromMask,alongPath,marchers} from "scenewright/formation";
+import {surfaces} from "scenewright/surfaces";
+const block=fromMask(["####","####","####"],1.45);
+const outline=alongPath([[-3,-3],[3,-3],[3,3],[-3,3]],12,true);
+const plan=formation({radius:.48,speed:1.8,gap:.08,keys:[
+  {points:block,marks:{guide:1},hold:.4},
+  {points:outline,marks:{guide:1},hold:.6}
+]});
+const s=surfaces({parts:[marchers(plan,buffer,{lead:"guide"})]});
+```
+
+- Use `fromMask(rows,spacing,count)` for pixel artwork. Spaces and dots are empty, smaller counts use farthest-point sampling. Use `alongPath(points,count,closed)` for arclength sampling. Close outlines without repeating the first point. Check inner bends and distances between separate strokes.
+- Names map to slot indices in a layout. Declare them on the first key. Unspecified names are free to take other slots until pinned again. To preserve correspondence by slot from the preceding key, set ordered:true. Reorder only when needed. If detours fail, spread marks, release some pins or insert an intermediate layout.
+- Set video duration to plan.duration. Keys may include time (arrival seconds) and hold (seconds after arrival). With automatic timing, speed limits peak travel including detours. With explicit time, omit speed to inspect the required peak or give both for a hard limit. Each key starts and ends at rest. Positions use straight sections on a shared smoothstep clock, so velocity can change direction at internal knots.
+- Use plan.sample("guide",t) for position, direction, speed, cumulative distance and yaw in radians. plan.person("guide") returns stable height, tone, uniform and stride. To use your own hero, use the same plan for their motion. The background figures are instanced, stylized and intended for medium or wide shots. The default coat has a highlighted lead. Custom coat or hat expressions override their respective highlight. Pick a separate shader name per group.
+- Inspect plan.report for peak speed, fastest ID, minimum centre distance, closest pair, time and clearance after subtracting two radii. The swept minimum is analytic over every time interval for horizontal discs. Clothing, limbs, props and other groups can extend outside them. Check rendered geometry separately. `plantedFoot(plan,id,t,-1)` returns the left ankle's ground anchor plus swing lift, yaw and planted state. See parade.ts for a GPU sole check and boot-intersection test.
+- For large groups and expensive named crossings, precompute `JSON.stringify(plan.bake)` in Node 22 via `node --experimental-strip-types bake.ts` using the relative source import ending in .ts. Reload in a film with `formationPlayback(JSON.parse(readText("./plan.json")))`. The bake stores named IDs, trajectories and reports. Recompute it after any change. The GPU uses one route record per person per waypoint, independent of film duration.
+- To substitute a detailed actor, use `const background=marchers(plan,buffer,{omit:["guide"]})`. Render this part alongside your own actor at `plan.sample("guide",t).position`. Use `background.copy(id)` for the compacted coat/head patch copy, twice that index plus 0 or 1 for a paired limb or boot. All plan IDs and shader route functions keep the original identities, including omitted figures.
+
+## Transfer and impact
+
+### Pour between moving vessels
+
+Start with `sw examples show decant.ts`. Import `liquid, fillLevel, pourAngle` from `scenewright/liquid`, `buffer` from `scenewright`, and `surfaces` from `scenewright/surfaces`. Model in metres, seconds, degrees and millilitres. `bottom` is the interior floor center. Alternatively hold the pouring rim at `lip`. Tilt toward +X and rotate heading toward +Z. Use smooth poses and a physics rate divisible by film fps.
+
+```ts
+const flow=liquid({duration:4,rate:180,vessels:{
+  jug:{radius:.038,height:.095,ml:320,slosh:.35,
+    pose:t=>({lip:[-.02,.236,0],tilt:12+62*(ease((t-.3)/2)-ease((t-2.5)/1.2))})},
+  bowl:{radius:.074,height:.052,ml:160,pose:{bottom:[.048,.003,0]},wall:.003,
+    float:{radius:.013,relativeDensity:.62,offset:[-.036,-.012]}}
+}});
+const pour=flow.part(buffer,{fps:30,color:"#efae49"});
+const scene=surfaces({parts:[pour]});
+```
+
+Here `ease` is clamped smoothstep as in decant.ts. `scene.render` supplies lighting and camera. `pour.world("jug",[0,.059,-.048])` returns a WGSL world position for a local attachment. Read `scene.point(t,"pour_jug_surface",0,.5)` during overflow to compare the GPU lip with `flow.at(t).cups.jug.lip`. Use `shell:false` to supply custom vessels matching the bores.
+
+- For a precise dose set slosh to 0 and peak tilt to `pourAngle({radius:.038,height:.095},85)` to leave 85 ml without a float. `fillLevel(vessel,t)` gives static capacity, level along up from bottom, overflow and displaced ml.
+- `flow.catchment("jug",.055)` predicts center, required radius and first/last arrival at a horizontal rim Y, ignoring obstacles. Place a receiver there with spare margin. Here 58.1 mm suffices before margin. For moving receivers recheck `flow.transfer("jug","bowl")` for minimumMargin, deposited ml and firstProblem. The example deposits about 262.49 ml and finishes at 422.49 ml.
+- Inspect `flow.audit()` over all physics steps for maxError in ml, floorClearance, blocked, spilled and remainingAirborne. `flow.events` records emit, enter, deposit, wall and floor. A full receiver can overflow again. Increase rate and compare results near the rim.
+
+This reduced model clips a plane against each cylinder and emits excess from the lowest lip. It approximates launch speed, one slosh mode, guided spherical flotation, ballistic jet width and pooled spills. The surface is glossy and opaque. Rim strikes count as blocked volume and stop there. Wall and float splashes, stream self-contact and arbitrary obstacles are unsolved. Keep the pour clear of these and use `sw verify` plus a sheet covering launch and cutoff.
+
+### Solid masonry, arches and impact chains
+
+Use `masonry:{}` for solid convex blocks, standing supports, cascades and piles. Pieces translate in XYZ with fixed orientation. Omit it for faster spinning fragments with floor contact only. See `examples/arcade.ts` for the linked arch and independently struck deck.
+
+```ts
+import {fracture,sectors} from "scenewright/fracture";
+const fall=fracture({fps:30,duration:4,masonry:{friction:.21},restitution:.18,panels:[
+  {name:"vault",center:[0,.92,0],size:[2,2,.26],...sectors(13,{inner:.66,end:Math.PI}),
+   joint:.075,support:b=>b.uv[0]<.105||b.uv[0]>.895,wave:1.65,strength:.65,decay:.66,transfer:.96},
+  {name:"deck",center:[0,.54,-.4],size:[1.30,.11,1.13],cells:[11,1],jitter:0,joint:.03,
+   support:["left","right"],strength:1.05,decay:.26,wave:1.2,transfer:.19},
+],drivers:[{name:"ram",radius:.108,path:[[0,[0,1.86,1.35]],[.5,[0,1.78,.238]],[2.5,[0,5.6,3.1]]]}]});
+```
+
+- Render `surfaces({parts:[fall.surface(buffer)]})`. Import `buffer` from `scenewright`. Add your own floor patch at `floor` (default Y=0). `face`, `edge` and driver `paint` accept procedural finishes.
+- `...sectors(24,{rings:2,inner:.3})` fits an annulus in panel bounds. Angles are radians. `...tiles([[[0,0],[1,0],[0,1]],[[1,0],[1,1],[0,1]]])` makes arbitrary convex counterclockwise UV outlines. Shared edges, including partial brick joints, carry support. `joint` shrinks blocks by a fraction after bonding. `normal` and `right` orient each assembly. Use one tile for a rigid unit.
+- `links:[{from:["pier",.5,.9],to:["vault",.09,.55]}]` carries support across panels. Pick UVs inside solid material. Set `support:[]` on hanging panels. Link `gain` defaults to zero, so failure crosses a gap only via lost support or a measured impact. Set positive gain for transmitted damage.
+- `strength` is an effective closing speed in m/s. `density` scales mass. `wave` and `decay` control crack travel and attenuation. `fall.events` records each cause, `fall.impacts` records significant block collisions and `fall.emissions({minimum:1,count:6})` seeds chips at real contacts. Drivers follow prescribed paths and interact with attached blocks only.
+- In `rehearse`, sample `fall.penetration(t)` for solid overlap, `fall.audit(t)` for contact witnesses and support, `fall.clearance(t)` for driver overlap with surviving blocks, `fall.gpuAudit(t,scene,gpuAt(t))` for rendered motion and `fall.settling(t,.3)` for maximum movement over a final hold. Start with .0001 m tolerance for masonry overlap. Increase `substeps` and `masonry.iterations` for demanding stacks. Prefer tens of active blocks and test the cost with `sw check`. This constrained solver omits toppling, rotational inertia, bending and static load limits.
+
+### Brittle panels, connected supports and debris
+
+Use `sw examples show mosaic.ts` for contact-driven failure with a second shelf below. Import `fracture` from `scenewright/fracture`, `buffer` from `scenewright` and `surfaces` from `scenewright/surfaces`.
+
+```ts
+const job=fracture({fps:30,duration:4,panels:[
+  {name:"plate",center:[0,1,0],size:[1,.5,.04],cells:[5,1],
+    jitter:0,wave:2,strength:.5,decay:2,support:["bottom"]}],
+  drivers:[{name:"sphere",radius:.08,path:[[0,[0,1,1.1]],[1,[0,1,-.9]]]}]});
+const scene=surfaces({parts:[job.surface(buffer)]});
+```
+
+The sphere first touches at .5 s. Cracks reach the next neighbors at .6 s. Panels are solid Voronoi prisms in local XY. Set `normal:[0,1,0]` for a shelf, `jitter:.84` for irregular facets. Give `support` border names or a predicate on fragments. A `links` entry such as `{from:["plate",.5,.5],to:["shelf",.5,.5],gain:.75}` connects two normalized panel locations and transmits support and attenuated damage. Initial islands must have a path to an anchor. `strength` is effective normal impact speed, `wave` is propagation speed in m/s, `decay` is attenuation length in metres. Try `face:{color:"glaze(p,shard_plateId(i))"}` with a WGSL function taking rest-world position and fragment id.
+
+Use `job.events` for contact, crack, unsupported, bounce and rest times, `job.status(t,"plate")` for surviving counts, and `job.emissions({kind:"contact",count:3})` for particle seeds at measured contacts. Check `job.audit(t)`, `job.clearance(t)` and `job.gpuAudit(t,scene,gpuAt(t))` with rehearse. The GPU check reads one front corner on every piece. A prescribed driver follows its keys even on a weak hit, so key a rebound for a surviving panel. Secondary damage uses detached vertex sweeps through other intact panel faces. Floor response is sampled and damped. No fragment-to-fragment collision, stacking or two-way impulse solver.
+
+## Light transport
+
+### Aim light, glass, mirrors and projected shadows
+
+Start with `sw examples show caustic.ts`. Import `optics, bendingPrism, mirrorNormal, beamFocus` from `scenewright/optics`. Supply a static scene or a function of seconds. Dimensions are metres, wavelength nm, colors linear RGB triples. The bench draws its own HDR image. Inside video use `finishFilm(bench.render({buffer,image,videoInfo},{camera:lens.at,haze:2,gain:24,samples:2}))` with the runtime functions from `scenewright` and `finishFilm, cameraPath` from `scenewright/cinema`.
+
+```ts
+const prism=bendingPrism({from:[-.7,0,0],entry:[-.12,0,0],out:[1,0,.7],
+  travel:.19,depth:.25,glass:{index:1.68,abbe:20}});
+const bench=optics({items:{
+  wedge:prism.item,
+  target:{kind:"plate",center:[.75,0,.55],size:[1,1],normal:[-1,0,0]}
+},beams:{line:{from:[-.7,0,0],toward:[-.12,0,0],nm:[420,550,665]}}});
+const b=bench.at(0);
+const spots=b.footprint("target","line");
+const adjusted=b.aim("target",{from:[-.7,0,0],toward:[-.12,0,0]},[.025,.012]);
+```
+
+- Build from the desired path. `out` is a direction. The reference 550 nm ray leaves at `prism.exit`. A mirror plate with `normal:mirrorNormal(prism.exit,pivot,target)` and `material:"mirror"` steers it through pivot to target. Put pivot on the outgoing ray. To steer through an existing setup use `adjusted.toward` as the new aim. Start close enough to cross the correct faces.
+- `spots.hits` gives actual world endpoints, wavelengths, power and plate-local xy in metres from center. Check expected hit count as well as margin. Rehearse the target error over time. Inspect `b.paths.line.segments` and its sibling `tally` to find missed optics, internal reflection and cutoff. `b.probe(beam)` traces a trial. Use `samples:48,radius:.015` on a beam for a disk bundle, then `beamFocus(b.segments.filter(s=>s.action==="escape"))` on one exiting bundle to measure focus and RMS miss.
+- For direct projection set `lamp:{at:[0,0,1],intensity:1}`. `b.project("screen",lamp.at,marker)` returns the world hit, xy, margin and blocker. `b.aperture("screen",[0,0],.08,.35)` creates a stop 35% from lamp to receiver. Add it to scene items to project an 8 cm radius spot. `b.shadow("screen",xy)` returns direct irradiance and visibility. Add `disk:{radius:.07,normal:[0,-1,0],samples:12}` to the lamp for a sampled penumbra.
+- Use distinct, non-overlapping solids in air. Glass needs a closed box, sphere, lens or prism. `split:.002` in the second argument to optics enables optional Fresnel branches above that power. Default rays follow transmission and total internal reflection. The lamp treats glass as a straight-path blocker. Use beams for refracted illumination. The camera uses glass at 550 nm, approximate studio highlights and illustrative spectral colors. Beam thickness and haze are display controls. Sample more bundle rays to resolve partial blocking. Rendering cost grows with segments per frame.
+
+### One sculpture, several point-light shadows or perspective profiles
+
+See `sw examples show atrium.ts`. Import `casting` from `scenewright/casting`, `buffer` from `scenewright` and `surfaces` from `scenewright/surfaces`.
+
+```ts
+const job=casting({center:[0,0,0],size:[1.5,1.5,1.5],cells:32,views:[
+  {name:"front",source:[0,0,3],center:[0,0,-1.3],size:[2,2],target:(x,y)=>x*x+y*y<.8**2},
+  {name:"side",source:[3,0,0],center:[-1.3,0,0],size:[2,2],target:(x,y)=>Math.abs(x)<.59&&Math.abs(y)<.8},
+]});
+const report=job.report([192,192]);
+const art=job.surface(buffer,{receivers:{front:{},side:{color:"#b8d6f5"}}});
+const scene=surfaces({parts:[art]});
+```
+
+Each target receives normalized plane coordinates −1 to +1, +Y up. Use predicates or `outline(outer,hole,...)`. Give the plane an explicit `normal` toward the source and `up` for oblique walls. For perspective use `{name,target,...cameraReceiver(view,aspect,far)}` with the far plane behind the object. Omit camera views from `receivers`.
+
+Inspect `report.views` for intersection-over-union, miss/spill pixel counts and sampled conflicts. `diff` is top-down, −1 missing and +1 excess. Try `job.explain(name,x,y)` for a ray's limiting view. Match the heights of orthogonal targets. Increase cells for thin regions. Use `fillet` in metres, `relax` iterations for rounded forms and an optional positive-inside `stock(x,y,z)` to sculpt the hull. `connect:"bridge"` introduces struts between islands, so measure the resulting spill. Check `report.audit.closed`, `shells` and `job.cores(insetMetres)` for thin necks. These sampled checks do not certify printability.
+
+The CPU rasterizes `job.mesh` triangles. GPU receiver lighting independently traces finite segments against a static triangle BVH. Each receiver gets its own beam. Give a receiver `power`, WGSL `position` and optional `occluders:[{a,b,radius}]` for moving capsules. Other scene geometry does not participate automatically. `projectMesh(job.mesh,view,[w,h],{source,occluders})` moves the source while keeping the plane fixed. `shadowPart(buffer,mesh,{walls})` works on any indexed sculpture without targets. The GPU helpers `castVisibility(a,b)` and `castCapsule(a,b,p,q,r)` return 1 for clear segments.
+
+## Film motion checks
+
+Choose the contact, interaction or transformation most likely to fail. Keep that action in a short study with the same clock, geometry and camera as the final film. Use a full-motion check before paying for a long render. The installed CLI embeds complete examples and can verify them without a GPU.
+
+```sh
+sw examples search "grip moving surface" --json
+sw examples show hold.ts > study.ts  # use a new file
+sw verify study.ts --json
+sw doc scenewright/rehearse MotionRule
+```
+
+If those examples are absent, use the older scene verification route below. On the current build, copy the closest study. Use `sw examples show strand.ts` for cords, `fold.ts` for sheets and `carve.ts` for stock removal. Start by deliberately breaking the sample as described at the top of each file. Confirm the failure has the expected cause. Keep the final rules in the film.
+
+```ts
+import { rehearse, frameError } from "scenewright/rehearse";
+import { contactError } from "scenewright/contact";
+// s is the studio used for the video. The two offsets name the real mating surfaces.
+export const checks = rehearse({
+  "pad stays on rail": {
+    during: [.25, .75], tolerance: .001,
+    sample: t => contactError(s.pointAt("pad", t, [0,-.04,0]), s.pointAt("rail", t, [0,.05,0])),
+    hint: "Recompute the pad position after applying the wrist rotation."
+  },
+  "contact stays in frame": {
+    during: [.25, .75], unit: "px", tolerance: 0,
+    sample: t => frameError(s.screenAt("pad",t,[0,-.04,0]), [320,180], 12)
+  }
+}, { substeps: 2 });
+```
+
+Use a named `checks` export alongside the usual default video. The callback runs only for `sw verify`. A CPU-only study can omit the default export and supply `{fps:30,duration:1}` as the second argument to `rehearse`. Its output has no image to inspect. Move the checks back into the film and remove the study clock before delivery.
+
+- A rule returns a finite nonnegative error or `{error, detail}`. A value over `tolerance` fails. Units default to metres. Use `null` for unavailable data. Missing, throwing or nonfinite measurements cannot pass. Report the affected window and the missing input.
+- The default window spans output frame zero through the final output frame. Times are seconds. A `during` window includes both endpoints and intermediate points on the film grid. `substeps` from 1 to 64 increase sampling density. Use `intervals:true` for a sweep with `sample:(t,previous)=>...`. It starts at the first interval end. A zero-duration sweep has no evidence.
+- Inspect `firstFailure` and `results[].worst`, `episodes`, `missing`, `unknown` and `nativePaths`. The source site points to the declaration. Times are authoritative for subframes. The frame field names the nearest frame. `untested` means no valid samples. `inconclusive` means incomplete evidence. A confirmed violation is `failed`, even if another measurement was unavailable. Only complete passing runs exit zero.
+- Use `sw verify film.ts --json --save-contract required.json` once before editing. It creates a new file even on a measured violation. Use `sw verify film.ts --json --contract required.json` thereafter. This detects deleted checks and changes to the clock, size, substeps, windows, units, tolerances, interval mode or measured native paths. New checks are allowed. Review the sample code too because a contract cannot validate its semantics.
+- `s.pointAt` evaluates an object frame in world metres through the native hierarchy, constraints and resolved physics. Build the studio once. It does not follow a deformed vertex, instance or shader. `s.screenAt` uses the default shot and returns top-left pixel coordinates and signed camera depth in metres before lens and compositing effects. Match the video size in `frameError`. Check occlusion visually.
+- For procedural animation, evaluate the same baked samples that feed the draw call. Key poses alone miss interpolation faults. For a custom shader, report which paths remain opaque. `sw check` tests the graph and sample images. `sw critique` checks visual changes. Neither runs your motion rules. For TypeScript films, follow `motion.command` in the check report to run them separately.
+
+### Choose a repair
+
+| Failure | Action and limits |
+|---|---|
+| Sliding or hovering patch | Use `pinPoint` on a local pad or sole, including its rotation, and move the target with its support. Use `reach` for two rigid links with a bend pole. Measure `contactError` after clamping and baking. Report unreachable targets. Joint limits and body collisions need separate checks. |
+| Rope shrinks between keys | Use `strandPose(a,b,u)` and bake at playback rate. For two held ends pass `{pinEnd:true}`. Infeasible pinning throws. Test `lengthError`, `strandClearance` for capsule overlap and `strandCrossing` for linear segment sweeps. The arriving interval owns a hit exactly on a sample boundary. This proves contact even if the motion then reverses. Check the initial pose separately. These tests do not solve friction, tangencies or knot stability. |
+| Sheet keeps area but passes through itself | Run `sheetPiercing(vertices,faces)` on each evaluated pose. It catches proper edge-through-face intersections of disjoint indexed triangles. Coplanar folds, adjacent faces and motion between poses need other evidence. |
+| Parts of a cut appear before the cutter | `carve` sweeps a vertical ball-end cutter along timed linear moves. Use `job.bake` as a small native mesh and `job.audit` on successive frames to flag regrowth or excessive removal. This height field cannot make undercuts, holes or tilted cuts. Audit does not prove all intended material was removed. Check the first pose and final silhouette separately. |
 
 ### Fast feedback for agents
 

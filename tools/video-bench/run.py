@@ -20,6 +20,42 @@ MODEL = "gpt-6.3-astra"
 BASE_IMAGE = "blaxel/node-slim:latest"
 NEW_EXAMPLES = (
     "examples/author.ts",
+    "examples/weave.ts",
+    "examples/probe.ts",
+    "examples/gesture.ts",
+    "examples/cord.ts",
+    "examples/cinch.ts",
+    "examples/pleat.ts",
+    "examples/turning.ts",
+    "examples/relief.ts",
+    "examples/sitter.ts",
+    "examples/relations.ts",
+    "examples/parade.ts",
+    "examples/decant.ts",
+    "examples/mosaic.ts",
+    "examples/caustic.ts",
+    "examples/studio-step.ts",
+    "examples/atrium.ts",
+    "examples/banner.ts",
+    "examples/flex.ts",
+    "examples/stride.ts",
+    "examples/thread.ts",
+    "examples/relay.ts",
+    "examples/flock.ts",
+    "examples/atelier.ts",
+    "examples/cape.ts",
+    "examples/handle.ts",
+    "examples/reeve.ts",
+    "examples/parcel.ts",
+    "examples/arcade.ts",
+    "examples/crank.ts",
+    "examples/swatch.ts",
+    "examples/hem.ts",
+    "examples/buoy.ts",
+    "examples/hold.ts",
+    "examples/strand.ts",
+    "examples/fold.ts",
+    "examples/carve.ts",
     "examples/scenes/mechanism.ops.ts",
     "examples/scenes/direct.json",
     "examples/scenes/rig.ops.json",
@@ -396,12 +432,21 @@ async def run_one(S, path, row, prompt):
             print(json.dumps(row), flush=True)
 
 
-def prompts():
-    return {
-        int(block[:2]): block.split("\n", 1)[1].strip()
-        for block in (HERE / "prompts.md").read_text().split("## ")
-        if block.strip()
-    }
+def prompt_entries(filename=None):
+    result = {}
+    for name in [filename] if filename else ["prompts.md", "challenges.md"]:
+        for block in (HERE / name).read_text().split("## ")[1:]:
+            heading, body = block.strip().split("\n", 1)
+            number, title = heading.split(" ", 1)
+            i = int(number)
+            if i in result:
+                raise ValueError(f"Duplicate prompt {i}")
+            result[i] = (title, body.strip())
+    return result
+
+
+def prompts(filename=None):
+    return {i: body for i, (_, body) in prompt_entries(filename).items()}
 
 
 def summary(folder):
@@ -416,13 +461,14 @@ def summary(folder):
 
 
 async def main():
+    bodies = prompts()
     parser = argparse.ArgumentParser(
         description="Preview by default. --run starts paid Blaxel and OpenAI jobs."
     )
     parser.add_argument("--run", action="store_true")
     parser.add_argument("--tools", choices=TOOLS, nargs="+", default=TOOLS)
     parser.add_argument(
-        "--prompts", choices=range(1, 11), type=int, nargs="+", default=range(1, 11)
+        "--prompts", choices=sorted(bodies), type=int, nargs="+", default=sorted(bodies)
     )
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument(
@@ -451,7 +497,6 @@ async def main():
             )
         except ValueError as e:
             parser.error(str(e))
-    bodies = prompts()
     plan = {}
     for i in args.prompts:
         for tool in args.tools:

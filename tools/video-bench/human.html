@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Blind screening</title>
+<style>
+:root{color-scheme:dark;--bg:#111315;--ink:#f6f6f3;--muted:#afb7c0;--line:#343a3e;--mint:#aff4cd}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+header{border-bottom:1px solid var(--line)}
+nav,main,footer,#error{width:min(1010px,93vw);margin:auto}
+nav,footer,.bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+nav{padding:15px 0;font-size:18px;letter-spacing:-.4px}
+nav b{display:flex;gap:9px;align-items:center}
+svg{color:var(--mint);width:26px}
+button{color:inherit;border:1px solid #444b50;border-radius:9px;font:inherit;font-size:15px;font-weight:550;background:#22262a;cursor:pointer;min-height:42px;padding:8px 16px}
+button:hover{background:#363c42}button:focus-visible,summary:focus-visible{outline:2px solid var(--mint);outline-offset:3px}
+button:disabled{pointer-events:none;opacity:.55}
+.primary{background:var(--mint);border-color:var(--mint);color:#10281c}
+.primary:hover{background:#cbffe0}
+.quiet{background:none;border:0;color:var(--muted);font-size:14px;padding:6px}
+.quiet:hover{color:white}
+main{display:grid;grid-template-columns:1fr 1fr;gap:clamp(20px,4vw,64px);align-items:center;padding:28px 0}
+.label,time{font:12px/1.4 ui-monospace,monospace;letter-spacing:.05em;text-transform:uppercase}
+.label{color:var(--mint)}
+h1,h2{letter-spacing:-.04em;line-height:1.15;margin:12px 0}
+h1{font-size:clamp(28px,3.4vw,42px)}
+h2{font-size:clamp(22px,2.4vw,29px)}
+p{margin:10px 0;color:var(--muted)}
+summary{cursor:pointer;font-weight:600}
+details{margin:24px 0;padding:15px 0;border-block:1px solid var(--line)}
+#brief{white-space:pre-line;font-size:15px;max-height:clamp(156px,37vh,480px);overflow:auto;padding-right:10px;color:#dadee2}
+#stage{background:#070809;border-radius:16px;border:1px solid var(--line);overflow:hidden;min-width:0}
+#screen{height:min(68vh,760px);position:relative;display:grid;place-items:center}
+video{width:100%;height:100%;position:absolute;object-fit:contain}
+.bar{background:#1c2023;padding:12px 16px}
+progress{width:100%;accent-color:var(--mint);height:5px;display:block;border:0}
+progress::-webkit-progress-value{background:var(--mint)}progress::-webkit-progress-bar{background:#364047}
+#placeholder{font-size:clamp(56px,11vw,108px);color:var(--mint);font-weight:600;letter-spacing:-.07em}
+#answer,#finished{border-radius:16px;background:#1b1f22;border:1px solid var(--line);padding:clamp(18px,3vw,36px)}
+#actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:20px}
+#actions button{flex:auto}
+#finished{grid-column:1/-1;text-align:center;padding:64px 12px}
+footer{border-top:1px solid var(--line);padding:12px 0 24px;color:var(--muted);font-size:13px}
+#error{padding:18px 0;color:#ffbc87}
+@media(max-width:760px){
+nav{padding:9px 0;font-size:16px}main{grid-template-columns:100%;gap:12px;padding:14px 0}
+details{margin:12px 0 0;padding:10px 0}#screen{height:min(55svh,155vw)}h1{font-size:24px;margin:6px 0}p{font-size:14px}.bar{padding:8px 10px}
+body.watching #intro,body.watching h1{display:none}
+}
+</style>
+</head>
+<body>
+<header><nav><b><svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="4" width="24" height="20" rx="5"/><path d="M10 9v10l9-5z"/></svg>Blind screening</b><button id="reset" class="quiet">New participant</button></nav></header>
+<p id="error" role="alert" hidden></p>
+<main>
+<section id="info" hidden>
+<div class="label" id="index"></div>
+<h1 id="title"></h1>
+<p id="intro"></p>
+<details id="details" open><summary>Creative brief</summary><p id="brief" tabindex="0"></p></details>
+</section>
+<section id="stage" hidden aria-label="Screening">
+<div id="screen"><span id="placeholder"></span><video muted playsinline preload="auto" disablepictureinpicture hidden></video></div>
+<progress max="1" value="0" aria-label="Playback progress"></progress>
+<div class="bar"><div><div class="label" id="clip" aria-live="polite"></div><time></time></div><button id="play" class="primary">Play</button></div>
+</section>
+<section id="answer" hidden aria-live="polite">
+<div id="step" class="label"></div><h2 id="question"></h2><p id="tip"></p><div id="actions"></div>
+</section>
+<section id="finished" hidden><div class="label">Screening complete</div><h1>Thank you for watching.</h1><p>Your responses are saved on this device. You can close this window.</p></section>
+</main>
+<footer><span>Anonymous · Saved locally · Resume in this browser</span><button class="quiet" id="skip" hidden>Skip this pair</button></footer>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), video=document.querySelector('video');
+const setText=(id,value)=>{$(id).textContent=value};
+const storage='blind-review-v1';
+let state={}, busy=false, pass=1, key, watched=false;
+function problem(msg){setText('error',msg);$('error').hidden=false}
+function fresh(){return Array.from(crypto.getRandomValues(new Uint8Array(24)),n=>n.toString(16).padStart(2,'0')).join('')}
+async function request(action,args={}){
+  if(busy)return;
+  busy=true;
+  document.querySelectorAll('button').forEach(b=>b.disabled=true);
+  let auto=false;
+  try{
+    const response=await fetch('/study',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,key,token:state.token,...args})});
+    if(!response.ok)throw new Error();
+    state=await response.json();
+    auto=action==='seen' && state.stage==='B';
+    render(auto);
+  }catch{
+    video.pause();
+    problem('Could not confirm the current step. Reload this page to resume from the last saved step.');
+    return;
+  }
+  busy=false;
+  document.querySelectorAll('button').forEach(b=>b.disabled=false);
+  if(auto && !document.hidden)play();
+}
+function button(text,act){
+  const b=document.createElement('button');
+  b.textContent=text;b.onclick=act;$('actions').append(b);
+}
+function render(auto){
+  const s=state.stage, playing=s==='A'||s==='B', done=s==='done';
+  video.pause();video.removeAttribute('src');video.load();video.hidden=true;
+  document.body.classList.remove('watching');
+  $('error').hidden=true;$('info').hidden=done;$('stage').hidden=!playing;
+  $('answer').hidden=playing||done;$('finished').hidden=!done;
+  $('skip').hidden=done||s==='reason';
+  if(done)return;
+  setText('index','Brief '+state.current+' of '+state.total);
+  setText('title',state.title);setText('brief',state.brief);
+  setText('intro',playing?'Watch both silent videos at normal speed. '+(state.plays===2?'Each loop plays twice. ':'')+'Then choose the version you would publish.':'');
+  $('details').open=playing && !auto;
+  if(playing){
+    watched=false;pass=1;$('placeholder').hidden=false;
+    video.muted=true;video.playbackRate=1;video.src=state.src;
+    setText('placeholder',s);setText('play','Watch '+s);
+    update();
+  }else{
+    $('actions').replaceChildren();
+    if(s==='vote'){
+      setText('step','First impression');
+      setText('question','If you commissioned this video, which version would you publish as-is?');
+      setText('tip','Choose a tie if you have no meaningful preference. Your choice is final.');
+      for(const [id,label] of [['A','Video A'],['tie','Tie'],['B','Video B']])button(label,()=>request('vote',{choice:id}));
+    }else{
+      setText('step','Choice saved');
+      setText('question','What mattered most?');
+      setText('tip','Optional. Pick one to continue.');
+      for(const tag of state.tags)button(tag,()=>request('next',{reason:tag}));
+      button('Continue without a reason',()=>request('next'));
+    }
+  }
+}
+function update(){
+  const d=Number.isFinite(video.duration)?video.duration:0;
+  const t=video.currentTime;
+  document.querySelector('progress').value=(pass-1+(d?t/d:0))/state.plays;
+  document.querySelector('time').textContent=t.toFixed(1)+'s / '+(d?d.toFixed(1):'–')+'s';
+  setText('clip','Video '+state.stage+(state.plays===2?' · Loop '+pass+'/2':''));
+}
+async function play(){
+  if(busy||$('stage').hidden)return;
+  if(!video.paused){video.pause();return}
+  video.hidden=false;
+  $('placeholder').hidden=true;
+  document.body.classList.add('watching');$('details').open=false;
+  $('stage').scrollIntoView({block:'nearest'});
+  try{await video.play()}catch{problem('Unable to start playback. Try again or skip this pair.')}
+}
+video.onplaying=()=>{watched=true;setText('play','Pause')};
+video.onpause=()=>{if(watched)setText('play','Resume')};
+video.onratechange=()=>{if(video.playbackRate!==1)video.playbackRate=1};
+video.ontimeupdate=video.onloadedmetadata=update;
+video.onerror=()=>{if(video.hasAttribute('src'))problem('Playback failed. Skip this pair or reload to retry.')};
+video.onended=()=>{
+  if(!watched||busy)return;
+  if(pass<state.plays){pass++;video.currentTime=0;if(!document.hidden)play();return}
+  request('seen',{clip:state.stage});
+};
+$('play').onclick=play;
+$('skip').onclick=()=>{video.pause();request('vote',{choice:'skip'})};
+$('reset').onclick=()=>{
+  video.pause();
+  if(state.stage==='done'||confirm('Start a different participant? Your submitted votes stay saved, but this browser will leave the current session.')){
+    localStorage.removeItem(storage);location.reload();
+  }
+};
+document.addEventListener('visibilitychange',()=>{if(document.hidden)video.pause()});
+$('details').addEventListener('toggle',()=>{if($('details').open)video.pause()});
+document.addEventListener('keydown',e=>{
+  if(e.code==='Space'&&!e.repeat&&!$('stage').hidden&&!e.target.closest('button,summary')){
+    e.preventDefault();play();
+  }
+});
+try{
+  key=localStorage.getItem(storage)||fresh();localStorage.setItem(storage,key);
+  request('resume');
+}catch{problem('Enable local storage to resume this anonymous screening.')}
+</script>
+</body>
+</html>

@@ -45,9 +45,12 @@ mod scene_cmd;
 mod objective;
 mod direct_cmd;
 mod motion;
+mod rehearsal;
 mod checkpoint;
 mod critique;
 mod examples;
+mod guide;
+mod assets;
 mod image_error;
 mod exr;
 mod query;
@@ -275,10 +278,27 @@ enum Cmd {
         file:PathBuf,
         path:Option<String>,
     },
-    /// Measure timed spatial, motion, framing and image constraints. Exit nonzero on violations.
+    /// Evaluate console.log and export const study = (t:number) => ({...}) without rendering.
+    Study {
+        file: PathBuf,
+        /// Sample times in seconds. Order and repetitions are preserved.
+        #[arg(long, value_delimiter=',', default_value="0", allow_negative_numbers=true)]
+        at: Vec<f64>,
+        /// Emit compact JSON including logs. Diagnostics always go to stderr.
+        #[arg(long)] json: bool,
+        /// Save the samples and logs as .json to load with JSON.parse(readText(path)).
+        #[arg(short,long)] out: Option<PathBuf>,
+    },
+    /// Verify a film's exported checks, or pass -f / --contacts for a scene.
     Verify {
         file: PathBuf,
-        #[arg(short='f',long,required_unless_present="contacts")] spec: Option<PathBuf>,
+        #[arg(short='f',long)] spec: Option<PathBuf>,
+        /// Structured film results, even on a failed check. Scene reports are always JSON.
+        #[arg(long)] json: bool,
+        /// Save film requirements to a new file before editing.
+        #[arg(long,conflicts_with_all=["spec","contacts","contract"])] save_contract: Option<PathBuf>,
+        /// Fail if a saved check, window, tolerance, native path set or clock changed.
+        #[arg(long,conflicts_with_all=["spec","contacts"])] contract: Option<PathBuf>,
         /// Measure all scheduled rigid box contacts as JSON.
         #[arg(long,conflicts_with="spec")] contacts: bool,
     },
@@ -613,6 +633,23 @@ enum Cmd {
         /// Print the complete editable WGSL draw kernel.
         #[arg(long, conflicts_with = "json")]
         source: bool,
+    },
+    /// Search, preview, import, rig, retarget or verify portable asset packages.
+    #[command(disable_help_flag = true)]
+    Assets {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Read one relevant section of the built-in agent guide. Try sw guide grip or sw guide --list.
+    Guide {
+        /// A module, method, quoted heading or keywords. All words must occur.
+        words: Vec<String>,
+        /// Only show the matching section titles.
+        #[arg(long)]
+        list: bool,
+        /// Return matching titles and the selected section as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Print a module's exported functions and types with their documentation:
     /// `sw doc scenewright/stage`, `sw doc scenewright/std over`, `sw doc packages/cloth`
@@ -1630,7 +1667,7 @@ fn type_check(script: &Path) -> Result<Option<(bool, String, f64)>> {
                 }))
                 .collect::<serde_json::Map<_, _>>(),
         },
-        "files": [script],
+        "files": [script,lib.join("scenewright/index.ts")],
     });
     let config_path = dir.join("tsconfig.json");
     std::fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
@@ -1875,6 +1912,17 @@ fn check(common: &Common, no_types: bool, strict: bool, report: &mut check_repor
             .context("checking a complete build against an empty scene. For a partial batch use sw do FILE --dry-run -f BATCH")?;
         progress!("program   ok — {} operations, {} resolved objects. Use sw check on the saved scene to check rendering.", batch.len(), built.scene.objects.len());
         return Ok(());
+    }
+
+    if common.scene.is_none() && common.script.extension().is_some_and(|e| e == "ts") {
+        // Checking sample images cannot validate continuous motion. Make this visible
+        // even on a machine with no GPU, where the author can still run verify.
+        report.motion = Some(serde_json::json!({
+            "status": "notRun",
+            "command": ["sw", "verify", common.script, "--json"],
+            "hint": "Verify your own animated film. For GPU buffers use gpuAt(t) from scenewright/rehearse (sw examples show probe.ts). For CPU geometry use sw examples show hold.ts."
+        }));
+        progress!("motion    motion checks available with sw verify {:?} --json", common.script);
     }
 
     report.phase = "device";
@@ -2526,8 +2574,24 @@ fn main() -> ExitCode {
         Cmd::Preview { common, options } => critique::run(common, options, true),
         Cmd::Critique { common, options } => critique::run(common, options, false),
         Cmd::Direct { options } => direct_cmd::run(options),
+        Cmd::Study { file, at, json, out } => (|| -> Result<()> {
+            let report = scenewright::script::run_study(file, at)?;
+            if let Some(path) = out {
+                anyhow::ensure!(path.extension().is_some_and(|e| e == "json"), "use -o samples.json");
+                std::fs::write(path,serde_json::to_vec(&report)?)?;
+            }
+            if *json {
+                println!("{}", report);
+            } else if out.is_none() {
+                println!("{}", serde_json::to_string_pretty(&report["samples"])?);
+            }
+            Ok(())
+        })(),
         Cmd::Verify{file,spec:Some(spec),..} => objective::run(file,spec,false,None),
-        Cmd::Verify{file,..} => motion::verify(file),
+        Cmd::Verify{file,contacts:true,..} => motion::verify(file),
+        Cmd::Verify{file,json,save_contract,contract,..} if file.extension().is_some_and(|e|e=="ts") =>
+            rehearsal::run(file,*json,save_contract.as_deref(),contract.as_deref()),
+        Cmd::Verify{..} => Err(anyhow::anyhow!("use sw verify film.ts or give a scene with -f spec.json or --contacts")),
         Cmd::Examples{action} => examples::run(action),
         Cmd::InspectMotion{common,around,index,frames,out} => motion::inspect(common,around,*index,*frames,out),
         Cmd::Fit{file,spec,out} => objective::run(file,spec,true,out.as_deref()),
@@ -2578,6 +2642,8 @@ fn main() -> ExitCode {
         Cmd::Override { script, id, values, remove, clear } => override_cmd(script, id.as_deref(), values, *remove, *clear),
         Cmd::Studies { words, json, source, functions } => studies(words, *json, *source, *functions),
         Cmd::Doc { module, name } => doc(module, name.as_deref()),
+        Cmd::Guide { words, list, json } => guide::print(words, *list, *json),
+        Cmd::Assets {args} => assets::run(args),
         Cmd::Export { element, out } => export_cmd(element, out),
         Cmd::Shape { element, out, reference, view, facet, no_check } => shape_cmd(element, out, reference.as_deref(), view, *facet, *no_check),
     };

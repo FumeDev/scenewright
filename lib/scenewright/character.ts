@@ -432,10 +432,15 @@ export function bindWeights(mesh: Mesh, bones: Bone[]): Weights[] {
     return normalized(w);
   });
 }
-/** Laplacian smoothing on the mesh adjacency graph with renormalization. */
-export function smoothWeights(mesh: Mesh, rows: Weights[], iterations = 1, strength = 0.5): Weights[] {
+/** Laplacian smoothing on the mesh adjacency graph with renormalization.
+ * Pass limits let a narrow web retain its weights while a neighboring pad
+ * diffuses further. Frozen vertices remain boundary conditions for neighbors. */
+export function smoothWeights(mesh: Mesh, rows: Weights[], iterations = 1, strength = 0.5,
+  limits?: readonly number[]): Weights[] {
   check(rows.length === mesh.vertices.length/8 && Number.isInteger(iterations) && iterations >= 0
     && iterations <= 512 && strength >= 0 && strength <= 1, "invalid weight count or smoothing settings");
+  if (limits) check(limits.length === rows.length && limits.every(n => Number.isInteger(n) && n >= 0 && n <= iterations),
+    "smoothing limits must supply a pass count from zero to iterations for each vertex");
   const edges = rows.map(() => new Set<number>());
   for (let i=0; i<mesh.indices.length; i+=3) {
     for (let j=0; j<3; j++) {
@@ -443,19 +448,71 @@ export function smoothWeights(mesh: Mesh, rows: Weights[], iterations = 1, stren
       edges[a].add(b); edges[b].add(a);
     }
   }
-  let result = rows.map(w => normalized(w));
+  const seed = rows.map(w => normalized(w));
+  if (!iterations || !strength) return seed;
+  // Each vertex keeps at most four nonzero influences. Compact these once.
+  // During diffusion the working set for a whole mesh is two four-wide
+  // palettes and one small accumulator, independent of the pass count.
+  const names:string[]=[], ids = new Map<string,number>();
+  let bones = new Uint32Array(4*rows.length), nextBones = bones.slice();
+  let weights = new Float64Array(bones.length), nextWeights = weights.slice();
+  seed.forEach((row,i) => {
+    let cursor = 4*i;
+    for (const [name,w] of Object.entries(row)) {
+      if (!ids.has(name)) {ids.set(name,names.length); names.push(name);}
+      bones[cursor] = ids.get(name)!;
+      weights[cursor++] = w;
+    }
+  });
+  const neighbors = edges.map(row => [...row]);
+  const acc = new Float64Array(names.length), used = new Uint32Array(names.length);
+  const best = new Uint32Array(4);
   for (let k=0; k<iterations; k++) {
-    result = result.map((w,i) => {
-      if (!edges[i].size) return w;
-      const next: Weights = Object.create(null);
-      for (const [n,v] of Object.entries(w)) next[n] = (1-strength)*v;
-      for (const j of edges[i]) for (const [n,v] of Object.entries(result[j])) {
-        next[n] = (next[n] ?? 0) + strength*v/edges[i].size;
+    nextBones.set(bones); nextWeights.set(weights);
+    for (let i=0; i<rows.length; i++) {
+      const around = neighbors[i];
+      if (!around.length || (limits && k >= limits[i])) continue;
+      let count = 0;
+      for (let r=-1; r<around.length; r++) {
+        const at = (r < 0 ? i : around[r])*4;
+        for (let a=at; a<at+4 && weights[a]>0; a++) {
+          const value = r<0 ? weights[a]*(1-strength) : weights[a]*strength/around.length;
+          if (!value) continue;
+          const id = bones[a];
+          if (!acc[id]) used[count++] = id;
+          acc[id] += value;
+        }
       }
-      return normalized(next);
-    });
+      // Stable descending selection also preserves the original joint order
+      // for equally weighted bones at a symmetric articulation.
+      let kept = 0;
+      for (let a=0; a<count; a++) {
+        const id = used[a];
+        let j = kept;
+        while (j>0 && acc[id]>acc[best[j-1]]) {
+          if (j<4) best[j] = best[j-1];
+          j--;
+        }
+        if (j<4) best[j] = id;
+        if (kept<4) kept++;
+      }
+      let total = 0;
+      for (let j=0; j<kept; j++) total += acc[best[j]];
+      for (let j=0; j<4; j++) {
+        nextBones[4*i+j] = best[j];
+        nextWeights[4*i+j] = j<kept ? acc[best[j]]/total : 0;
+      }
+      for (let j=0; j<count; j++) acc[used[j]] = 0;
+    }
+    [nextWeights,weights] = [weights,nextWeights];
+    [nextBones,bones] = [bones,nextBones];
   }
-  return result;
+  return seed.map((_,i) => {
+    const row:Weights = {};
+    for (let j=4*i; j<4*i+4 && weights[j]>0; j++)
+      Object.defineProperty(row,names[bones[j]],{value:weights[j],writable:true,enumerable:true,configurable:true});
+    return row;
+  });
 }
 /** Bake pose palettes only. Rendering work scales with mesh size, while the
  * saved animation data grows with joint count and duration. */

@@ -15,6 +15,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
 WORKDIR /src
 COPY Cargo.toml Cargo.lock LICENSE GUIDE.md SW_AGENT_GUIDE.md ./
 COPY crates/ crates/
+COPY tools/sw_import.py tools/sw_autorig.py tools/sw_assets.py tools/
 COPY lib/ lib/
 COPY examples/ examples/
 COPY npm/skills/scenewright/ npm/skills/scenewright/

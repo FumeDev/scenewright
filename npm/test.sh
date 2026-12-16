@@ -29,6 +29,7 @@ sw studies --json > studies.json
 sw studies --functions --json > functions.json
 node -e 'const assert = require("node:assert/strict"); assert.equal(Object.keys(require("./studies.json")).length, 1000); assert.equal(Object.keys(require("./functions.json")).length, 263)'
 examples="$(sw skill path)/../../examples"
+for demo in weave probe relations gesture cord cinch pleat turning relief sitter parade decant mosaic caustic studio-step atrium banner flex stride thread relay flock atelier cape handle reeve parcel arcade crank swatch hem buoy hold strand fold carve; do sw verify "$examples/$demo.ts" --json; done
 cp "$examples/study-grid.ts" .
 sw check study-grid.ts
 sw frame study-grid.ts --scale 0.5 --at 1.2 -o grid.png

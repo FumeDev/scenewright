@@ -32,6 +32,8 @@ scenewright)
    install target/release/sw /usr/local/bin/sw
    cargo clean
  fi
+ sw --version
+ sha256sum /usr/local/bin/sw
  sw frame examples/first.ts --at 1 -o /tmp/check.png
  test -s /tmp/check.png
  ;;
